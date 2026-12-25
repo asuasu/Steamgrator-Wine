@@ -1,0 +1,1162 @@
+From 675e1e54b988f1d67231ad818a69455e7e1f425a Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 03:04:53 -0300
+Subject: [PATCH 01/14] FEXCore: Split RW/RX JIT code memory behind a JITMemory
+ interface
+
+Why: Horizon (Switch 2 homebrew under kaiHEN) never maps a page RWX and
+refuses RX through svcSetMemoryPermission. The only way to run generated
+code is kaiHEN's jitCreate: a stable RX mapping plus a separate RW staging
+buffer with identical offsets. Staged bytes become executable only after
+an explicit publish (kaihenJitPublishRanges, an IPC to RO costing ~30 us
+per call; sparse ranges in one call cost about the same as one range).
+
+What:
+- New FEXCore::JITMemory (Utils/JITMemory.h): Region {Exec, Write, Size},
+  a pluggable Backend {Allocate, Free, Publish}, Writable() to translate an
+  executable address into its RW alias, and PublishBatch, which coalesces
+  ranges and sends them in as few backend calls as possible.
+  Without an installed backend nothing changes: one RWX mapping
+  (Exec == Write) and Publish() is an icache flush.
+- CodeBuffer keeps Ptr (RX) and WritePtr (RW) with equal offsets. All
+  addresses FEX hands out (entry points, lookup cache, block links) stay RX.
+- JIT: blocks are copied into the RW alias and the whole block (header,
+  code, tail) is published once at the end of each compile, before the
+  block can be inserted in the lookup cache. Cached-code loads likewise.
+  Block linking/delinking and the unaligned-atomic backpatcher write
+  through Writable() and publish the patched words.
+- Dispatcher is emitted through the RW alias, then its recorded entry
+  points are rebased onto the RX alias and published.
+- Code cache (ARM64EC) memory comes from JITMemory, relocations are applied
+  through the RW alias.
+- Windows frontend: unixlib calls JitAllocate/JitFree/JitPublish. The Linux
+  unixlib returns STATUS_NOT_SUPPORTED (RWX keeps working); a host that
+  implements them (FEXUnixLibHorizonJit.cpp, built by the Horizon port
+  with libounce + libkaihen) gets split JIT memory automatically.
+---
+ FEXCore/Source/CMakeLists.txt                 |   1 +
+ FEXCore/Source/Interface/Core/CodeCache.cpp   |  28 +--
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  72 +++++++-
+ .../Interface/Core/Dispatcher/Dispatcher.h    |   5 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  56 ++++--
+ .../Core/SharedCodeBufferManager.cpp          |  36 ++--
+ .../Interface/Core/SharedCodeBufferManager.h  |  18 +-
+ FEXCore/Source/Utils/ArchHelpers/Arm64.cpp    |  33 ++--
+ FEXCore/Source/Utils/JITMemory.cpp            | 174 ++++++++++++++++++
+ FEXCore/include/FEXCore/Utils/JITMemory.h     |  99 ++++++++++
+ Source/Windows/ARM64EC/Module.cpp             |   2 +
+ Source/Windows/Common/FEXUnixLib.cpp          |  64 +++++++
+ Source/Windows/Common/FEXUnixLib.h            |   9 +
+ Source/Windows/UnixLib/FEXUnixLib.cpp         |   8 +
+ Source/Windows/UnixLib/FEXUnixLib.h           |  28 +++
+ .../Windows/UnixLib/FEXUnixLibHorizonJit.cpp  | 101 ++++++++++
+ 16 files changed, 663 insertions(+), 71 deletions(-)
+ create mode 100644 FEXCore/Source/Utils/JITMemory.cpp
+ create mode 100644 FEXCore/include/FEXCore/Utils/JITMemory.h
+ create mode 100644 Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 61385d2c3..0134c05bc 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -68,6 +68,7 @@ set(SRCS
+   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
++  Utils/JITMemory.cpp
+   Utils/LongJump.cpp
+   Utils/Telemetry.cpp
+   Utils/Threads.cpp
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 87a110c84..000e90e62 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -4,6 +4,7 @@
+ #include "FEXCore/Utils/MathUtils.h"
+ #include "FEXCore/Utils/TypeDefines.h"
+ #include "FEXCore/fextl/memory.h"
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ 
+@@ -53,7 +54,7 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
+   }
+ #elif defined(_M_ARM64EC)
+   if (!CodeBuffer.empty()) {
+-    FEXCore::Allocator::VirtualFree(CodeBuffer.data(), CodeBuffer.size_bytes());
++    FEXCore::JITMemory::Free(CodeBuffer.data());
+   }
+ #endif
+ }
+@@ -352,8 +353,9 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
+   }
+ 
+   // Dump the host code (relocated for position-independent serialization)
+-  std::span CodeBufferData(reinterpret_cast<std::byte*>(CodeBuffer->GetBufferBase()),
+-                           reinterpret_cast<std::byte*>(CodeBuffer->GetBufferBase()) + CodeBuffer->AllocatedSpaceUsed());
++  // NOTE: Relocations are applied in place, through the writable alias of the code buffer.
++  std::span CodeBufferData(reinterpret_cast<std::byte*>(CodeBuffer->GetWritableBufferBase()),
++                           reinterpret_cast<std::byte*>(CodeBuffer->GetWritableBufferBase()) + CodeBuffer->AllocatedSpaceUsed());
+   if (!ApplyCodeRelocations(SerializedBaseAddress, CodeBufferData, Relocations, true)) {
+     LOGMAN_THROW_A_FMT(false, "Failed to apply code relocations");
+     return false;
+@@ -422,7 +424,8 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
+   }
+ 
+   std::span<std::byte> CodeBufferRangeRef =
+-    std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
++    std::as_writable_bytes(
++      std::span {NewCodeBuffer->GetWritableBufferBase(), NewCodeBuffer->GetWritableBufferBase() + NewCodeBuffer->UsableSize()})
+       .subspan(0, CachedCode.size_bytes());
+ 
+   while (!GuestBlocks.empty()) {
+@@ -712,11 +715,8 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
+ #elif defined(_M_ARM64EC)
+   // TODO: Implement lazy mapping on Windows
+   // NOTE: The executed code must have MEM_EXTENDED_PARAMETER_EC_CODE set, so we can't operate on the mapped cache file directly
+-  void* CodeBufferAllocation = Allocator::VirtualAlloc(header.CodeBufferSize, true);
+-  if (!CodeBufferAllocation) {
+-    LogMan::Msg::EFmt("Failed to allocate code cache memory");
+-    return nullptr;
+-  }
++  // NOTE: Allocated as JIT memory so hosts without RWX pages get a writable staging alias (see JITMemory.h).
++  void* CodeBufferAllocation = FEXCore::JITMemory::Allocate(header.CodeBufferSize).Exec;
+   auto CodeBuffer = std::span {reinterpret_cast<std::byte*>(CodeBufferAllocation), header.CodeBufferSize};
+ #else // WoW64
+   // TODO: Implement lazy mapping on Windows
+@@ -989,16 +989,20 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
+ #else
+   // TODO: Implement lazy mapping on Windows
+ #ifdef _M_ARM64EC
+-  memcpy(Code.CodeBuffer.data() + StartOffset, Code.CodeBufferInFile.data() + StartOffset, Size);
++  // Write through the writable alias; it only differs from CodeBuffer with split RW/RX JIT memory.
++  auto WritableCodeBuffer = std::span {FEXCore::JITMemory::Writable(Code.CodeBuffer.data()), Code.CodeBuffer.size_bytes()};
++  memcpy(WritableCodeBuffer.data() + StartOffset, Code.CodeBufferInFile.data() + StartOffset, Size);
++#else
++  auto WritableCodeBuffer = Code.CodeBuffer;
+ #endif
+   for (size_t i = StartPage; i < EndPage; ++i) {
+     auto PageRelocations = SpanPageRelocations(Code, i);
+-    (void)ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false);
++    (void)ApplyCodeRelocations(Code.GuestBase, WritableCodeBuffer, PageRelocations, false);
+     Code.LoadedPages[i] = true;
+   }
+ #endif
+ 
+-  ARMEmitter::Emitter::ClearICache(CodeRange.data(), Size);
++  FEXCore::JITMemory::Publish(CodeRange.data(), Size);
+ }
+ 
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index c50863472..76f77d362 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -14,6 +14,7 @@
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/Event.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+@@ -34,17 +35,73 @@ namespace FEXCore::CPU {
+ constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
+ 
+ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+-  : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
++  : Arm64Emitter(ctx)
+   , CTX {ctx} {
++  // The dispatcher is emitted through the writable alias of the code region and then relocated to its executable alias.
++  CodeRegion = FEXCore::JITMemory::Allocate(MAX_DISPATCHER_CODE_SIZE);
++  SetBuffer(CodeRegion.Write, MAX_DISPATCHER_CODE_SIZE);
++
+   EmitDispatcher();
+ 
+-  FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
++  if (!FEXCore::JITMemory::IsSplit()) {
++    FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(CodeRegion.Exec), MAX_DISPATCHER_CODE_SIZE);
++  }
+ }
+ 
+ Dispatcher::~Dispatcher() {
+-  auto BufferSize = GetBufferSize();
+-  if (BufferSize) {
+-    FEXCore::Allocator::VirtualFree(GetBufferBase(), BufferSize);
++  if (CodeRegion.Exec) {
++    FEXCore::JITMemory::Free(CodeRegion.Exec);
++  }
++}
++
++void Dispatcher::RelocateToExecutableAlias() {
++  // Every address recorded during emission is a writable-alias address. Rebase them onto the executable alias.
++  const auto Delta = reinterpret_cast<uint64_t>(CodeRegion.Exec) - reinterpret_cast<uint64_t>(CodeRegion.Write);
++  if (Delta == 0) {
++    return;
++  }
++
++  const auto Rebase = [Delta](uint64_t& Address) {
++    if (Address) {
++      Address += Delta;
++    }
++  };
++
++  if (DispatchPtr) {
++    DispatchPtr = reinterpret_cast<AsmDispatch>(reinterpret_cast<uint64_t>(DispatchPtr) + Delta);
++  }
++  if (CallbackPtr) {
++    CallbackPtr = reinterpret_cast<JITCallback>(reinterpret_cast<uint64_t>(CallbackPtr) + Delta);
++  }
++  for (auto* Address : {
++         &ThreadStopHandlerAddress,
++         &ThreadStopHandlerAddressSpillSRA,
++         &AbsoluteLoopTopAddress,
++         &AbsoluteLoopTopAddressFillSRA,
++         &AbsoluteLoopTopAddressEnterEC,
++         &AbsoluteLoopTopAddressEnterECFillSRA,
++         &ThreadDispatchSyscallHandler,
++         &ThreadDispatchCPUIDHandler,
++         &ThreadDispatchRemoveCodeEntry,
++         &ExitFunctionLinkerAddress,
++         &SignalHandlerReturnAddress,
++         &SignalHandlerReturnAddressRT,
++         &GuestSignal_SynchronousFault,
++         &F64SinHandlerAddress,
++         &F64CosHandlerAddress,
++         &F64TanHandlerAddress,
++         &F64F2XM1HandlerAddress,
++         &F64ScaleHandlerAddress,
++         &F64AtanHandlerAddress,
++         &F64FYL2XHandlerAddress,
++         &F64FYL2XP1HandlerAddress,
++         &F64FPREMHandlerAddress,
++         &F64FPREM1HandlerAddress,
++       }) {
++    Rebase(*Address);
++  }
++  for (auto& Address : ABIPointers) {
++    Rebase(Address);
+   }
+ }
+ 
+@@ -687,9 +744,10 @@ void Dispatcher::EmitDispatcher() {
+   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
+   dc64(PMFCompileSingleStep.GetConvertedPointer());
+ 
++  RelocateToExecutableAlias();
+   Start = reinterpret_cast<uint64_t>(DispatchPtr);
+-  End = GetCursorAddress<uint64_t>();
+-  ClearICache(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
++  End = Start + (GetCursorAddress<uint64_t>() - reinterpret_cast<uint64_t>(CodeRegion.Write));
++  FEXCore::JITMemory::Publish(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
+ 
+   if (CTX->Config.BlockJITNaming()) {
+     fextl::string Name = fextl::fmt::format("Dispatch_{}", FHU::Syscalls::gettid());
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index ea676df82..378532534 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -4,6 +4,7 @@
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/Interpreter/InterpreterOps.h"
+ 
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/fextl/memory.h>
+ 
+@@ -106,8 +107,12 @@ private:
+   uint64_t F64FPREM1HandlerAddress {};
+ 
+   void EmitDispatcher();
++  void RelocateToExecutableAlias();
+   uint64_t GenerateABICall(FallbackABI ABI);
+ 
++  // Code memory holding the dispatcher. Emission goes through CodeRegion.Write, execution through CodeRegion.Exec.
++  FEXCore::JITMemory::Region CodeRegion {};
++
+   // Inline softfloat conversion emitters - avoid FPCR save/restore overhead
+   // These emit ARM64 code that performs the conversion using only integer ops
+   void EmitI16ToExtF80();
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 20b983aec..7e0f44d8d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -27,6 +27,7 @@ $end_info$
+ #include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/EnumUtils.h>
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/LongJump.h>
+ #include <FEXCore/Utils/Profiler.h>
+@@ -520,8 +521,8 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
+     BranchEmit.b(BranchOffset);
+   }
+ 
+-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+-  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
++  std::atomic_ref<uint32_t>(*FEXCore::JITMemory::Writable(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
++  FEXCore::JITMemory::Publish(reinterpret_cast<void*>(CallerAddress), 4);
+ }
+ 
+ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
+@@ -531,8 +532,9 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
+   // Restore branch +2 instructions to jump to the linker block
+   BranchEmit.b(0x2);
+ 
+-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
+-  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++  std::atomic_ref<uint32_t>(*FEXCore::JITMemory::Writable(reinterpret_cast<uint32_t*>(JumpThunkStartAddress)))
++    .store(BranchInst, std::memory_order::relaxed);
++  FEXCore::JITMemory::Publish(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+ 
+   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
+ }
+@@ -582,7 +584,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+-  uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
++  uint32_t KnownCallMarkerInst = *FEXCore::JITMemory::Writable(reinterpret_cast<uint32_t*>(KnownCallMarkerAddr));
+   if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
+     // Directly patch the callsite with the appropriate branch instruction.
+     uint32_t BranchInst = 0;
+@@ -598,21 +600,35 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+         GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
+     }
+ 
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
++    std::atomic_ref<uint32_t>(*FEXCore::JITMemory::Writable(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
++    FEXCore::JITMemory::Publish(reinterpret_cast<void*>(CallerAddress), 4);
+   } else {
+     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
++    // With split RW/RX code mappings both stores go to the writable alias. The literal is published before the
++    // instruction that loads it (this far-branch path is rare, so the second publish is acceptable).
++    FEXCore::JITMemory::PublishBatch Batch;
++    // HostCode is 8-byte aligned (see the Align(8) before each jump thunk), the struct is only packed for layout.
++    auto RecordHostCode = reinterpret_cast<uint64_t*>(reinterpret_cast<uintptr_t>(Record) + offsetof(FEXCore::Context::ExitFunctionLinkData, HostCode));
++    std::atomic_ref<uint64_t>(*FEXCore::JITMemory::Writable(RecordHostCode)).store(HostCode, std::memory_order::seq_cst);
+ #ifdef ARCHITECTURE_arm64
+-    // Make memory write visible to other threads reading the same location
+-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
++    if (!FEXCore::JITMemory::IsSplit()) {
++      // Make memory write visible to other threads reading the same location
++      asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
++    }
+ #endif
++    Batch.Add(RecordHostCode, sizeof(uint64_t));
+ 
+     uint32_t LdrInst = 0;
+     ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
+     LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
+-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++    if (FEXCore::JITMemory::IsSplit()) {
++      // The literal must be visible before the instruction that loads it.
++      Batch.Flush();
++    }
++    std::atomic_ref<uint32_t>(*FEXCore::JITMemory::Writable(reinterpret_cast<uint32_t*>(JumpThunkStartAddress)))
++      .store(LdrInst, std::memory_order::relaxed);
++    Batch.Add(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++    Batch.Flush();
+ 
+     Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+   }
+@@ -1138,13 +1154,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     CodeBegin += Delta;
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+ 
+-    // Copy over CodeBuffer contents
+-    memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
++    // Copy over CodeBuffer contents (through the writable alias when RW/RX are split)
++    memcpy(CurrentCodeBuffer->ToWritable(AllocatedInfo.BufferAllocationOffset), TempCodeBuffer, CodeData.Size);
+   }
+ 
+   TempCodeBufferAllocator.DelayedDisownBuffer();
+ 
+-  ClearICache(CodeBegin, CodeOnlySize);
++  if (FEXCore::JITMemory::IsSplit()) {
++    // Header, code and tail data are all read through the executable alias, publish the whole block in one go.
++    // This must happen before the block is inserted in the lookup cache, where other threads could find it.
++    FEXCore::JITMemory::Publish(CodeData.BlockBegin, CodeData.Size);
++  } else {
++    ClearICache(CodeBegin, CodeOnlySize);
++  }
+ 
+ #ifdef VIXL_DISASSEMBLER
+   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
+@@ -1184,8 +1206,8 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+ 
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+-  memcpy(Dest, HostBytes.data(), HostBytes.size());
+-  ClearICache(Dest, HostBytes.size());
++  memcpy(CurrentCodeBuffer->ToWritable(Dest), HostBytes.data(), HostBytes.size());
++  FEXCore::JITMemory::Publish(Dest, HostBytes.size());
+ 
+   CPUBackend::CompiledCode Result;
+   Result.BlockBegin = Dest;
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee502364..854b5a33c 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -18,23 +18,27 @@ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+-  LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+-
+-  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
+-  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+-  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
+-                                          FEXCore::Allocator::ProtectOptions::None)) {
+-    LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
++  const auto Region = FEXCore::JITMemory::Allocate(Size);
++  Ptr = Region.Exec;
++  WritePtr = Region.Write;
++
++  if (!FEXCore::JITMemory::IsSplit()) {
++    // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
++    // With split RW/RX mappings the backend owns the protections; the allocator never hands out more than UsableSize() anyway.
++    uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
++    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
++                                            FEXCore::Allocator::ProtectOptions::None)) {
++      LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
++    }
++
++    if (ShouldBeNamed) {
++      FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, Size);
++    }
++
++    // Huge-pages reduce the amount of iTLB misses dramatically when it works.
++    FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
+   }
+ 
+-  if (ShouldBeNamed) {
+-    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, Size);
+-  }
+-
+-  // Huge-pages reduce the amount of iTLB misses dramatically when it works.
+-  FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
+-
+   LookupCache = fextl::make_unique<GuestToHostMap>();
+ 
+   CodeBufferEnd = Ptr + UsableSize();
+@@ -42,7 +46,7 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
+-  FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
++  FEXCore::JITMemory::Free(Ptr);
+ }
+ 
+ SharedCodeBufferManager::SharedCodeBufferManager() {
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index be7de210b..708dd2668 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -8,6 +8,7 @@ $end_info$
+ #pragma once
+ 
+ #include <FEXCore/fextl/memory.h>
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+@@ -86,13 +87,26 @@ struct CodeBuffer {
+     CodeBufferOffset = Ptr;
+   }
+ 
+-  // Returns the base of the buffer.
++  // Returns the base of the buffer (executable alias).
+   uint8_t* GetBufferBase() const {
+     return Ptr;
+   }
+ 
++  // Returns the base of the writable alias of the buffer.
++  // Identical to GetBufferBase() unless the JITMemory backend uses split RW/RX mappings.
++  uint8_t* GetWritableBufferBase() const {
++    return WritePtr;
++  }
++
++  // Translates an executable address inside this buffer to its writable alias.
++  template<typename T>
++  T* ToWritable(T* ExecAddr) const {
++    return reinterpret_cast<T*>(WritePtr + (reinterpret_cast<const uint8_t*>(ExecAddr) - Ptr));
++  }
++
+ private:
+-  uint8_t* Ptr;
++  uint8_t* Ptr;      // RX (executable) alias
++  uint8_t* WritePtr; // RW alias, same offsets as Ptr
+   uint8_t* CodeBufferEnd;
+   size_t AllocatedSize; // including guard page; see UsableSize()
+ 
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb22e..dc795288d 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Context/Context.h"
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ 
+ #include <FEXCore/Debug/InternalThreadState.h>
+@@ -119,10 +120,6 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
+   return (Instr >> RM_OFFSET) & REGISTER_MASK;
+ }
+ 
+-static void ClearICache(void* Begin, std::size_t Length) {
+-  __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+-}
+-
+ static __uint128_t LoadAcquire128(uint64_t Addr) {
+   __uint128_t Result {};
+   uint64_t Lower;
+@@ -2103,7 +2100,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   // Lock code mutex during any SIGBUS handling that potentially changes code.
+   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
+   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
+-  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
++  // With split RW/RX JIT memory, block data and code can only be written through the writable alias.
++  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&FEXCore::JITMemory::Writable(InlineTail)->SpinLockFutex);
++  uint32_t* const WritablePC = FEXCore::JITMemory::Writable(PC);
+ 
+   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
+       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
+@@ -2113,10 +2112,10 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     LDR |= DataReg;
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+       // Ordering matters with cross-thread visibility!
+-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(WritablePC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(LDR, std::memory_order_release);
+-    ClearICache(&PC[0], 8);
++    std::atomic_ref<uint32_t>(WritablePC[0]).store(LDR, std::memory_order_release);
++    FEXCore::JITMemory::Publish(&PC[0], 8);
+     // With the instruction modified, now execute again.
+     return 0;
+   } else if ((Instr & LDAXR_MASK) == STLR_INST) { // STLR*
+@@ -2125,10 +2124,10 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     STR |= AddrReg << 5;
+     STR |= DataReg;
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(WritablePC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(STR, std::memory_order_release);
+-    ClearICache(&PC[-1], 8);
++    std::atomic_ref<uint32_t>(WritablePC[0]).store(STR, std::memory_order_release);
++    FEXCore::JITMemory::Publish(&PC[-1], 8);
+     // Back up one instruction and have another go
+     return -4;
+   } else if ((Instr & RCPC2_MASK) == LDAPUR_INST) { // LDAPUR*
+@@ -2140,10 +2139,10 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     LDUR |= Instr & (0b1'1111'1111 << 12);
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+       // Ordering matters with cross-thread visibility!
+-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(WritablePC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(LDUR, std::memory_order_release);
+-    ClearICache(&PC[0], 8);
++    std::atomic_ref<uint32_t>(WritablePC[0]).store(LDUR, std::memory_order_release);
++    FEXCore::JITMemory::Publish(&PC[0], 8);
+     // With the instruction modified, now execute again.
+     return 0;
+   } else if ((Instr & RCPC2_MASK) == STLUR_INST) { // STLUR*
+@@ -2153,11 +2152,11 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     STUR |= DataReg;
+     STUR |= Instr & (0b1'1111'1111 << 12);
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(WritablePC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(STUR, std::memory_order_release);
++    std::atomic_ref<uint32_t>(WritablePC[0]).store(STUR, std::memory_order_release);
+ 
+-    ClearICache(&PC[-1], 8);
++    FEXCore::JITMemory::Publish(&PC[-1], 8);
+     // Back up one instruction and have another go
+     return -4;
+   }
+diff --git a/FEXCore/Source/Utils/JITMemory.cpp b/FEXCore/Source/Utils/JITMemory.cpp
+new file mode 100644
+index 000000000..7a35807a9
+--- /dev/null
++++ b/FEXCore/Source/Utils/JITMemory.cpp
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: MIT
++#include <FEXCore/Utils/JITMemory.h>
++#include <FEXCore/Utils/AllocatorHooks.h>
++#include <FEXCore/Utils/LogManager.h>
++
++#include <algorithm>
++#include <array>
++#include <mutex>
++#include <shared_mutex>
++
++namespace FEXCore::JITMemory {
++namespace {
++  Backend InstalledBackend {};
++  bool Split {};
++
++  // Live regions. Lookups only happen on code patching paths (block linking, backpatching), so a small
++  // linear table is enough. Code buffers are few (geometric growth up to 128MB plus a handful of old
++  // generations kept alive by other threads), plus the dispatcher and one per mapped code cache file.
++  constexpr size_t MaxRegions = 512;
++  std::array<Region, MaxRegions> Regions {};
++  size_t NumRegions {};
++  std::shared_mutex RegionsMutex;
++
++  const Region* FindLocked(uintptr_t Exec) {
++    for (size_t i = 0; i < NumRegions; ++i) {
++      const auto& R = Regions[i];
++      const auto Base = reinterpret_cast<uintptr_t>(R.Exec);
++      if (Exec >= Base && Exec < Base + R.Size) {
++        return &R;
++      }
++    }
++    return nullptr;
++  }
++
++  void ClearICache(uintptr_t Begin, uintptr_t End) {
++    __builtin___clear_cache(reinterpret_cast<char*>(Begin), reinterpret_cast<char*>(End));
++  }
++} // namespace
++
++void InstallBackend(const Backend& B) {
++  std::unique_lock lk {RegionsMutex};
++  LOGMAN_THROW_A_FMT(NumRegions == 0, "JITMemory backend must be installed before allocating code memory");
++  InstalledBackend = B;
++  Split = B.Allocate != nullptr;
++}
++
++bool IsSplit() {
++  return Split;
++}
++
++Region Allocate(size_t Size) {
++  Region R {};
++  if (Split) {
++    if (!InstalledBackend.Allocate(Size, &R)) {
++      ERROR_AND_DIE_FMT("JITMemory: backend failed to allocate {} bytes of code memory", Size);
++    }
++    LOGMAN_THROW_A_FMT(R.Size >= Size && R.Exec && R.Write, "JITMemory: backend returned an invalid region");
++  } else {
++    R.Exec = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++    if (!R.Exec) {
++      ERROR_AND_DIE_FMT("JITMemory: couldn't allocate {} bytes of code memory", Size);
++    }
++    R.Write = R.Exec;
++    R.Size = Size;
++  }
++
++  std::unique_lock lk {RegionsMutex};
++  if (NumRegions == MaxRegions) {
++    ERROR_AND_DIE_FMT("JITMemory: too many live code regions");
++  }
++  Regions[NumRegions++] = R;
++  return R;
++}
++
++void Free(const void* Exec) {
++  Region R {};
++  {
++    std::unique_lock lk {RegionsMutex};
++    auto Found = FindLocked(reinterpret_cast<uintptr_t>(Exec));
++    if (!Found) {
++      LogMan::Msg::EFmt("JITMemory: freeing unknown code region {}", Exec);
++      return;
++    }
++    R = *Found;
++    const auto Index = Found - Regions.data();
++    Regions[Index] = Regions[NumRegions - 1];
++    --NumRegions;
++  }
++
++  if (Split) {
++    InstalledBackend.Free(&R);
++  } else {
++    FEXCore::Allocator::VirtualFree(R.Exec, R.Size);
++  }
++}
++
++void* WritableAddress(const void* Exec) {
++  if (!Split) {
++    return const_cast<void*>(Exec);
++  }
++
++  std::shared_lock lk {RegionsMutex};
++  auto R = FindLocked(reinterpret_cast<uintptr_t>(Exec));
++  if (!R) {
++    return const_cast<void*>(Exec);
++  }
++  return R->Write + (reinterpret_cast<const uint8_t*>(Exec) - R->Exec);
++}
++
++void PublishBatch::Add(const void* Exec, size_t Size) {
++  if (!Size) {
++    return;
++  }
++
++  const auto Begin = reinterpret_cast<uintptr_t>(Exec);
++  const auto End = Begin + Size;
++
++  // Merge with an overlapping or adjacent pending range.
++  for (size_t i = 0; i < Count; ++i) {
++    auto& P = Ranges[i];
++    if (Begin <= P.End && End >= P.Begin) {
++      P.Begin = std::min(P.Begin, Begin);
++      P.End = std::max(P.End, End);
++      return;
++    }
++  }
++
++  if (Count == MaxRanges) {
++    Flush();
++  }
++  Ranges[Count++] = {Begin, End};
++}
++
++void PublishBatch::Flush() {
++  if (!Count) {
++    return;
++  }
++
++  if (!Split) {
++    for (size_t i = 0; i < Count; ++i) {
++      ClearICache(Ranges[i].Begin, Ranges[i].End);
++    }
++    Count = 0;
++    return;
++  }
++
++  std::sort(Ranges, Ranges + Count, [](const Pending& a, const Pending& b) { return a.Begin < b.Begin; });
++
++  std::shared_lock lk {RegionsMutex};
++  size_t i = 0;
++  while (i < Count) {
++    // Group consecutive ranges that live in the same region into one backend call.
++    auto R = FindLocked(Ranges[i].Begin);
++    LOGMAN_THROW_A_FMT(R, "JITMemory: publishing a range outside of any code region");
++    const auto RBase = reinterpret_cast<uintptr_t>(R->Exec);
++
++    PublishRange Out[MaxRanges];
++    size_t NumOut = 0;
++    for (; i < Count && Ranges[i].Begin >= RBase && Ranges[i].End <= RBase + R->Size; ++i) {
++      Out[NumOut++] = {Ranges[i].Begin - RBase, Ranges[i].End - Ranges[i].Begin};
++    }
++    LOGMAN_THROW_A_FMT(NumOut != 0, "JITMemory: publish range crosses a region boundary");
++    InstalledBackend.Publish(R, Out, NumOut);
++  }
++
++  Count = 0;
++}
++
++void Publish(const void* Exec, size_t Size) {
++  PublishBatch Batch;
++  Batch.Add(Exec, Size);
++  Batch.Flush();
++}
++} // namespace FEXCore::JITMemory
+diff --git a/FEXCore/include/FEXCore/Utils/JITMemory.h b/FEXCore/include/FEXCore/Utils/JITMemory.h
+new file mode 100644
+index 000000000..e1e307092
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/JITMemory.h
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <FEXCore/Utils/CompilerDefs.h>
++
++#include <cstddef>
++#include <cstdint>
++
++/**
++ * @brief Allocation and publication of host code memory.
++ *
++ * By default FEX writes code into RWX memory and makes it visible with an instruction cache flush.
++ * Some hosts (e.g. Horizon) never allow RWX pages: code is written to a RW "staging" alias and only becomes
++ * executable at a different RX address once it is explicitly published (a copy + cache maintenance done by
++ * a privileged helper). Both aliases keep identical offsets, so PC-relative code stays valid.
++ *
++ * Every piece of host code FEX writes must therefore:
++ *  - be written through `Writable()` (the RW alias of an executable address), and
++ *  - be made visible with `Publish()` before any thread can branch to it.
++ * Addresses handed to the rest of FEX (block entry points, lookup cache, dispatcher pointers) are always the
++ * executable (RX) addresses.
++ *
++ * A frontend installs a `Backend` before creating the FEXCore context. Without one, the classic single RWX
++ * mapping is used and `Publish()` is an instruction cache flush, so behaviour on other platforms is unchanged.
++ */
++namespace FEXCore::JITMemory {
++struct Region {
++  // Executable alias. All code addresses that FEX hands out live here.
++  uint8_t* Exec {};
++  // Writable alias with identical layout. Equal to Exec for single-mapping (RWX) backends.
++  uint8_t* Write {};
++  size_t Size {};
++  // Opaque backend handle.
++  uint64_t Handle {};
++};
++
++struct PublishRange {
++  // Offset from Region::Exec / Region::Write.
++  size_t Offset;
++  size_t Size;
++};
++
++struct Backend {
++  // Allocates Size bytes (multiple of the page size) of code memory. Returns false on failure.
++  bool (*Allocate)(size_t Size, Region* Out);
++  void (*Free)(const Region* R);
++  // Copies the staged bytes of each range from Write to Exec and performs the required cache maintenance.
++  // Ranges are sorted and coalesced by the caller. Must be callable from any thread.
++  void (*Publish)(const Region* R, const PublishRange* Ranges, size_t Count);
++};
++
++// Installs a split-mapping backend. Must be called before any code memory is allocated.
++FEX_DEFAULT_VISIBILITY void InstallBackend(const Backend& B);
++
++// True when the installed backend uses distinct RW and RX aliases.
++FEX_DEFAULT_VISIBILITY bool IsSplit();
++
++// Allocates a code region. Aborts on failure.
++FEX_DEFAULT_VISIBILITY Region Allocate(size_t Size);
++
++// Frees a region previously returned by Allocate, identified by any executable address inside it.
++FEX_DEFAULT_VISIBILITY void Free(const void* Exec);
++
++// Returns the writable alias of an executable address inside any live region.
++// Identity when the backend is not split or the address isn't in a JIT region.
++FEX_DEFAULT_VISIBILITY void* WritableAddress(const void* Exec);
++
++template<typename T>
++T* Writable(T* Exec) {
++  return static_cast<T*>(WritableAddress(Exec));
++}
++
++/**
++ * @brief Collects code ranges that need publishing and publishes them coalesced in as few backend calls as possible.
++ *
++ * Usage: `Add()` every written executable range, then `Flush()` once before the code can be reached by any thread.
++ */
++class FEX_DEFAULT_VISIBILITY PublishBatch final {
++public:
++  static constexpr size_t MaxRanges = 16;
++
++  void Add(const void* Exec, size_t Size);
++  void Flush();
++
++  ~PublishBatch() {
++    Flush();
++  }
++
++private:
++  struct Pending {
++    uintptr_t Begin;
++    uintptr_t End;
++  };
++  Pending Ranges[MaxRanges];
++  size_t Count {};
++};
++
++// Publishes a single range immediately.
++FEX_DEFAULT_VISIBILITY void Publish(const void* Exec, size_t Size);
++} // namespace FEXCore::JITMemory
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 98b87b1bf..d9fe14eea 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -767,6 +767,8 @@ NTSTATUS ProcessInit() {
+ 
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+   FEX::Windows::UnixLib::Init(NtDll);
++  // Must happen before the context (and its dispatcher/code buffers) is created.
++  FEX::Windows::UnixLib::TryInstallSplitJITMemory();
+   if (FEX::Windows::UnixLib::Available()) {
+     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
+   }
+diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
+index 061431ae9..da768aa1c 100644
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include <FEXCore/fextl/fmt.h>
++#include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
+ #include <cstdint>
+@@ -221,4 +222,67 @@ bool SupportsTPIDRRO_CPU() {
+   return false;
+ }
+ 
++static FEXUnixLib_JitRegion ToUnixRegion(const FEXCore::JITMemory::Region* R) {
++  return {
++    .Exec = R->Exec,
++    .Write = R->Write,
++    .Size = R->Size,
++    .Handle = R->Handle,
++  };
++}
++
++static bool JitAllocate(size_t Size, FEXCore::JITMemory::Region* Out) {
++  FEXUnixLib_JitRegion Args {.Size = Size};
++  if (Call(FEXUnixLibFunctions::JitAllocate, &Args) != STATUS_SUCCESS) {
++    return false;
++  }
++
++  *Out = {
++    .Exec = static_cast<uint8_t*>(Args.Exec),
++    .Write = static_cast<uint8_t*>(Args.Write),
++    .Size = Args.Size,
++    .Handle = Args.Handle,
++  };
++  return true;
++}
++
++static void JitFree(const FEXCore::JITMemory::Region* R) {
++  auto Args = ToUnixRegion(R);
++  Call(FEXUnixLibFunctions::JitFree, &Args);
++}
++
++static void JitPublish(const FEXCore::JITMemory::Region* R, const FEXCore::JITMemory::PublishRange* Ranges, size_t Count) {
++  static_assert(sizeof(FEXCore::JITMemory::PublishRange) == sizeof(FEXUnixLib_JitRange));
++  FEXUnixLib_JitPublish Args {
++    .Region = ToUnixRegion(R),
++    .Ranges = reinterpret_cast<const FEXUnixLib_JitRange*>(Ranges),
++    .Count = Count,
++  };
++
++  if (auto Status = Call(FEXUnixLibFunctions::JitPublish, &Args); Status != STATUS_SUCCESS) {
++    // Unpublished code would execute stale bytes, there is no way to recover.
++    ERROR_AND_DIE_FMT("FEX: JIT publish failed: {:x}", static_cast<uint32_t>(Status));
++  }
++}
++
++bool TryInstallSplitJITMemory() {
++  if (!Available()) {
++    return false;
++  }
++
++  // Size 0 is a capability probe.
++  FEXUnixLib_JitRegion Probe {};
++  if (Call(FEXUnixLibFunctions::JitAllocate, &Probe) != STATUS_SUCCESS) {
++    return false;
++  }
++
++  FEXCore::JITMemory::InstallBackend({
++    .Allocate = JitAllocate,
++    .Free = JitFree,
++    .Publish = JitPublish,
++  });
++  LogMan::Msg::IFmt("FEX: Using split RW/RX JIT memory from the host unixlib");
++  return true;
++}
++
+ } // namespace FEX::Windows::UnixLib
+diff --git a/Source/Windows/Common/FEXUnixLib.h b/Source/Windows/Common/FEXUnixLib.h
+index 22ea6b153..bf98662b8 100644
+--- a/Source/Windows/Common/FEXUnixLib.h
++++ b/Source/Windows/Common/FEXUnixLib.h
+@@ -56,4 +56,13 @@ uint32_t GetPID();
+ // Returns true if the system supports CPU Index in TPIDRRO
+ bool SupportsTPIDRRO_CPU();
+ 
++/**
++ * @brief Installs the host's split RW/RX JIT memory backend if the unixlib implements one.
++ *
++ * Must be called before the FEXCore context is created.
++ *
++ * @return true if JIT code is now written to a RW alias and published to a separate RX alias.
++ */
++bool TryInstallSplitJITMemory();
++
+ } // namespace FEX::Windows::UnixLib
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index d1953577c..8bef86f15 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -192,6 +192,11 @@ static NTSTATUS FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler(void* _Args) {
+   return STATUS_SUCCESS;
+ }
+ 
++// Linux hosts allow RWX mappings, split JIT memory is only implemented by hosts that need it (e.g. Horizon).
++static NTSTATUS FEXUnixLib_JitNotSupportedHandler(void*) {
++  return STATUS_NOT_SUPPORTED;
++}
++
+ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
+   FEXUnixLib_SetHardwareTSOControlHandler,
+   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
+@@ -202,6 +207,9 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
+   FEXUnixLib_MapFileHandler,
+   FEXUnixLib_GetPIDHandler,
+   FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler,
++  FEXUnixLib_JitNotSupportedHandler, // JitAllocate
++  FEXUnixLib_JitNotSupportedHandler, // JitFree
++  FEXUnixLib_JitNotSupportedHandler, // JitPublish
+ };
+ 
+ static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.h b/Source/Windows/UnixLib/FEXUnixLib.h
+index e24502fe7..4ddc73735 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.h
++++ b/Source/Windows/UnixLib/FEXUnixLib.h
+@@ -13,6 +13,9 @@ enum class FEXUnixLibFunctions : uint32_t {
+   MapFile,
+   GetPID,
+   CheckSupportsTPIDRRO_CPU,
++  JitAllocate,
++  JitFree,
++  JitPublish,
+   MAX,
+ };
+ 
+@@ -71,3 +74,28 @@ struct FEXUnixLib_CheckSupportsTPIDRRO_CPU {
+   uint32_t Result;
+ };
+ static_assert(sizeof(FEXUnixLib_CheckSupportsTPIDRRO_CPU) == 4);
++
++// Split RW/RX JIT memory (see FEXCore/Utils/JITMemory.h), for hosts that never allow RWX pages.
++// A host unixlib that doesn't implement these returns STATUS_NOT_SUPPORTED and FEX keeps using RWX memory.
++// JitAllocate with Size == 0 is a capability probe: STATUS_SUCCESS means the functions are implemented.
++// The Exec range must be usable as ARM64EC code (marked in the EC code bitmap) by the host.
++struct FEXUnixLib_JitRegion {
++  void* Exec;
++  void* Write;
++  uint64_t Size;
++  uint64_t Handle;
++};
++static_assert(sizeof(FEXUnixLib_JitRegion) == 32);
++
++struct FEXUnixLib_JitRange {
++  uint64_t Offset;
++  uint64_t Size;
++};
++static_assert(sizeof(FEXUnixLib_JitRange) == 16);
++
++struct FEXUnixLib_JitPublish {
++  FEXUnixLib_JitRegion Region;
++  const FEXUnixLib_JitRange* Ranges;
++  uint64_t Count;
++};
++static_assert(sizeof(FEXUnixLib_JitPublish) == 48);
+diff --git a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+new file mode 100644
+index 000000000..770832247
+--- /dev/null
++++ b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Split RW/RX JIT memory for Horizon (Nintendo Switch 2 homebrew under kaiHEN).
++ *
++ * Horizon never maps a page RWX, and svcSetMemoryPermission refuses RX. kaiHEN's `jitCreate` gives a stable
++ * RX mapping plus a separate RW staging buffer (same offsets, different addresses); staged bytes only become
++ * executable through `kaihenJitPublishRanges`, an IPC to RO that copies them and cleans the data cache, then
++ * invalidates the instruction cache of the calling thread.
++ *
++ * This file provides the JitAllocate/JitFree/JitPublish unix calls of libarm64ecfex's unixlib
++ * (see FEXUnixLib.h). It is not built by FEX's CMake: the Horizon port links it into the unix side of Wine,
++ * together with libounce and libkaihen (-lkaihen), and adds the three entries to its __wine_unix_call_funcs.
++ *
++ * The RX range must also be marked as ARM64EC code in Wine's EC code bitmap. That bitmap belongs to the Wine
++ * port, which provides `fex_horizon_mark_ec_code`.
++ */
++#include <switch.h>
++#include <kaihen.h>
++
++#include <cstdint>
++#include <cstdlib>
++#include <new>
++
++#include "FEXUnixLib.h"
++
++using NTSTATUS = int32_t;
++constexpr NTSTATUS STATUS_SUCCESS = 0;
++constexpr NTSTATUS STATUS_NO_MEMORY = static_cast<NTSTATUS>(0xC0000017);
++constexpr NTSTATUS STATUS_INVALID_PARAMETER = static_cast<NTSTATUS>(0xC000000D);
++constexpr NTSTATUS STATUS_INTERNAL_ERROR = static_cast<NTSTATUS>(0xC00000E5);
++
++// Provided by the Horizon Wine port: marks/unmarks [Base, Base + Size) in the ARM64EC code bitmap.
++extern "C" void fex_horizon_mark_ec_code(void* Base, uint64_t Size, bool IsCode);
++
++// Keep mappings large: kaiHEN (RO) tracks at most 4096 live JIT mappings in total.
++static constexpr uint64_t MinJitAllocation = 1024 * 1024;
++
++extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
++  auto Args = static_cast<FEXUnixLib_JitRegion*>(_Args);
++  if (Args->Size == 0) {
++    // Capability probe.
++    return STATUS_SUCCESS;
++  }
++
++  const uint64_t Size = (Args->Size < MinJitAllocation ? MinJitAllocation : (Args->Size + 0xFFF) & ~uint64_t {0xFFF});
++
++  auto J = new (std::nothrow) Jit {};
++  if (!J) {
++    return STATUS_NO_MEMORY;
++  }
++
++  if (R_FAILED(jitCreate(J, Size))) {
++    delete J;
++    return STATUS_NO_MEMORY;
++  }
++
++  // With the kaiHEN provider jitTransitionToWritable only changes bookkeeping, and the RX alias stays mapped.
++  // Staged bytes are published explicitly with kaihenJitPublishRanges.
++  jitTransitionToWritable(J);
++
++  Args->Exec = jitGetRxAddr(J);
++  Args->Write = jitGetRwAddr(J);
++  Args->Size = Size;
++  Args->Handle = reinterpret_cast<uint64_t>(J);
++
++  if (Args->Exec == Args->Write) {
++    // Not the kaiHEN persistent alias backend: publishing ranges isn't possible.
++    jitClose(J);
++    delete J;
++    return STATUS_INTERNAL_ERROR;
++  }
++
++  fex_horizon_mark_ec_code(Args->Exec, Size, true);
++  return STATUS_SUCCESS;
++}
++
++extern "C" NTSTATUS FEXUnixLib_HorizonJitFree(void* _Args) {
++  auto Args = static_cast<FEXUnixLib_JitRegion*>(_Args);
++  auto J = reinterpret_cast<Jit*>(Args->Handle);
++  if (!J) {
++    return STATUS_INVALID_PARAMETER;
++  }
++
++  // FEX only frees a code buffer once no thread can execute from it anymore.
++  fex_horizon_mark_ec_code(Args->Exec, Args->Size, false);
++  jitClose(J);
++  delete J;
++  return STATUS_SUCCESS;
++}
++
++extern "C" NTSTATUS FEXUnixLib_HorizonJitPublish(void* _Args) {
++  auto Args = static_cast<FEXUnixLib_JitPublish*>(_Args);
++  auto J = reinterpret_cast<Jit*>(Args->Region.Handle);
++  if (!J || !Args->Ranges) {
++    return STATUS_INVALID_PARAMETER;
++  }
++
++  static_assert(sizeof(KaihenJitRange) == sizeof(FEXUnixLib_JitRange));
++  const auto Ranges = reinterpret_cast<const KaihenJitRange*>(Args->Ranges);
++  return R_SUCCEEDED(kaihenJitPublishRanges(J, Ranges, Args->Count)) ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
++}
+-- 
+2.50.1.windows.1
+

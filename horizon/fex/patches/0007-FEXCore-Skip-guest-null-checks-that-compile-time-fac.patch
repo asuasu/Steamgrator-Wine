@@ -1,0 +1,393 @@
+From 75489a2b48c7a3de947d9699d25ae9c50df97f2f Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:00:00 -0300
+Subject: [PATCH 07/14] FEXCore: Skip guest null checks that compile-time facts
+ cover
+
+Measured on the Switch 2 (wintest membench), GuestNullChecks cost 23-54% in
+memory-throughput-bound loops. No check is emitted for:
+ - constant and RIP-relative addresses at or above the null page (below it
+   the check stays, and always traps);
+ - RSP plus a displacement (a thread's stack is never in the null page);
+ - an access that an earlier check in the same code block covers: same base
+   node and register offset, displacement at least as large. The IR is SSA
+   and a code block runs straight through, so the earlier check dominates.
+---
+ .../Source/Interface/Core/JIT/AtomicOps.cpp   | 20 ++--
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 95 ++++++++++++++++++-
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 23 ++++-
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   | 24 ++---
+ 4 files changed, 132 insertions(+), 30 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index 7ff9a8249..c4fbf3342 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -21,7 +21,7 @@ DEF_OP(CASPair) {
+   auto Desired0 = GetReg(Op->DesiredLo);
+   auto Desired1 = GetReg(Op->DesiredHi);
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+ 
+   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -101,7 +101,7 @@ DEF_OP(CAS) {
+   auto Expected = GetReg(Op->Expected);
+   auto Desired = GetReg(Op->Desired);
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Dst = GetReg(Node);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -149,7 +149,7 @@ DEF_OP(AtomicSwap) {
+                                                                                                                                  "size");
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   const auto EmitSize = ConvertSize(IROp);
+@@ -176,7 +176,7 @@ DEF_OP(AtomicFetchAdd) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -198,7 +198,7 @@ DEF_OP(AtomicFetchSub) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -221,7 +221,7 @@ DEF_OP(AtomicFetchAnd) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -244,7 +244,7 @@ DEF_OP(AtomicFetchCLR) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -266,7 +266,7 @@ DEF_OP(AtomicFetchOr) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -288,7 +288,7 @@ DEF_OP(AtomicFetchXor) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -310,7 +310,7 @@ DEF_OP(AtomicFetchNeg) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemSrc, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 3df752b7d..a3d3abd24 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -901,16 +901,96 @@ void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite
+   BindOrRestart(&Trap.Resume);
+ }
+ 
+-void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
+-                                      uint8_t OffsetScale, bool IsWrite) {
++// A compile-time constant guest address: a constant or a RIP-relative address.
++bool Arm64JITCore::GuestConstantAddress(IR::OrderedNodeWrapper Node, uint64_t* Value) const {
++  if (Node.IsInvalid() || Node.IsImmediate()) {
++    return false;
++  }
++  if (IsInlineConstant(Node, Value) || IsInlineEntrypointOffset(Node, Value)) {
++    return true;
++  }
++  auto OpHeader = IR->GetOp<IR::IROp_Header>(Node);
++  if (OpHeader->Op == IR::IROps::OP_CONSTANT) {
++    *Value = OpHeader->C<IR::IROp_Constant>()->Constant;
++    return true;
++  }
++  if (OpHeader->Op == IR::IROps::OP_ENTRYPOINTOFFSET) {
++    const uint64_t Mask = OpHeader->Size == IR::OpSize::i32Bit ? 0xFFFF'FFFFULL : ~0ULL;
++    *Value = (Entry + OpHeader->C<IR::IROp_EntrypointOffset>()->Offset) & Mask;
++    return true;
++  }
++  return false;
++}
++
++// The guest RSP as read at block level: a thread's stack is never in the null page.
++bool Arm64JITCore::IsGuestStackPointer(IR::OrderedNodeWrapper Node) const {
++  if (Node.IsInvalid() || Node.IsImmediate()) {
++    return false;
++  }
++  auto OpHeader = IR->GetOp<IR::IROp_Header>(Node);
++  if (OpHeader->Op != IR::IROps::OP_LOADREGISTER) {
++    return false;
++  }
++  auto Op = OpHeader->C<IR::IROp_LoadRegister>();
++  return Op->Class == IR::RegClass::GPR && Op->Reg == X86State::REG_RSP;
++}
++
++// Whether an access at AddrNode + (RegOffset extended and shifted) + Imm needs a runtime check, recording what the
++// check will prove. Skipped: constant addresses at or above the null page (below it the check stays and always
++// traps), RSP plus a displacement, and accesses an earlier check in this code block already covers (same base and
++// register offset, displacement at least as large: addresses grow with it, and nothing in a 47-bit user address
++// space wraps around).
++bool Arm64JITCore::GuestNullCheckNeeded(IR::OrderedNodeWrapper AddrNode, IR::OrderedNodeWrapper RegOffset,
++                                        IR::MemOffsetType OffsetType, uint8_t Shift, int64_t Imm) {
++  const bool HasReg = !RegOffset.IsInvalid();
++  if (!HasReg) {
++    uint64_t Const {};
++    if (GuestConstantAddress(AddrNode, &Const)) {
++      return Const + static_cast<uint64_t>(Imm) < Core::GUEST_NULL_PAGE_LIMIT;
++    }
++    if (IsGuestStackPointer(AddrNode)) {
++      return false;
++    }
++  }
++  if (AddrNode.IsInvalid() || AddrNode.IsImmediate() || (HasReg && RegOffset.IsImmediate())) {
++    return true;
++  }
++
++  const uint32_t Base = AddrNode.ID().Value;
++  const uint32_t Reg = HasReg ? RegOffset.ID().Value : 0;
++  for (const auto& P : ProvenNullChecks) {
++    if (P.Base == Base && P.HasRegOffset == HasReg && Imm >= P.Imm &&
++        (!HasReg || (P.RegOffset == Reg && P.OffsetType == FEXCore::ToUnderlying(OffsetType) && P.Shift == Shift))) {
++      return false;
++    }
++  }
++  if (ProvenNullChecks.size() >= 64) {
++    // Bounds the compile-time cost of the scan; later checks just stay.
++    ProvenNullChecks.clear();
++  }
++  ProvenNullChecks.push_back({Base, Reg, HasReg, FEXCore::ToUnderlying(OffsetType), Shift, Imm});
++  return true;
++}
++
++void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
++                                      IR::MemOffsetType OffsetType, uint8_t OffsetScale, bool IsWrite) {
+   if (!CTX->Config.GuestNullChecks) {
+     return;
+   }
+ 
+-  // Compute the full effective address: a small base with a large displacement (e.g. [index + table]) is valid.
+-  auto EA = Base;
+   uint64_t Const {};
+   const auto Shift = FEXCore::ilog2(OffsetScale);
++  {
++    const bool ConstOffset = !Offset.IsInvalid() && IsInlineConstant(Offset, &Const);
++    const auto Imm = ConstOffset ? static_cast<int64_t>(Const << Shift) : 0;
++    const auto RegOffset = Offset.IsInvalid() || ConstOffset ? IR::OrderedNodeWrapper {} : Offset;
++    if (!GuestNullCheckNeeded(AddrNode, RegOffset, OffsetType, Shift, Imm)) {
++      return;
++    }
++  }
++
++  // Compute the full effective address: a small base with a large displacement (e.g. [index + table]) is valid.
++  auto EA = Base;
+   if (Offset.IsInvalid()) {
+     // Base only.
+   } else if (IsInlineConstant(Offset, &Const)) {
+@@ -933,10 +1013,13 @@ void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNode
+   EmitGuestNullTrapBranch(EA, IsWrite);
+ }
+ 
+-void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite) {
++void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite) {
+   if (!CTX->Config.GuestNullChecks) {
+     return;
+   }
++  if (!GuestNullCheckNeeded(AddrNode, IR::OrderedNodeWrapper {}, IR::MemOffsetType::SXTX, 0, ImmOffset)) {
++    return;
++  }
+ 
+   auto EA = Base;
+   if (ImmOffset) {
+@@ -1065,6 +1148,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
++    // A code block can be entered from several places: checks from another block prove nothing here.
++    ProvenNullChecks.clear();
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index a0d8ef280..87b1ee6d3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -128,9 +128,26 @@ private:
+   };
+   fextl::vector<PendingHostTrap> PendingHostTraps;
+   PendingHostTrap& AddHostTrap(uint64_t Reason, std::optional<ARMEmitter::Register> Address);
+-  void EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale,
+-                          bool IsWrite);
+-  void EmitGuestNullCheck(ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
++  // AddrNode is the IR node of Base: what is known about it at compile time decides whether a check is emitted.
++  void EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
++                          IR::MemOffsetType OffsetType, uint8_t OffsetScale, bool IsWrite);
++  void EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
++  bool GuestNullCheckNeeded(IR::OrderedNodeWrapper AddrNode, IR::OrderedNodeWrapper RegOffset, IR::MemOffsetType OffsetType,
++                            uint8_t Shift, int64_t Imm);
++  bool GuestConstantAddress(IR::OrderedNodeWrapper Node, uint64_t* Value) const;
++  bool IsGuestStackPointer(IR::OrderedNodeWrapper Node) const;
++  // What the checks already emitted in the current code block prove (reset at each block): Base + Imm (+ the
++  // register offset, when there is one) is at or above the null page. The IR is SSA, so a node's value never
++  // changes, and a code block runs straight through: a later access the earlier check covers needs no check.
++  struct ProvenNullCheck {
++    uint32_t Base;
++    uint32_t RegOffset;
++    bool HasRegOffset;
++    uint8_t OffsetType;
++    uint8_t Shift;
++    int64_t Imm;
++  };
++  fextl::vector<ProvenNullCheck> ProvenNullChecks;
+   void EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite);
+   void EmitPendingHostTraps();
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 566af7cbc..ab28f56ed 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -706,7 +706,7 @@ DEF_OP(LoadMem) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, false);
++  EmitGuestNullCheck(Op->Addr, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, false);
+   const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+@@ -742,7 +742,7 @@ DEF_OP(LoadMem) {
+ DEF_OP(LoadMemPair) {
+   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
+   const auto Addr = GetReg(Op->Addr);
+-  EmitGuestNullCheck(Addr, Op->Offset, false);
++  EmitGuestNullCheck(Op->Addr, Addr, Op->Offset, false);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     const auto Dst1 = GetReg(Op->OutValue1);
+@@ -771,7 +771,7 @@ DEF_OP(LoadMemTSO) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, false);
++  EmitGuestNullCheck(Op->Addr, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, false);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     LOGMAN_THROW_A_FMT(Op->Offset.IsInvalid() || CTX->HostFeatures.SupportsTSOImm9, "unexpected offset");
+@@ -1372,7 +1372,7 @@ DEF_OP(VLoadVectorElement) {
+   const auto Dst = GetVReg(Node);
+   const auto DstSrc = GetVReg(Op->DstSrc);
+   const auto MemReg = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemReg, 0, false);
++  EmitGuestNullCheck(Op->Addr, MemReg, 0, false);
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
+                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
+@@ -1410,7 +1410,7 @@ DEF_OP(VStoreVectorElement) {
+ 
+   const auto Value = GetVReg(Op->Value);
+   const auto MemReg = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemReg, 0, true);
++  EmitGuestNullCheck(Op->Addr, MemReg, 0, true);
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
+                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
+@@ -1446,7 +1446,7 @@ DEF_OP(VBroadcastFromMem) {
+ 
+   const auto Dst = GetVReg(Node);
+   const auto MemReg = GetReg(Op->Address);
+-  EmitGuestNullCheck(MemReg, 0, false);
++  EmitGuestNullCheck(Op->Address, MemReg, 0, false);
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
+                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
+@@ -1660,7 +1660,7 @@ DEF_OP(StoreMem) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, true);
++  EmitGuestNullCheck(Op->Addr, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, true);
+   const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+@@ -1773,7 +1773,7 @@ DEF_OP(StoreMemPair) {
+   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
+   const auto OpSize = IROp->Size;
+   const auto Addr = GetReg(Op->Addr);
+-  EmitGuestNullCheck(Addr, Op->Offset, true);
++  EmitGuestNullCheck(Op->Addr, Addr, Op->Offset, true);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     const auto Src1 = GetZeroableReg(Op->Value1);
+@@ -1801,7 +1801,7 @@ DEF_OP(StoreMemTSO) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
+-  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, true);
++  EmitGuestNullCheck(Op->Addr, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, true);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     LOGMAN_THROW_A_FMT(Op->Offset.IsInvalid() || CTX->HostFeatures.SupportsTSOImm9, "unexpected offset");
+@@ -2534,7 +2534,7 @@ DEF_OP(VStoreNonTemporal) {
+   const auto Value = GetVReg(Op->Value);
+   const auto MemReg = GetReg(Op->Addr);
+   const auto Offset = Op->Offset;
+-  EmitGuestNullCheck(MemReg, Offset, true);
++  EmitGuestNullCheck(Op->Addr, MemReg, Offset, true);
+ 
+   if (Is256Bit) {
+     const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
+@@ -2562,7 +2562,7 @@ DEF_OP(VStoreNonTemporalPair) {
+ 
+   const auto MemReg = GetReg(Op->Addr);
+   const auto Offset = Op->Offset;
+-  EmitGuestNullCheck(MemReg, Offset, true);
++  EmitGuestNullCheck(Op->Addr, MemReg, Offset, true);
+ 
+   stnp(ValueLow.Q(), ValueHigh.Q(), MemReg, Offset);
+ }
+@@ -2578,7 +2578,7 @@ DEF_OP(VLoadNonTemporal) {
+   const auto Dst = GetVReg(Node);
+   const auto MemReg = GetReg(Op->Addr);
+   const auto Offset = Op->Offset;
+-  EmitGuestNullCheck(MemReg, Offset, false);
++  EmitGuestNullCheck(Op->Addr, MemReg, Offset, false);
+ 
+   if (Is256Bit) {
+     const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,62 @@
+From 160ac09b7b42dc52a6199a46c216186e725e50df Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:26:06 -0300
+Subject: [PATCH 08/14] FEXCore: ARM64EC: smaller per-thread lookup cache (68
+ MB instead of 272 MB)
+
+On Horizon every allocation is committed memory and every thread of an ARM64EC process gets a
+lookup cache, native-only threads included (DXVK workers). 272 MB each ran the arena out
+(boot 36). Cover 2^34 of guest VA (aliases are rejected by the full-RIP compare), 32 MB of L2
+pages, 4 MB of L1.
+---
+ FEXCore/Source/Interface/Context/Context.h  | 9 +++++++++
+ FEXCore/Source/Interface/Core/LookupCache.h | 9 +++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 47aa90297..17d03d10f 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -345,7 +345,16 @@ public:
+   TrackingStructure BlockDebuggerTracker {};
+ public:
+   struct {
++#if defined(_M_ARM64EC) || defined(_M_ARM64) // Horizon: ARM64EC and WOW64 frontends
++    // Horizon port: the lookup cache's page table is per thread and, with no demand paging there,
++    // fully committed. 2^34 covers the guest's address space (Wine's arena starts at 8 GB); higher
++    // addresses alias, which the L2 lookup and the dispatcher already reject by comparing the full RIP.
++    // DS3 (boot 1217m): ~35 x86 threads at 41 MB each ran the arena out; 2^32 makes the table 8 MB a thread.
++    // The game's code (0x14xxxxxxx) and Wine's arena (0x2..-0x3d.......) then alias: only cache misses.
++    uint64_t VirtualMemSize {1ULL << 32};
++#else
+     uint64_t VirtualMemSize {1ULL << 36};
++#endif
+     uint64_t TSCScale = 0;
+ 
+     // Used if the JIT needs to have its interrupt fault code emitted.
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d48560..85cd22693 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -463,9 +463,18 @@ private:
+   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
+   // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
+   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
++#if defined(_M_ARM64EC) || defined(_M_ARM64) // Horizon: ARM64EC and WOW64 frontends
++  // Horizon port: every thread of the process (DXVK's workers included, which never run x86 code)
++  // gets one of these and it is all committed memory: 4 MB of L1 and 32 MB of L2 pages at most
++  // (when the L2 pages run out the cache is cleared, as with the 128 MB default).
++  constexpr static size_t MAX_L1_ENTRIES = 256 * 1024; // Must be a power of 2
++
++  constexpr static size_t CODE_SIZE = 32 * 1024 * 1024;
++#else
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+ 
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
++#endif
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+ 
+-- 
+2.50.1.windows.1
+

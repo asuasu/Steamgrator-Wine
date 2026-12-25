@@ -1,0 +1,674 @@
+From 59e960531244aa8eda661ded5971b82c1a452041 Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:49:34 -0300
+Subject: [PATCH 14/14] Horizon: call-ret ring, ret miss to a shared L1 lookup,
+ block header lookup
+
+Three code-size options found by comparing generated ARM64 on Dark Souls III,
+all default off and set per game:
+
+- CallRetRing: the call-ret stack is a power-of-two ring aligned to its size,
+  so push and pop wrap with bfxil instead of bounds checks and resets.
+- RetMissDispatch: a ret that misses the call-ret stack stores its target and
+  jumps to a shared L1 lookup in the dispatcher instead of inlining it. Misses
+  must not go straight to the dispatcher loop: with DisableL2Cache that skips
+  L1 and every miss went through CompileBlock.
+- BlockHeaderLookup: blocks no longer store their header pointer on entry; a
+  bitmap of block starts in the code buffer finds it from the host PC when a
+  fault or trap needs it.
+
+The new dispatcher entry point is rebased to the executable alias like the
+others; on Horizon (separate RW and RX aliases) it crashed on the first miss.
+CodeSizeValidation HZ_DUMPDISP=1 prints dispatcher entry points and frame
+offsets so tools/fex-local can compare dispatcher code across builds.
+---
+ .../Source/Interface/Config/Config.json.in    | 29 +++++++++++++
+ FEXCore/Source/Interface/Context/Context.cpp  |  9 +++-
+ FEXCore/Source/Interface/Context/Context.h    |  1 +
+ .../Core/ArchHelpers/Arm64Emitter.cpp         | 42 +++++++++++++++++++
+ .../Interface/Core/ArchHelpers/Arm64Emitter.h | 14 +++++++
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  | 12 ++++++
+ FEXCore/Source/Interface/Core/CPUBackend.h    |  3 ++
+ FEXCore/Source/Interface/Core/Core.cpp        |  4 ++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 33 +++++++++++++--
+ .../Interface/Core/Dispatcher/Dispatcher.h    |  1 +
+ .../Source/Interface/Core/JIT/BranchOps.cpp   | 29 ++++++++-----
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  9 +++-
+ .../Core/SharedCodeBufferManager.cpp          | 15 +++++++
+ .../Interface/Core/SharedCodeBufferManager.h  | 32 ++++++++++++++
+ FEXCore/include/FEXCore/Core/CoreState.h      |  2 +
+ .../FEXCore/Debug/InternalThreadState.h       |  9 ++++
+ Source/Tools/CodeSizeValidation/Main.cpp      | 21 ++++++++++
+ Source/Windows/Common/CallRetStack.h          | 27 ++++++------
+ Source/Windows/WOW64/Module.cpp               |  4 +-
+ 19 files changed, 266 insertions(+), 30 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 3414c7c29..ea48c4577 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -344,6 +344,35 @@
+           "as the guard page fault does upstream (Horizon has no faults)."
+         ]
+       },
++      "CallRetRing": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "steamgrator-switch2: the call-ret stack is a ring aligned to its size: a push or pop wraps the pointer",
++          "(sub/add + bfxil) instead of checking the ends of the stack (a load, a compare and a branch each). The",
++          "frontend must allocate the stack aligned to its size (the Windows frontends do, the Linux one does not)."
++        ]
++      },
++      "RetMissDispatch": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "steamgrator-switch2: when a ret misses the call-ret stack, jump to a shared L1 lookup in the dispatcher",
++          "(2 instructions) instead of inlining it (8 instructions in every ret). Only misses pay the extra jump."
++        ]
++      },
++      "BlockHeaderLookup": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "steamgrator-switch2: blocks do not store their header address in the thread state on entry and after each",
++          "call (adr + str). A host PC is mapped to its block when it is needed (traps, suspend, faults) through a",
++          "bitmap of block starts kept by each code buffer."
++        ]
++      },
+       "DisableL2Cache": {
+         "Type": "bool",
+         "Default": "true",
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 75457fe56..8bdeb2884 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -57,7 +57,14 @@ FEXCore::CPUID::FunctionResults FEXCore::Context::ContextImpl::RunCPUIDFunctionN
+ }
+ 
+ bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const {
+-  return Thread->CPUBackend->IsAddressInCodeBuffer(Address) || CodeCache.IsAddressInMappedCodeBuffer(Address);
++  const bool In = Thread->CPUBackend->IsAddressInCodeBuffer(Address) || CodeCache.IsAddressInMappedCodeBuffer(Address);
++  if (In && Config.BlockHeaderLookup) {
++    // steamgrator-switch2: fault handlers ask this with the faulting PC before they look at the current block
++    // (IsAddressInCurrentBlock, IsCurrentBlockSingleInst, HandleUnalignedAccess): blocks don't store their header on
++    // entry with BlockHeaderLookup, so point the frame at the block holding the PC now.
++    Thread->CurrentFrame->State.InlineJITBlockHeader = Thread->CPUBackend->FindBlockHeader(Address);
++  }
++  return In;
+ }
+ 
+ bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 8a5086b06..8357d7b5b 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -391,6 +391,7 @@ public:
+     FEX_CONFIG_OPT(ABILocalFlags, ABILOCALFLAGS);
+     FEX_CONFIG_OPT(TSOBackpatchPadding, TSOBACKPATCHPADDING);
+     FEX_CONFIG_OPT(CooperativeSuspend, COOPERATIVESUSPEND);
++    FEX_CONFIG_OPT(BlockHeaderLookup, BLOCKHEADERLOOKUP);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+ 
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 7ba906656..59701c425 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -1159,4 +1159,46 @@ void Arm64Emitter::EmitCallRetBottomReset() {
+   (void)Bind(&NotBottom);
+ }
+ 
++unsigned Arm64Emitter::CallRetRingBits() {
++  return FEXCore::ilog2(FEXCore::Core::InternalThreadState::CallRetStackBytes(CallRetStackKB()));
++}
++
++void Arm64Emitter::EmitCallRetPushPrepare() {
++  if (!CallRetRing()) {
++    EmitCallRetBottomReset();
++    return;
++  }
++  // The stack is aligned to its size: keep the high bits, wrap the low ones. Below the bottom a push lands at the top,
++  // over the oldest entry, which is only a guess checked on ret.
++  sub(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, 0x10);
++  bfxil(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, TMP1, 0, CallRetRingBits());
++}
++
++void Arm64Emitter::EmitCallRetStore(ARMEmitter::Register A, ARMEmitter::Register B) {
++  if (CallRetRing()) {
++    stp<ARMEmitter::IndexType::OFFSET>(A.X(), B.X(), REG_CALLRET_SP, 0);
++  } else {
++    stp<ARMEmitter::IndexType::PRE>(A.X(), B.X(), REG_CALLRET_SP, -0x10);
++  }
++}
++
++void Arm64Emitter::EmitCallRetAdvance(ARMEmitter::Register Tmp) {
++  if (CallRetRing()) {
++    add(ARMEmitter::Size::i64Bit, Tmp, REG_CALLRET_SP, 0x10);
++    bfxil(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, Tmp, 0, CallRetRingBits());
++  } else {
++    add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++  }
++}
++
++void Arm64Emitter::EmitCallRetPop(ARMEmitter::Register A, ARMEmitter::Register B, ARMEmitter::Register Tmp) {
++  if (CallRetRing()) {
++    ldp<ARMEmitter::IndexType::OFFSET>(A.X(), B.X(), REG_CALLRET_SP, 0);
++    EmitCallRetAdvance(Tmp);
++  } else {
++    EmitCallRetTopReset();
++    ldp<ARMEmitter::IndexType::POST>(A.X(), B.X(), REG_CALLRET_SP, 0x10);
++  }
++}
++
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index ceb7b1e32..30922b0c7 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -171,6 +171,18 @@ protected:
+   // steamgrator-switch2: before a push to the call-ret stack, only with CallRetStackKB under 4096 (the bottom then has
+   // no guard page of its own to rely on). Clobbers TMP1, not NZCV.
+   void EmitCallRetBottomReset();
++  // steamgrator-switch2: a push to the call-ret stack is EmitCallRetPushPrepare(), then anything that does not touch
++  // REG_CALLRET_SP (TMP1 is free again), then EmitCallRetStore(A, B). With CallRetRing the prepare moves the pointer
++  // down with wrap-around (clobbers TMP1) and the store has no writeback; otherwise it is EmitCallRetBottomReset and a
++  // pre-indexed store.
++  void EmitCallRetPushPrepare();
++  void EmitCallRetStore(ARMEmitter::Register A, ARMEmitter::Register B);
++  // A pop into A, B: with CallRetRing a load and a wrapping increment (clobbers Tmp), otherwise EmitCallRetTopReset and
++  // a post-indexed load. Tmp must differ from A and B.
++  void EmitCallRetPop(ARMEmitter::Register A, ARMEmitter::Register B, ARMEmitter::Register Tmp);
++  // Moves the pointer up by one entry (after a load without writeback), clobbering Tmp.
++  void EmitCallRetAdvance(ARMEmitter::Register Tmp);
++  unsigned CallRetRingBits();
+   void FillStaticRegs(FillStaticRegOptions Options);
+ 
+ 
+@@ -330,6 +342,8 @@ protected:
+   FEX_CONFIG_OPT(Disassemble, DISASSEMBLE);
+ #endif
+   FEX_CONFIG_OPT(CallRetStackKB, CALLRETSTACKKB);
++  FEX_CONFIG_OPT(CallRetRing, CALLRETRING);
++  FEX_CONFIG_OPT(RetMissDispatch, RETMISSDISPATCH);
+ };
+ 
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ddeb2b837..3450ab9b7 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -346,6 +346,18 @@ namespace CPU {
+     return nullptr;
+   }
+ 
++  uintptr_t CPUBackend::FindBlockHeader(uintptr_t HostPC) const {
++    if (auto Found = CurrentCodeBuffer->FindBlockStart(HostPC)) {
++      return Found;
++    }
++    for (const auto& Buffer : SignalHandlerCodeBuffers) {
++      if (auto Found = Buffer->FindBlockStart(HostPC)) {
++        return Found;
++      }
++    }
++    return 0;
++  }
++
+   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
+     const auto CheckCodeBuffer = [](const CodeBuffer& Buffer, uintptr_t Address) {
+       const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index c6e506c34..3150b8cb8 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -143,6 +143,9 @@ namespace CPU {
+     // generations differ (CpuStateFrame::CodeBufferGeneration).
+     virtual void UpdateCodeBuffer() {}
+ 
++    // steamgrator-switch2 (BlockHeaderLookup): the JITCodeHeader of the block holding HostPC, 0 if none
++    uintptr_t FindBlockHeader(uintptr_t HostPC) const;
++
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index a3b2cf7de..16b5daa41 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -157,6 +157,10 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
+ 
+ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   const auto Frame = Thread->CurrentFrame;
++  if (Config.BlockHeaderLookup) {
++    // steamgrator-switch2: blocks don't store their header on entry; find it from the PC
++    Frame->State.InlineJITBlockHeader = Thread->CPUBackend->FindBlockHeader(HostPC);
++  }
+   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+   auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 151abe62c..e7574398b 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -85,6 +85,9 @@ void Dispatcher::RelocateToExecutableAlias() {
+          &ThreadDispatchCPUIDHandler,
+          &ThreadDispatchRemoveCodeEntry,
+          &ExitFunctionLinkerAddress,
++         // steamgrator-switch2: every dispatcher entry point the JIT jumps to must be listed here, or on Horizon
++         // (separate RW and RX aliases) it points at the non-executable alias
++         &RetMissL1LookupAddress,
+          &SignalHandlerReturnAddress,
+          &SignalHandlerReturnAddressRT,
+          &GuestSignal_SynchronousFault,
+@@ -193,7 +196,9 @@ void Dispatcher::EmitDispatcher() {
+ 
+   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+   // using the call-ret stack to avoid unbalancing it.
+-  EmitCallRetTopReset();
++  if (!CallRetRing()) {
++    EmitCallRetTopReset();
++  }
+   // steamgrator-switch2: a thread on an old code buffer must not return into it through the call-ret stack: through
+   // the loop top it reaches CompileBlock, which moves it to the newest buffer
+   EmitCodeBufferGenerationDiff();
+@@ -204,7 +209,7 @@ void Dispatcher::EmitDispatcher() {
+   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+-  add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++  EmitCallRetAdvance(TMP1);
+   ret(TMP2);
+ 
+   // Enter JIT
+@@ -366,6 +371,25 @@ void Dispatcher::EmitDispatcher() {
+ #endif
+   };
+ 
++  {
++    // steamgrator-switch2 (RetMissDispatch): a ret that misses the call-ret stack stores its target in State.rip and
++    // comes here. The same L1 lookup the JIT used to inline in every ret: the block on a hit, the dispatcher loop
++    // otherwise (with DisableL2Cache the loop does not look at L1 and goes to CompileBlock). Preserves NZCV.
++    RetMissL1LookupAddress = GetCursorAddress<uint64_t>();
++    ARMEmitter::ForwardLabel L1Miss;
++    ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    add(TMP1, TMP1, TMP2);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    sub(TMP1, TMP1, TMP3);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &L1Miss);
++    br(TMP2);
++    (void)Bind(&L1Miss);
++    ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
++    br(TMP2);
++  }
++
+   {
+     ExitFunctionLinkerAddress = GetCursorAddress<uint64_t>();
+     EmitSignalGuardedRegion([&]() {
+@@ -541,8 +565,8 @@ void Dispatcher::EmitDispatcher() {
+ 
+     // load static regs
+     FillStaticRegs();
+-    EmitCallRetBottomReset();
+-    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++    EmitCallRetPushPrepare();
++    EmitCallRetStore(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr);
+ 
+     // Now go back to the regular dispatcher loop
+     (void)b(&LoopTop);
+@@ -2857,6 +2881,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     auto& Ptrs = Thread->CurrentFrame->Pointers;
+ 
+     Ptrs.DispatcherLoopTop = AbsoluteLoopTopAddress;
++    Ptrs.RetMissL1Lookup = RetMissL1LookupAddress;
+     Ptrs.DispatcherLoopTopFillSRA = AbsoluteLoopTopAddressFillSRA;
+     Ptrs.DispatcherLoopTopEnterEC = AbsoluteLoopTopAddressEnterEC;
+     Ptrs.DispatcherLoopTopEnterECFillSRA = AbsoluteLoopTopAddressEnterECFillSRA;
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 4dc4e42d2..ea2dd4fd0 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -77,6 +77,7 @@ private:
+   uint64_t ThreadStopHandlerAddress {};
+   uint64_t ThreadStopHandlerAddressSpillSRA {};
+   uint64_t AbsoluteLoopTopAddress {};
++  uint64_t RetMissL1LookupAddress {};
+   uint64_t AbsoluteLoopTopAddressFillSRA {};
+   uint64_t AbsoluteLoopTopAddressEnterEC {};
+   uint64_t AbsoluteLoopTopAddressEnterECFillSRA {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index dde193fd5..28bd603ee 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -169,12 +169,12 @@ DEF_OP(ExitFunction) {
+         if (!Op->CallReturnBlock.IsInvalid()) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-          EmitCallRetBottomReset();
++          EmitCallRetPushPrepare();
+           (void)adr(TMP1, &l_CallReturn);
+-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++          EmitCallRetStore(CallReturnAddressReg, TMP1);
+         } else {
+-          EmitCallRetBottomReset();
+-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++          EmitCallRetPushPrepare();
++          EmitCallRetStore(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr);
+         }
+       } else if (Op->Hint == IR::BranchHint::CheckTF) {
+         ARMEmitter::ForwardLabel TFUnset;
+@@ -199,10 +199,19 @@ DEF_OP(ExitFunction) {
+ 
+     if (Op->Hint == IR::BranchHint::Return) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+-      EmitCallRetTopReset();
+-      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
++      EmitCallRetPop(TMP1, TMP2, TMP3);
+       sub(TMP1, TMP1, RipReg.X());
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      if (RetMissDispatch()) {
++        // steamgrator-switch2: a miss goes to the dispatcher's shared L1 lookup (Pointers.RetMissL1Lookup), the same
++        // lookup this used to inline. Not straight to the dispatcher loop: with DisableL2Cache that skips L1 and every
++        // miss went through CompileBlock, which broke Dark Souls III (R1 attacks stopped after the first).
++        str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.RetMissL1Lookup));
++        (void)Bind(&SkipFullLookup);
++        ret(TMP2);
++        return;
++      }
+     }
+ 
+     // L1 Cache
+@@ -227,12 +236,12 @@ DEF_OP(ExitFunction) {
+       if (!Op->CallReturnBlock.IsInvalid()) {
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-        EmitCallRetBottomReset();
++        EmitCallRetPushPrepare();
+         (void)adr(TMP1, &l_CallReturn);
+-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++        EmitCallRetStore(CallReturnAddressReg, TMP1);
+       } else {
+-        EmitCallRetBottomReset();
+-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++        EmitCallRetPushPrepare();
++        EmitCallRetStore(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr);
+       }
+       blr(TMP2);
+       (void)Bind(&l_CallReturn);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 09e324c6c..2539f1159 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -856,8 +856,11 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+-  adr_OrRestart(TMP1, &HeaderLabel);
+-  str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++  // steamgrator-switch2: with BlockHeaderLookup the header is found from the host PC when needed instead
++  if (!CTX->Config.BlockHeaderLookup) {
++    adr_OrRestart(TMP1, &HeaderLabel);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++  }
+ 
+   if (CheckTF) {
+     EmitTFCheck();
+@@ -1464,6 +1467,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+     // Copy over CodeBuffer contents (through the writable alias when RW/RX are split)
+     memcpy(CurrentCodeBuffer->ToWritable(AllocatedInfo.BufferAllocationOffset), TempCodeBuffer, CodeData.Size);
++    CurrentCodeBuffer->MarkBlockStart(CodeData.BlockBegin);
+   }
+ 
+   TempCodeBufferAllocator.DelayedDisownBuffer();
+@@ -1520,6 +1524,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+ 
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+   memcpy(CurrentCodeBuffer->ToWritable(Dest), HostBytes.data(), HostBytes.size());
++  CurrentCodeBuffer->MarkBlockStart(Dest);
+   FEXCore::JITMemory::Publish(Dest, HostBytes.size());
+ 
+   CPUBackend::CompiledCode Result;
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 3db6003ee..4ea1fe7dc 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -2,6 +2,7 @@
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
+ 
++#include <FEXCore/Config/Config.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -47,6 +48,17 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+ 
+   LookupCache = fextl::make_unique<GuestToHostMap>();
+ 
++  {
++    FEX_CONFIG_OPT(BlockHeaderLookup, BLOCKHEADERLOOKUP);
++    if (BlockHeaderLookup()) {
++      BlockStartsSize = AlignUp(UsableSize() / 16 / 8, FEXCore::Utils::FEX_PAGE_SIZE);
++      BlockStarts = static_cast<std::atomic<uint64_t>*>(FEXCore::Allocator::VirtualAlloc(BlockStartsSize));
++      if (!BlockStarts) {
++        LogMan::Msg::AFmt("Couldn't allocate the block start bitmap ({} KB)", BlockStartsSize >> 10);
++      }
++    }
++  }
++
+   CodeBufferEnd = Ptr + UsableSize();
+   CodeBufferOffset = Ptr;
+ }
+@@ -56,6 +68,9 @@ CodeBuffer::~CodeBuffer() {
+   LogMan::Msg::EFmt("JIT code buffer generation {} freed ({} MB, {} MB used)", Generation, AllocatedSize >> 20,
+                     AllocatedSpaceUsed() >> 20);
+   FEXCore::JITMemory::Free(Ptr);
++  if (BlockStarts) {
++    FEXCore::Allocator::VirtualFree(BlockStarts, BlockStartsSize);
++  }
+ }
+ 
+ SharedCodeBufferManager::SharedCodeBufferManager() {
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index 77dd4746f..90db54aa2 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -13,6 +13,8 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ 
++#include <atomic>
++#include <bit>
+ #include <cstddef>
+ #include <cstdint>
+ 
+@@ -35,6 +37,33 @@ struct CodeBuffer {
+   // steamgrator-switch2: which allocation this is (1, 2, ...), see CpuStateFrame::CodeBufferGeneration
+   uint64_t Generation {};
+ 
++  // steamgrator-switch2 (BlockHeaderLookup): one bit per 16 bytes of the buffer, set at the start (JITCodeHeader) of
++  // each block before it is published. FindBlockStart returns the start of the block holding Address (the nearest
++  // start at or below it), or 0 when Address is not in the used part of the buffer or no bitmap is kept.
++  void MarkBlockStart(const uint8_t* Block) {
++    if (!BlockStarts) {
++      return;
++    }
++    const size_t Index = (Block - Ptr) / 16;
++    BlockStarts[Index / 64].fetch_or(1ULL << (Index % 64), std::memory_order_release);
++  }
++  uintptr_t FindBlockStart(uintptr_t Address) const {
++    const auto Base = reinterpret_cast<uintptr_t>(Ptr);
++    if (!BlockStarts || Address < Base || Address >= reinterpret_cast<uintptr_t>(CodeBufferOffset.load(std::memory_order_acquire))) {
++      return 0;
++    }
++    const size_t Index = (Address - Base) / 16;
++    size_t Word = Index / 64;
++    uint64_t Bits = BlockStarts[Word].load(std::memory_order_acquire) & (~0ULL >> (63 - Index % 64));
++    while (!Bits) {
++      if (Word == 0) {
++        return 0;
++      }
++      Bits = BlockStarts[--Word].load(std::memory_order_acquire);
++    }
++    return Base + 16 * (Word * 64 + 63 - std::countl_zero(Bits));
++  }
++
+   // Atomically allocate a fixed size buffer out of the current allocated codebuffer.
+   // Lockless because it's just a linear allocator.
+   struct CodeBufferAllocation {
+@@ -115,6 +144,9 @@ private:
+ 
+   // Code buffer allocation information.
+   std::atomic<uint8_t*> CodeBufferOffset {};
++
++  std::atomic<uint64_t>* BlockStarts {};
++  size_t BlockStartsSize {};
+ };
+ 
+ /**
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index b9ec0eff5..04df11ddc 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -434,6 +434,8 @@ struct JITPointers {
+   uint64_t F64FYL2XP1Handler {};
+   uint64_t F64FPREMHandler {};
+   uint64_t F64FPREM1Handler {};
++  // steamgrator-switch2 (RetMissDispatch): L1 lookup of State.rip, then the block or the dispatcher
++  uint64_t RetMissL1Lookup {};
+   /**  @} */
+ 
+   // Copy of process-wide named vector constants data.
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index fea2e643b..9857cd0a3 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -112,6 +112,15 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+   static constexpr size_t CALLRET_STACK_SIZE {0x400000};
+   // steamgrator-switch2: this thread's (CallRetStackKB; CALLRET_STACK_SIZE where nothing sets it)
+   size_t CallRetStackSize {CALLRET_STACK_SIZE};
++  // steamgrator-switch2: the call-ret stack size for CallRetStackKB: 256 KiB to CALLRET_STACK_SIZE, a power of two
++  // (CallRetRing wraps with a mask). The JIT and the frontend both use this.
++  static constexpr size_t CallRetStackBytes(uint64_t Kb) {
++    size_t Size = 256 * 1024;
++    while (Size < CALLRET_STACK_SIZE && Size * 2 <= Kb * 1024) {
++      Size *= 2;
++    }
++    return Size;
++  }
+ 
+   // The low address of the call-ret stack allocation (not including guard pages)
+   void* CallRetStackBase {};
+diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
+index 322d4355f..bf198255a 100644
+--- a/Source/Tools/CodeSizeValidation/Main.cpp
++++ b/Source/Tools/CodeSizeValidation/Main.cpp
+@@ -3,6 +3,7 @@
+ #include "Common/HostFeatures.h"
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/Core/DiskCache.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/fextl/fmt.h>
+@@ -541,6 +542,26 @@ static int RunImage(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThrea
+     return 1;
+   }
+   RawImageOutput = true;
++  // Switch 2 port: HZ_DUMPDISP=1 prints the dispatcher entry points the JIT jumps to (raw words, for objdump) and the
++  // frame offsets the JIT loads them from, so tools/fex-local can compare dispatcher code across builds.
++  if (getenv("HZ_DUMPDISP")) {
++    auto& P = Thread->CurrentFrame->Pointers;
++    auto Dump = [](const char* Name, uint64_t Addr, size_t Words) {
++      fextl::fmt::print("DISP {} {:x}", Name, Addr);
++      for (size_t i = 0; i < Words; i++) {
++        uint32_t W;
++        memcpy(&W, reinterpret_cast<const void*>(Addr + i * 4), 4);
++        fextl::fmt::print(" {:08x}", W);
++      }
++      fextl::fmt::print("\n");
++    };
++    Dump("RetMissL1Lookup", P.RetMissL1Lookup, 12);
++    Dump("DispatcherLoopTop", P.DispatcherLoopTop, 48);
++    fextl::fmt::print("OFFSET DispatcherLoopTop {} RetMissL1Lookup {} rip {} L1Pointer {}\n",
++                      offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
++                      offsetof(FEXCore::Core::CpuStateFrame, Pointers.RetMissL1Lookup),
++                      offsetof(FEXCore::Core::CpuStateFrame, State.rip), offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++  }
+   size_t Pos = 0;
+   while (Pos < List.size()) {
+     size_t End = List.find('\n', Pos);
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index a9367ff92..f9d6a81b0 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -22,21 +22,22 @@ CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
+ 
+ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+   // steamgrator-switch2: the size from CallRetStackKB (256 KiB to 4 MiB): all of it is committed memory on Horizon,
+-  // ~60 threads in a big game. Under 4 MiB the JIT checks the bottom before each push.
++  // ~60 threads in a big game. With CallRetRing the pointer wraps around the ends; without it, under 4 MiB the JIT
++  // checks the bottom before each push.
+   FEX_CONFIG_OPT(CallRetStackKB, CALLRETSTACKKB);
+-  constexpr uint64_t MaxKb = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 1024;
+-  uint64_t Kb = CallRetStackKB();
+-  Kb = Kb < 256 ? 256 : Kb > MaxKb ? MaxKb : Kb;
+-  const size_t Size = (Kb * 1024) & ~(size_t)(FEXCore::Utils::FEX_PAGE_SIZE * 4 - 1); // Size / 4 stays page aligned
++  // A power of two (CallRetRing wraps the pointer with a mask), so Size / 4 stays page aligned
++  const size_t Size = FEXCore::Core::InternalThreadState::CallRetStackBytes(CallRetStackKB());
+   Thread->CallRetStackSize = Size;
+ 
+-  // Allocate the call-ret stack with guard pages on both sides
+-  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
++  // Reserve twice the size and use the part aligned to the size (CallRetRing), with guard pages on both sides
++  const size_t Reserve = 2 * Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
++  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, Reserve, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+ 
+-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
+-  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE, FEXCore::Allocator::THPControl::Disable);
++  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, Reserve);
++  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, Reserve, FEXCore::Allocator::THPControl::Disable);
+ 
+-  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
++  const uintptr_t Aligned = (reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE + Size - 1) & ~(uintptr_t)(Size - 1);
++  Thread->CallRetStackBase = reinterpret_cast<void*>(Aligned);
+   ::VirtualAlloc(Thread->CallRetStackBase, Size, MEM_COMMIT, PAGE_READWRITE);
+ 
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+@@ -46,8 +47,10 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+ }
+ 
+ void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+-  auto CallRetStackInfo = GetInfoThread(Thread);
+-  ::VirtualFree(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase), 0, MEM_RELEASE);
++  // The reservation starts below the aligned stack (InitializeThread)
++  MEMORY_BASIC_INFORMATION Info {};
++  ::VirtualQuery(Thread->CallRetStackBase, &Info, sizeof(Info));
++  ::VirtualFree(Info.AllocationBase, 0, MEM_RELEASE);
+ }
+ 
+ bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 7d5a3bd13..e446190d6 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -633,7 +633,9 @@ public:
+       const uint64_t Top = Base + GetTLS().ThreadState()->CallRetStackSize;
+       uint64_t& CallRetSp = Frame->State.callret_sp;
+       if (CallRetSp >= Base && CallRetSp + 0x10 <= Top && *reinterpret_cast<const uint32_t*>(CallRetSp) == ReturnRIP) {
+-        CallRetSp += 0x10;
++        // With CallRetRing the stack is aligned to its size and the pointer wraps (Arm64Emitter::EmitCallRetAdvance)
++        const uint64_t Size = Top - Base;
++        CallRetSp = Base + ((CallRetSp + 0x10 - Base) & (Size - 1));
+       }
+       if (CallRetSp < Base + FEXCore::Utils::FEX_PAGE_SIZE || CallRetSp > Top) {
+         CallRetSp = Info.DefaultLocation;
+-- 
+2.50.1.windows.1
+

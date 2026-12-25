@@ -1,0 +1,123 @@
+From e11eaa8e060215caf36350f5660e032a6079b1f4 Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:40:00 -0300
+Subject: [PATCH 09/14] WOW64: Horizon support (split JIT memory, fault-free
+ host traps, cooperative suspend)
+
+The 32-bit (WoW64) frontend, libwow64fex.dll, with what patches 0001, 0003 and 0004 gave the ARM64EC one.
+Horizon can't deliver memory faults or BRK exceptions to the process: both are fatal.
+ - UnixLib::TryInstallSplitJITMemory() before the context exists (RW/RX JIT through kaiHEN, 0001).
+ - Pointers.HostTrapHandler: HOST_TRAP_GUEST_NULL_ACCESS raises the access violation the kernel would have
+   (GuestNullChecks=1); HOST_TRAP_SUSPEND_DOORBELL is the brk #0xCAFE path of HandleSuspendInterrupt without
+   the BRK (CooperativeSuspend=1): reconstruct, clear the doorbell, NtYieldExecution so Wine services the
+   suspend, reload from the WOW64 context and go back to the dispatcher.
+0008's smaller lookup cache also applies here (_M_ARM64).
+---
+ Source/Windows/WOW64/Module.cpp | 70 +++++++++++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 855846240..cd09bb900 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -14,6 +14,7 @@ $end_info$
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/Core/DiskCacheFileMapper.h>
++#include <FEXCore/Core/HostTrap.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Config/Config.h>
+@@ -621,6 +622,72 @@ public:
+   }
+ };
+ 
++extern "C" NTSTATUS WINAPI NtYieldExecution();
++
++namespace Exception {
++static CONTEXT NativeContextFromHostTrap(const FEXCore::Core::HostTrapContext& Trap) {
++  CONTEXT Native {};
++  Native.ContextFlags = CONTEXT_ARM64_FULL;
++  static_assert(sizeof(Native.X) == sizeof(Trap.X));
++  memcpy(Native.X, Trap.X, sizeof(Trap.X));
++  Native.Sp = Trap.Sp;
++  Native.Pc = Trap.Pc;
++  Native.Cpsr = static_cast<uint32_t>(Trap.Nzcv);
++  Native.Fpcr = static_cast<uint32_t>(Trap.Fpcr);
++  Native.Fpsr = static_cast<uint32_t>(Trap.Fpsr);
++  static_assert(sizeof(Native.V) == sizeof(Trap.V));
++  memcpy(Native.V, Trap.V, sizeof(Trap.V));
++  return Native;
++}
++
++// Fault-free traps out of JIT code (FEXCore/Core/HostTrap.h), for hosts where faults and BRK are fatal (Horizon).
++// The context equals what a host fault at the trap site would have given, so the fault paths of
++// BTCpuResetToConsistentStateImpl apply unchanged.
++static void HostTrapHandler(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Core::HostTrapContext* Trap) {
++  auto Thread = Frame->Thread;
++  auto Native = NativeContextFromHostTrap(*Trap);
++
++  switch (Trap->Reason & 0xFF) {
++  case FEXCore::Core::HOST_TRAP_GUEST_NULL_ACCESS: {
++    // Same record the kernel would give for a guest access to the never-mapped first 64KiB.
++    EXCEPTION_RECORD Rec {};
++    Rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++    Rec.ExceptionAddress = reinterpret_cast<void*>(Trap->Pc);
++    Rec.NumberParameters = 2;
++    Rec.ExceptionInformation[0] = (Trap->Reason & FEXCore::Core::HOST_TRAP_FLAG_WRITE) ? 1 : 0;
++    Rec.ExceptionInformation[1] = Trap->FaultAddress;
++    LogMan::Msg::DFmt("Guest null access: pc: {:X} address: {:X}", Trap->Pc, Trap->FaultAddress);
++    WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(&Native);
++    RaiseException(Thread, &Rec, WowContext, Thread->CurrentFrame->SynchronousFaultData);
++    break;
++  }
++  case FEXCore::Core::HOST_TRAP_SUSPEND_DOORBELL: {
++    // The BRK #0xCAFE path of HandleSuspendInterrupt without the BRK: traps only happen at block starts, so the
++    // reconstructed state is exact. Leave simulation and enter the kernel, where Wine services the pending
++    // suspend; LockJITContext then reloads the state from the WOW64 context (a SetThreadContext while suspended).
++    Context::ReconstructThreadState(&Native);
++    Context::FlushThreadStateContext();
++    auto* CpuArea = GetTLS().CpuArea();
++    __atomic_store_n(CpuArea->SuspendDoorbell, 0, __ATOMIC_SEQ_CST);
++    CpuArea->InSimulation = 0;
++    NtYieldExecution();
++    Context::LockJITContext();
++
++    // Back to the dispatcher, reloading SRA from the thread state
++    const auto& Config = SignalDelegator->GetConfig();
++    Native.Pc = Config.AbsoluteLoopTopAddressFillSRA;
++    Native.X1 = 0; // ENTRY_FILL_SRA_SINGLE_INST_REG
++    LogMan::Msg::DFmt("Cooperative suspend: resumed at eip {:X}", Thread->CurrentFrame->State.rip);
++    NtContinue(&Native, FALSE);
++    break;
++  }
++  default: break;
++  }
++
++  ERROR_AND_DIE_FMT("Unhandled host trap {:X} at {:X}", Trap->Reason, Trap->Pc);
++}
++} // namespace Exception
++
+ void BTCpuProcessInit() {
+   FEX::Windows::InitCRTProcess();
+   FEX::Windows::SetupThreadHandlers();
+@@ -645,6 +712,8 @@ void BTCpuProcessInit() {
+ 
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+   FEX::Windows::UnixLib::Init(NtDll);
++  // Must happen before the context (and its dispatcher/code buffers) is created.
++  FEX::Windows::UnixLib::TryInstallSplitJITMemory();
+   if (FEX::Windows::UnixLib::Available()) {
+     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
+   }
+@@ -785,6 +854,7 @@ void BTCpuThreadInit() {
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
+ 
+   Frame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
++  Frame->Pointers.HostTrapHandler = reinterpret_cast<uintptr_t>(&Exception::HostTrapHandler);
+ 
+   const auto TLS = GetTLS();
+   TLS.ThreadState() = Thread;
+-- 
+2.50.1.windows.1
+

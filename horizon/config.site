@@ -1,0 +1,30 @@
+# Autoconf cache for the Horizon target (CONFIG_SITE, set by horizon/build.sh).
+# configure's "char f();" link probes clash with the prototypes that -include horizon.h brings in,
+# and some functions only exist as horizon_* / hz_* renames. State the answers instead of probing.
+ac_cv_func_pthread_create=yes
+ac_cv_search_dlopen='none required'
+ac_cv_search_clock_gettime='none required'
+ac_cv_search_shm_open=no
+ac_cv_func_pipe2=yes
+ac_cv_func_sched_yield=yes
+ac_cv_func_sigprocmask=yes
+ac_cv_func_getaddrinfo=yes
+ac_cv_func_epoll_create=no
+ac_cv_func_epoll_pwait2=no
+ac_cv_func_memfd_create=yes
+ac_cv_func_prctl=no
+ac_cv_func_getauxval=no
+ac_cv_func_getrandom=no
+ac_cv_func_sysinfo=no
+ac_cv_func_process_vm_readv=no
+ac_cv_func_process_vm_writev=no
+ac_cv_func_ppoll=no
+ac_cv_func_kqueue=no
+ac_cv_func_port_create=no
+ac_cv_func_setproctitle=no
+ac_cv_func_setprogname=no
+ac_cv_func_thr_kill2=no
+ac_cv_func_getifaddrs=no
+ac_cv_func_dladdr1=no
+ac_cv_func_dlinfo=no
+wine_cv_have_sched_setaffinity=no

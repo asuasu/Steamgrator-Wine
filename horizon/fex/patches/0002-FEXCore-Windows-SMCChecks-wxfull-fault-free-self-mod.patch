@@ -1,0 +1,157 @@
+From 4da58c461c56760650dea14654ac89d4fced2589 Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 03:07:08 -0300
+Subject: [PATCH 02/14] FEXCore/Windows: SMCChecks=wxfull, fault-free
+ self-modifying code detection
+
+Why: FEX's default SMC detection (mtrack) write-protects guest pages that
+contain translated code and invalidates on the resulting write fault. On
+Horizon no memory fault is ever delivered to the process (every fault is
+fatal), so that scheme cannot work. SMCChecks=full works without faults
+but validates every instruction of every block, far too slow.
+
+What: a new SMCChecks mode, "wxfull":
+- Pages that are executable but not writable are never checked by the
+  JIT. Changing them requires NtProtectVirtualMemory/NtAllocate/NtFree,
+  NtFlushInstructionCache, NtUnmapViewOfSection or a file read, which the
+  Windows frontends already turn into explicit invalidations.
+- Blocks whose guest code lies in writable+executable memory (the frontend
+  reports these through ExecutableRangeInfo::Writable: RWX allocations,
+  W+X image sections, DEP-disabled RW data) get one hash check of the
+  whole decoded block on entry (chunked ValidateCode ops OR'ed together),
+  instead of one check per instruction. On mismatch the compiled unit is
+  dropped and execution restarts at the block entry, before any of its
+  instructions ran. Mono's forced per-instruction detection is kept.
+- The Windows InvalidationTracker never write-protects pages in this mode
+  (it behaves as with SMC detection disabled, but keeps tracking RWX
+  intervals and all explicit invalidation paths).
+
+Known gap: a block that overwrites its own not-yet-executed instructions
+in RWX memory (inline SMC within one block) runs the stale translation
+once, until its next entry.
+---
+ .../Source/Interface/Config/Config.json.in    |  3 +-
+ FEXCore/Source/Interface/Core/Core.cpp        | 45 +++++++++++++++++++
+ FEXCore/include/FEXCore/Config/Config.h       |  6 +++
+ Source/Windows/Common/InvalidationTracker.cpp |  4 +-
+ 4 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 6bd89a1e5..04c2d8970 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -601,7 +601,8 @@
+           "Checks code for modification before execution.",
+           "\tnone: No checks",
+           "\tmtrack: Page tracking based invalidation (default)",
+-          "\tfull: Validate code before every run (slow)"
++          "\tfull: Validate code before every run (slow)",
++          "\twxfull: Validate each block on entry only if its code is in writable+executable memory, never write-protect pages (Windows frontends)"
+         ]
+       },
+       "TSOEnabled": {
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9340b627b..f5ca53278 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -591,6 +591,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         }
+       }
+ 
++      // With SMCChecks=wxfull, blocks whose guest code lives in writable+executable memory are hash-validated
++      // as a whole on entry; other code relies only on explicit invalidation by the frontend.
++      bool ValidateWholeBlock = false;
++      if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL && !Block.ForceFullSMCDetection && Block.Size) {
++        ValidateWholeBlock = SyscallHandler->QueryGuestExecutableRange(Thread, Block.Entry).Writable ||
++                             SyscallHandler->QueryGuestExecutableRange(Thread, Block.Entry + Block.Size - 1).Writable;
++      }
++
+       // Set the block entry point
+       Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
+ 
+@@ -671,6 +679,43 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+           auto NextOpBlock = Thread->OpDispatcher->CreateNewCodeBlockAfter(CurrentBlock);
+ 
++          Thread->OpDispatcher->SetFalseJumpTarget(InvalidateCodeCond, NextOpBlock);
++          Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
++          Thread->OpDispatcher->StartNewBlock();
++        } else if (ValidateWholeBlock && i == 0) {
++          // One check covering every byte of this decoded block, before its first instruction executes.
++          // ValidateCode handles at most 255 bytes, so chain chunked checks and OR the results.
++          constexpr uint64_t MaxChunk = 248;
++          IR::Ref CodeChanged {};
++          for (uint64_t ChunkOffset = 0; ChunkOffset < Block.Size; ChunkOffset += MaxChunk) {
++            const auto ChunkSize = std::min<uint64_t>(MaxChunk, Block.Size - ChunkOffset);
++            auto ChunkPtr = reinterpret_cast<uint8_t*>(Block.Entry + ChunkOffset);
++            auto ChunkAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, Block.Entry + ChunkOffset - GuestRIP);
++
++            auto Value = FEXCore::Utils::crc32(ChunkPtr, ChunkSize);
++            auto CRC = WantsDiskCachePatching ?
++                         Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ChunkPtr, ChunkSize) :
++                         Thread->OpDispatcher->Constant(Value);
++            auto ChunkChanged = Thread->OpDispatcher->_ValidateCode(CRC, ChunkAddressReg, ChunkSize);
++            CodeChanged = CodeChanged ? Thread->OpDispatcher->_Or(IR::OpSize::i64Bit, CodeChanged, ChunkChanged) : ChunkChanged;
++          }
++
++          auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
++
++          auto CurrentBlock = Thread->OpDispatcher->GetCurrentBlock();
++          auto CodeWasChangedBlock = Thread->OpDispatcher->CreateNewCodeBlockAtEnd();
++          Thread->OpDispatcher->SetTrueJumpTarget(InvalidateCodeCond, CodeWasChangedBlock);
++
++          Thread->OpDispatcher->SetCurrentCodeBlock(CodeWasChangedBlock);
++          Thread->OpDispatcher->StartNewBlock();
++
++          // Nothing of this block has executed yet: drop the whole compiled unit and restart at the block entry.
++          auto EntryToInvalidate = Thread->OpDispatcher->_EntrypointOffset(GPRSize, 0);
++          auto NewRIP = Thread->OpDispatcher->_EntrypointOffset(GPRSize, Block.Entry - GuestRIP);
++          Thread->OpDispatcher->_ThreadRemoveCodeEntry(EntryToInvalidate, NewRIP);
++
++          auto NextOpBlock = Thread->OpDispatcher->CreateNewCodeBlockAfter(CurrentBlock);
++
+           Thread->OpDispatcher->SetFalseJumpTarget(InvalidateCodeCond, NextOpBlock);
+           Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
+           Thread->OpDispatcher->StartNewBlock();
+diff --git a/FEXCore/include/FEXCore/Config/Config.h b/FEXCore/include/FEXCore/Config/Config.h
+index 76428de07..22339e63b 100644
+--- a/FEXCore/include/FEXCore/Config/Config.h
++++ b/FEXCore/include/FEXCore/Config/Config.h
+@@ -25,6 +25,8 @@ namespace Handler {
+       return "1";
+     } else if (Value == "full") {
+       return "2";
++    } else if (Value == "wxfull") {
++      return "3";
+     }
+     return "0";
+   }
+@@ -46,6 +48,10 @@ enum ConfigSMCChecks {
+   CONFIG_SMC_NONE,
+   CONFIG_SMC_MTRACK,
+   CONFIG_SMC_FULL,
++  // Hash-validate blocks only when their guest code lives in writable+executable memory. Everything else relies on
++  // explicit invalidation (NtProtectVirtualMemory, NtFreeVirtualMemory, NtFlushInstructionCache, ...). Never write-protects
++  // guest pages, so it works on hosts that can't deliver memory faults to the process.
++  CONFIG_SMC_WXFULL,
+ };
+ 
+ enum class LayerType {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 155403d35..8d8b5f72f 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -15,7 +15,9 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+   : CTX {CTX}
+   , Threads {Threads} {
+   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
+-  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
++  // wxfull: writable+executable code is hash-validated by the JIT, so guest pages are never write-protected
++  // (hosts like Horizon can't deliver the resulting write faults). Explicit invalidation stays active.
++  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE || SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL);
+ 
+   MEMORY_BASIC_INFORMATION Info;
+   uint64_t Address = 0;
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,36 @@
+# GStreamer (with GLib, libffi and proxy-libintl as meson subprojects) for the Horizon port:
+# aarch64-none-elf, newlib + libounce, all static, linked into wine.nro as winegstreamer's unix side.
+#
+# Compiled like Wine's unix side (horizon/build.sh configure_into): horizon.h (included by the forced
+# gst/compat/include/hz_gst_compat.h, which skips it for assembly) maps the POSIX
+# names onto hzposix and the horizon_* fd dispatchers, so GLib's pipes, poll and mmap are the same
+# shim fds and arena as Wine's. Executables (meson's link probes only; tools, tests and examples are
+# off) link with libounce's switch.specs, which turns an unknown function into a link error (checked),
+# plus the self-contained fd/fs dispatchers and hzposix so that probes for pipe/poll/... succeed.
+[binaries]
+c = 'aarch64-none-elf-gcc'
+cpp = 'aarch64-none-elf-g++'
+ar = 'aarch64-none-elf-gcc-ar'
+strip = 'aarch64-none-elf-strip'
+pkg-config = 'pkg-config'
+
+[constants]
+cpu = ['-mcpu=cortex-a78c+crypto', '-mtp=soft']
+common = cpu + ['-fPIC', '-ftls-model=initial-exec', '-ffunction-sections', '-fdata-sections', '-D__horizon__', '-D__SWITCH__', '-D__SWITCH2__', '-I@ROOT@/include', '-include', '@ROOT@/gst/compat/include/hz_gst_compat.h', '-I@ROOT@/hzposix/include', '-I@ROOT@/gst/compat/include', '-I/opt/devkitpro/portlibs/switch2/include', '-I/opt/devkitpro/portlibs/switch/include', '-isystem', '/opt/devkitpro/libounce/include']
+link = cpu + ['-specs=/opt/devkitpro/libounce/switch.specs', '-L/opt/devkitpro/portlibs/switch2/lib', '-L/opt/devkitpro/portlibs/switch/lib', '-L/opt/devkitpro/libounce/lib', '-Wl,--start-group', '@ROOT@/build/wine-horizon/horizon/horizon_posix.o', '@ROOT@/build/wine-horizon/horizon/horizon_fs.o', '@ROOT@/hzposix/build/horizon/libhzposix.a', '@ROOT@/build/gst-horizon/compat/libgstcompat.a', '-lkaihen', '-lounce', '-Wl,--end-group']
+
+[properties]
+needs_exe_wrapper = true
+pkg_config_libdir = ['/opt/devkitpro/portlibs/switch2/lib/pkgconfig', '/opt/devkitpro/portlibs/switch/lib/pkgconfig']
+
+[built-in options]
+c_args = common
+cpp_args = common
+c_link_args = link
+cpp_link_args = link
+
+[host_machine]
+system = 'horizon'
+cpu_family = 'aarch64'
+cpu = 'cortex-a78c'
+endian = 'little'

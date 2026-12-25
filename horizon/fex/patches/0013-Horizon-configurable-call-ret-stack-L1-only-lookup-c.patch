@@ -1,0 +1,2152 @@
+From c08215375e3b9c7a6cc23b772ad7cac50e8a76a3 Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:46:23 -0300
+Subject: [PATCH 13/14] Horizon: configurable call-ret stack, L1-only lookup
+ cache, trace tools
+
+- CallRetStackKB (256..4096 KB): smaller per-thread call-ret stack; when below
+  4 MB each push checks the bottom and resets to the default instead of running off.
+- DisableL2Cache: reserve the lookup cache uncommitted and commit only the L1;
+  a failed commit leaves PagePointer 0.
+- JIT/opcode-dispatcher changes and tracing carried from sessions 1219-1221.
+---
+ FEXCore/Source/CMakeLists.txt                 |   1 +
+ .../Source/Interface/Config/Config.json.in    |  34 ++-
+ FEXCore/Source/Interface/Context/Context.h    |   2 +
+ .../Core/ArchHelpers/Arm64Emitter.cpp         |  18 +-
+ .../Interface/Core/ArchHelpers/Arm64Emitter.h |   4 +
+ FEXCore/Source/Interface/Core/Core.cpp        | 204 +++++++++++++-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |   1 +
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |   4 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 253 +++++++++++++-----
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |  24 +-
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   |  40 ++-
+ FEXCore/Source/Interface/Core/LookupCache.cpp |  29 +-
+ FEXCore/Source/Interface/Core/LookupCache.h   |  34 ++-
+ .../Interface/Core/OpcodeDispatcher.cpp       |   7 +
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  16 ++
+ FEXCore/Source/Interface/IR/PassManager.cpp   |   7 +
+ FEXCore/Source/Interface/IR/Passes.h          |   1 +
+ .../IR/Passes/GuestNullCheckInfo.cpp          | 218 +++++++++++++++
+ .../Interface/IR/Passes/GuestNullCheckInfo.h  |  78 ++++++
+ FEXCore/include/FEXCore/Config/Config.h       |   7 +
+ FEXCore/include/FEXCore/Core/CoreState.h      |   9 +
+ .../FEXCore/Debug/InternalThreadState.h       |   2 +
+ .../include/FEXCore/Utils/AllocatorHooks.h    |  12 +
+ Source/Tools/CodeSizeValidation/Main.cpp      |  84 +++++-
+ .../LinuxSyscalls/SignalDelegator.cpp         |   3 +-
+ .../LinuxSyscalls/SignalDelegator.h           |   1 +
+ Source/Windows/ARM64EC/Module.S               |   8 +-
+ Source/Windows/Common/CallRetStack.h          |  29 +-
+ Source/Windows/Common/InvalidationTracker.cpp |  60 ++++-
+ Source/Windows/Common/InvalidationTracker.h   |   2 +
+ Source/Windows/Common/Logging.cpp             |   9 +-
+ Source/Windows/Common/TSOHandlerConfig.h      |   4 +-
+ Source/Windows/WOW64/Module.cpp               |   2 +-
+ 33 files changed, 1081 insertions(+), 126 deletions(-)
+ create mode 100644 FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.cpp
+ create mode 100644 FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.h
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 0134c05bc..71d919371 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -65,6 +65,7 @@ set(SRCS
+   Interface/IR/PassManager.cpp
+   Interface/IR/Passes/IRDumperPass.cpp
+   Interface/IR/Passes/IRValidation.cpp
++  Interface/IR/Passes/GuestNullCheckInfo.cpp
+   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 64f44d136..3414c7c29 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -334,6 +334,16 @@
+           "Allows the user to pass additional arguments to the application"
+         ]
+       },
++      "CallRetStackKB": {
++        "Type": "uint32",
++        "Default": "4096",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "steamgrator-switch2: size of each thread's call-ret stack in KiB (256 to 4096), all of it committed memory",
++          "on Horizon. Below 4096 every call checks the stack's bottom first and resets to the default location there,",
++          "as the guard page fault does upstream (Horizon has no faults)."
++        ]
++      },
+       "DisableL2Cache": {
+         "Type": "bool",
+         "Default": "true",
+@@ -602,7 +612,8 @@
+           "\tnone: No checks",
+           "\tmtrack: Page tracking based invalidation (default)",
+           "\tfull: Validate code before every run (slow)",
+-          "\twxfull: Validate each block on entry only if its code is in writable+executable memory, never write-protect pages (Windows frontends)"
++          "\twxfull: Validate each block on entry only if its code is in writable+executable memory, never write-protect pages (Windows frontends)",
++          "\twximage: As wxfull, but code in image sections the PE header marks non-writable is never validated (Windows frontends)"
+         ]
+       },
+       "TSOEnabled": {
+@@ -727,6 +738,27 @@
+           "Mono/.NET rely on null dereferences raising an exception. Requires a frontend HostTrapHandler (ARM64EC)."
+         ]
+       },
++      "ABILocalFlags": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Treats the x86 flags as dead at call and ret, as the x86 calling conventions define them (not preserved,",
++          "never an argument or a return value): the flags computed only for a call or ret are not materialized,",
++          "and the carry is not put back in its canonical form there. Breaks hand-written code that passes flags",
++          "through a call or ret."
++        ]
++      },
++      "TSOBackpatchPadding": {
++        "Type": "bool",
++        "Default": "true",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "With TSO emulation, put a nop next to each TSO load/store, where the unaligned-access handler writes the",
++          "half-barrier. Off: no nop, and the handler backpatches unaligned accesses as non-atomic. For hosts that",
++          "can't deliver the alignment fault at all (Horizon), where the nop is never patched."
++        ]
++      },
+       "CooperativeSuspend": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index f5e512741..8a5086b06 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -388,6 +388,8 @@ public:
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(GuestNullChecks, GUESTNULLCHECKS);
++    FEX_CONFIG_OPT(ABILocalFlags, ABILOCALFLAGS);
++    FEX_CONFIG_OPT(TSOBackpatchPadding, TSOBACKPATCHPADDING);
+     FEX_CONFIG_OPT(CooperativeSuspend, COOPERATIVESUSPEND);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index e93c18eb3..7ba906656 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -1137,14 +1137,26 @@ ARMEmitter::Register Arm64Emitter::GetX86GPRMapping(FEXCore::X86State::X86Reg Re
+ 
+ void Arm64Emitter::EmitCallRetTopReset() {
+   // At the top a pop would read the guard page: go back to the default location, as the fault handler would.
+-  constexpr uint32_t Back = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE * 3 / 4;
+-  static_assert(Back % 4096 == 0 && (Back >> 12) < 4096, "one sub with LSL #12");
+   ARMEmitter::ForwardLabel NotTop;
+   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetStackTop));
+   sub(TMP1, TMP1, REG_CALLRET_SP);
+   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotTop);
+-  sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, Back >> 12, true);
++  ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetStackDefault));
+   (void)Bind(&NotTop);
+ }
+ 
++void Arm64Emitter::EmitCallRetBottomReset() {
++  // At the bottom a push would write below the stack: go back to the default location. The entries are only guesses
++  // checked on ret, so dropping them costs lookups, nothing else.
++  if (CallRetStackKB() >= FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 1024) {
++    return;
++  }
++  ARMEmitter::ForwardLabel NotBottom;
++  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetStackBottom));
++  sub(TMP1, TMP1, REG_CALLRET_SP);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotBottom);
++  ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetStackDefault));
++  (void)Bind(&NotBottom);
++}
++
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 5d120bc6f..ceb7b1e32 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -168,6 +168,9 @@ protected:
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
+   // steamgrator-switch2: before a pop from the call-ret stack (see CpuStateFrame::CallRetStackTop). Clobbers TMP1, not NZCV.
+   void EmitCallRetTopReset();
++  // steamgrator-switch2: before a push to the call-ret stack, only with CallRetStackKB under 4096 (the bottom then has
++  // no guard page of its own to rely on). Clobbers TMP1, not NZCV.
++  void EmitCallRetBottomReset();
+   void FillStaticRegs(FillStaticRegOptions Options);
+ 
+ 
+@@ -326,6 +329,7 @@ protected:
+ 
+   FEX_CONFIG_OPT(Disassemble, DISASSEMBLE);
+ #endif
++  FEX_CONFIG_OPT(CallRetStackKB, CALLRETSTACKKB);
+ };
+ 
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 2d8c735c1..a3b2cf7de 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -505,6 +505,7 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
+ 
+ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
+   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
++  LogMan::Msg::EFmt("fexstat: code cache cleared ({})", NewCodeBuffer ? "new code buffer" : "lookup caches only");
+ 
+   if (NewCodeBuffer) {
+     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
+@@ -514,7 +515,7 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
+     auto lk = Thread->LookupCache->AcquireWriteLock();
+     Thread->LookupCache->ClearCache(lk);
+   }
+-  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++  Allocator::VirtualDontNeed(Thread->CallRetStackBase, Thread->CallRetStackSize);
+ }
+ 
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+@@ -529,6 +530,123 @@ bool ContextImpl::CheckIfBlockIsCacheable(FEXCore::Core::InternalThreadState& Th
+   return Thread.FrontendDecoder->CheckIfCacheable(Thread, reinterpret_cast<const uint8_t*>(GuestRIP), GuestRIP, MaxInst);
+ }
+ 
++// HZ_FEX_DUMP=<start>-<end>[,<start>-<end>...] (hex guest addresses, up to 8 ranges), Switch 2 port: log the guest
++// bytes of every block compiled in those ranges ("fexdump:") and the host code generated for units starting there
++// ("fexhost:"), to read code that is encrypted on disk and compare it with its translation.
++struct HzDumpRanges {
++  uint64_t Start[8] {};
++  uint64_t End[8] {};
++  int Count {};
++  bool Overlaps(uint64_t Begin, uint64_t Finish) const {
++    for (int i = 0; i < Count; ++i) {
++      if (Begin < End[i] && Finish > Start[i]) {
++        return true;
++      }
++    }
++    return false;
++  }
++};
++static const HzDumpRanges& HzDumpRange() {
++  static const auto Ranges = []() {
++    HzDumpRanges R;
++    const char* p = getenv("HZ_FEX_DUMP");
++    while (p && *p && R.Count < 8) {
++      char* Next {};
++      const uint64_t Start = strtoull(p, &Next, 16);
++      if (!Next || *Next != '-') {
++        break;
++      }
++      const uint64_t End = strtoull(Next + 1, &Next, 16);
++      R.Start[R.Count] = Start;
++      R.End[R.Count] = End;
++      R.Count++;
++      LogMan::Msg::EFmt("fexdump: guest code {:X}-{:X}", Start, End);
++      p = (Next && *Next == ',') ? Next + 1 : nullptr;
++    }
++    return R;
++  }();
++  return Ranges;
++}
++
++// steamgrator-switch2: time spent in the JIT, to tell whether the game's stutters (transitions, actions) are code
++// being compiled. Every 5 s with compiles: "fexjitt: <n> blocks, <ms> ms compiling (all threads), slowest block <us> us,
++// worst 100 ms window <ms> ms (at <s> s)". Counter ticks are cntpct_el0 (cntfrq_el0 per second), the counter the
++// port already reads from user code (QPC, libnx).
++namespace HzJitTime {
++  static uint64_t Now() {
++#if defined(__linux__) && defined(__aarch64__)
++    // Local Linux builds (tools/fex-local, under qemu-user, which only emulates cntvct_el0).
++    uint64_t t;
++    __asm__ __volatile__("isb; mrs %0, cntvct_el0" : "=r"(t)::"memory");
++    return t;
++#elif defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
++    uint64_t t;
++    __asm__ __volatile__("isb; mrs %0, cntpct_el0" : "=r"(t)::"memory");
++    return t;
++#else
++    return 0;
++#endif
++  }
++  static uint64_t Freq() {
++#if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
++    uint64_t f;
++    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
++    return f ? f : 1;
++#else
++    return 1;
++#endif
++  }
++  // Lock-free: CompileBlock can be entered again on the same thread while a compile is in progress, so any lock here
++  // deadlocks. A static std::mutex hung the game idle and a spinlock hung it at 100% (logs56-65), both right after the
++  // first compile (the compiler may also move other calls, like the trace hook, inside a locked region). Only
++  // std::atomic integers (constant-initialized, no destructor); the counts are statistics, so races only blur them.
++  static std::atomic<uint64_t> Blocks, Ticks, Slowest, ReportAt, Window, WindowTicks, Worst, WorstAt;
++  // Where a compile goes (summed ticks, all threads): GenerateIR without the passes (decode + x86 -> IR), the IR passes
++  // (with register allocation), EmitJITCode, and all of CompileBlock (its part outside CompileCode: lookup-cache insert,
++  // code ranges, locks).
++  static std::atomic<uint64_t> PhaseIR, PhasePass, PhaseEmit, PhaseBlock;
++  static void Add(std::atomic<uint64_t>& A, uint64_t Start) {
++    A.fetch_add(Now() - Start, std::memory_order_relaxed);
++  }
++  static void Max(std::atomic<uint64_t>& A, uint64_t V) {
++    uint64_t Cur = A.load(std::memory_order_relaxed);
++    while (V > Cur && !A.compare_exchange_weak(Cur, V, std::memory_order_relaxed)) {
++    }
++  }
++  static void Account(uint64_t Start, uint64_t End) {
++    const uint64_t F = Freq();
++    const uint64_t Tenth = F / 10 ? F / 10 : 1;
++    const uint64_t D = End - Start, W = End / Tenth;
++    Blocks.fetch_add(1, std::memory_order_relaxed);
++    Ticks.fetch_add(D, std::memory_order_relaxed);
++    Max(Slowest, D);
++    if (Window.exchange(W, std::memory_order_relaxed) != W) {
++      WindowTicks.store(0, std::memory_order_relaxed);
++    }
++    const uint64_t InWindow = WindowTicks.fetch_add(D, std::memory_order_relaxed) + D;
++    if (InWindow > Worst.load(std::memory_order_relaxed)) {
++      Max(Worst, InWindow);
++      WorstAt.store(End, std::memory_order_relaxed);
++    }
++    uint64_t Due = ReportAt.load(std::memory_order_relaxed);
++    if (!Due) {
++      ReportAt.compare_exchange_strong(Due, End + 5 * F, std::memory_order_relaxed);
++      return;
++    }
++    if (End < Due || !ReportAt.compare_exchange_strong(Due, End + 5 * F, std::memory_order_relaxed)) {
++      return;
++    }
++    // This thread won the report.
++    const uint64_t RB = Blocks.exchange(0), RT = Ticks.exchange(0), RS = Slowest.exchange(0), RW = Worst.exchange(0),
++                   RA = WorstAt.exchange(0);
++    LogMan::Msg::EFmt("fexjitt: {} blocks, {} ms compiling (all threads), slowest block {} us, worst 100 ms window {} ms (at {} s)", RB,
++                      RT * 1000 / F, RS * 1000000 / F, RW * 1000 / F, RA / F);
++    const uint64_t PI = PhaseIR.exchange(0), PP = PhasePass.exchange(0), PE = PhaseEmit.exchange(0), PB = PhaseBlock.exchange(0);
++    LogMan::Msg::EFmt("fexjitp: ir {} ms, passes {} ms, emit {} ms, whole CompileBlock {} ms", PI > PP ? (PI - PP) * 1000 / F : 0,
++                      PP * 1000 / F, PE * 1000 / F, PB * 1000 / F);
++  }
++} // namespace HzJitTime
++
+ ContextImpl::GenerateIRResult
+ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("GenerateIR");
+@@ -602,10 +720,42 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+       // With SMCChecks=wxfull, blocks whose guest code lives in writable+executable memory are hash-validated
+       // as a whole on entry; other code relies only on explicit invalidation by the frontend.
+       bool ValidateWholeBlock = false;
+-      if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL && !Block.ForceFullSMCDetection && Block.Size) {
++      if ((Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL || Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXIMAGE) &&
++          !Block.ForceFullSMCDetection && Block.Size) {
+         ValidateWholeBlock = SyscallHandler->QueryGuestExecutableRange(Thread, Block.Entry).Writable ||
+                              SyscallHandler->QueryGuestExecutableRange(Thread, Block.Entry + Block.Size - 1).Writable;
+       }
++      {
++        // Statistics for the Switch 2 port: how much compiled code pays the whole-block hash check.
++        static std::atomic<uint64_t> StatBlocks, StatChecked, StatCheckedBytes, StatBytes;
++        StatBytes += Block.Size;
++        if (ValidateWholeBlock) {
++          ++StatChecked;
++          StatCheckedBytes += Block.Size;
++        }
++        // HZ_FEX_DUMP=<start>-<end> (hex guest addresses): log the guest bytes of every block compiled in that range,
++        // once per block entry, to read code that is encrypted on disk (copy protections decrypt it at run time).
++        if (HzDumpRange().Overlaps(Block.Entry, Block.Entry + Block.Size)) {
++          static std::mutex DumpLock;
++          static fextl::set<uint64_t> Dumped;
++          std::scoped_lock lk(DumpLock);
++          if (Dumped.insert(Block.Entry).second && Dumped.size() <= 4096) {
++            const auto* Bytes = reinterpret_cast<const uint8_t*>(Block.Entry);
++            for (uint64_t Off = 0; Off < Block.Size; Off += 64) {
++              fextl::string Hex;
++              for (uint64_t k = Off; k < std::min<uint64_t>(Block.Size, Off + 64); ++k) {
++                Hex += fextl::fmt::format("{:02x}", Bytes[k]);
++              }
++              LogMan::Msg::EFmt("fexdump: {:X} {}", Block.Entry + Off, Hex);
++            }
++          }
++        }
++        const auto N = ++StatBlocks;
++        if ((N % 20000) == 0) {
++          LogMan::Msg::EFmt("fexstat: {} guest blocks compiled ({} KB), {} hash-checked ({} KB); last checked {:X}", N, StatBytes.load() >> 10,
++                            StatChecked.load(), StatCheckedBytes.load() >> 10, ValidateWholeBlock ? Block.Entry : 0);
++        }
++      }
+ 
+       // Set the block entry point
+       Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
+@@ -834,7 +984,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+   }
+ 
+   // Run the passmanager over the IR from the dispatcher
++  const uint64_t HzPassStart = HzJitTime::Now();
+   Thread->PassManager->Run(IREmitter);
++  HzJitTime::Add(HzJitTime::PhasePass, HzPassStart);
+ 
+   // Debug
+   if (ShouldDump) {
+@@ -861,8 +1013,10 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   }
+ 
+   // Generate IR + Meta Info
++  const uint64_t HzIRStart = HzJitTime::Now();
+   auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
+     GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
++  HzJitTime::Add(HzJitTime::PhaseIR, HzIRStart);
+   if (!IRView) {
+     Thread->FrontendDecoder->ValidateDisownedOrFree();
+     Thread->OpDispatcher->ValidateDisownedOrFree();
+@@ -891,10 +1045,19 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+ 
+   auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
+ 
++#ifdef VIXL_DISASSEMBLER
++  // Switch 2 port: guest bytes of the unit (sum of decoded instruction lengths), for tools/fex-local/expansion.py.
++  if (FEXCore::Config::Get_DISASSEMBLE() & FEXCore::Config::Disassemble::STATS) {
++    LogMan::Msg::IFmt("GUESTBYTES {} {}", TotalInstructionsLength, TotalInstructions);
++  }
++#endif
++
+   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
+   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+ 
++  const uint64_t HzEmitStart = HzJitTime::Now();
+   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
++  HzJitTime::Add(HzJitTime::PhaseEmit, HzEmitStart);
+ 
+   // Release the IR
+   Thread->OpDispatcher->DelayedDisownBuffer();
+@@ -916,6 +1079,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+ extern "C" void (*FEXCore_CompileTraceHook)(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize);
+ extern "C" void (*FEXCore_CompileTraceHook)(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize) = nullptr;
+ 
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+@@ -928,6 +1092,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     }
+   }
+ 
++  struct HzWhole {
++    uint64_t Start = HzJitTime::Now();
++    ~HzWhole() {
++      HzJitTime::Add(HzJitTime::PhaseBlock, Start);
++    }
++  } HzWholeTimer;
+   auto Thread = Frame->Thread;
+   FEXCORE_PROFILE_SCOPED("CompileBlock");
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
+@@ -991,7 +1161,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+ 
++  const uint64_t HzCompileStart = HzJitTime::Now();
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
++  HzJitTime::Account(HzCompileStart, HzJitTime::Now());
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;
+@@ -1008,6 +1180,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     FEXCore_CompileTraceHook(GuestRIP, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size);
+   }
+ 
++  if (HzDumpRange().Overlaps(GuestRIP, GuestRIP + 1)) {
++    static std::mutex HostDumpLock;
++    static fextl::set<uint64_t> HostDumped;
++    std::scoped_lock lk(HostDumpLock);
++    if (HostDumped.insert(GuestRIP).second && HostDumped.size() <= 1024) {
++      const auto* Code = reinterpret_cast<const uint32_t*>(CompiledCode.BlockBegin);
++      const uint64_t Words = std::min<uint64_t>(CompiledCode.Size, 32768) / 4;
++      LogMan::Msg::EFmt("fexhost: {:X} at {:X} size {:X}", GuestRIP, reinterpret_cast<uint64_t>(Code), CompiledCode.Size);
++      for (uint64_t w = 0; w < Words; w += 16) {
++        fextl::string Hex;
++        for (uint64_t k = w; k < std::min<uint64_t>(Words, w + 16); ++k) {
++          Hex += fextl::fmt::format("{:08x}", Code[k]);
++        }
++        LogMan::Msg::EFmt("fexhost: {:X}+{:X} {}", GuestRIP, w * 4, Hex);
++      }
++    }
++  }
++
+   // if this ever fires, we need to serialize the offset into disk cache
+   LOGMAN_THROW_A_FMT(StartAddr == GuestRIP, "StartAddr offset from GuestRIP");
+ 
+@@ -1148,11 +1338,19 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+ 
+     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, Thread->CallRetStackSize);
+   }
+ }
+ 
+ void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
++  {
++    // Statistics for the Switch 2 port: guest code whose hash check failed (self-modifying code).
++    static std::atomic<uint64_t> StatFailed;
++    const auto N = ++StatFailed;
++    if (N <= 40 || (N % 1000) == 0) {
++      LogMan::Msg::EFmt("fexstat: code changed under a compiled block #{} at {:X}", N, GuestRIP);
++    }
++  }
+   static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index fd5ae5363..151abe62c 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -541,6 +541,7 @@ void Dispatcher::EmitDispatcher() {
+ 
+     // load static regs
+     FillStaticRegs();
++    EmitCallRetBottomReset();
+     stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+ 
+     // Now go back to the regular dispatcher loop
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 283b867f8..dde193fd5 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -169,9 +169,11 @@ DEF_OP(ExitFunction) {
+         if (!Op->CallReturnBlock.IsInvalid()) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++          EmitCallRetBottomReset();
+           (void)adr(TMP1, &l_CallReturn);
+           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+         } else {
++          EmitCallRetBottomReset();
+           stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+         }
+       } else if (Op->Hint == IR::BranchHint::CheckTF) {
+@@ -225,9 +227,11 @@ DEF_OP(ExitFunction) {
+       if (!Op->CallReturnBlock.IsInvalid()) {
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++        EmitCallRetBottomReset();
+         (void)adr(TMP1, &l_CallReturn);
+         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+       } else {
++        EmitCallRetBottomReset();
+         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+       }
+       blr(TMP2);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 41e019ad4..09e324c6c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -24,12 +24,14 @@ $end_info$
+ 
+ #include <FEXCore/Core/HostTrap.h>
+ #include <FEXCore/Core/X86Enums.h>
++#include "Interface/IR/Passes/GuestNullCheckInfo.h"
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/Utils/LongJump.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/Telemetry.h>
+@@ -662,6 +664,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+ 
+   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
++  NullCheckInfo = Thread->PassManager->GetPass<IR::GuestNullCheckInfoPass>("NullCheckInfo");
+ 
+   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
+   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
+@@ -710,7 +713,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+ void Arm64JITCore::UpdateCodeBuffer() {
+   // What AllocateCodeBufferInSharedCache does before compiling, for a thread that has nothing to compile
+   if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, ThreadState->CallRetStackSize);
+     auto lk = ThreadState->LookupCache->AcquireWriteLock();
+     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+   }
+@@ -897,88 +900,93 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   return AllocatedInfo;
+ }
+ 
+-void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite) {
++void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite, int64_t RecheckImm) {
+   // EA < 64KiB <=> (EA >> 16) == 0. Doesn't touch NZCV, which may hold guest flags.
+   static_assert(Core::GUEST_NULL_PAGE_LIMIT == (1ULL << 16));
+-  auto& Trap = AddHostTrap(Core::HOST_TRAP_GUEST_NULL_ACCESS | (IsWrite ? Core::HOST_TRAP_FLAG_WRITE : 0), EA);
++  auto& Trap = AddHostTrap(Core::HOST_TRAP_GUEST_NULL_ACCESS | (IsWrite ? Core::HOST_TRAP_FLAG_WRITE : 0),
++                           RecheckImm ? std::optional<ARMEmitter::Register>(TMP1) : std::optional<ARMEmitter::Register>(EA));
++  if (RecheckImm) {
++    Trap.RecheckBase = EA;
++    Trap.RecheckImm = RecheckImm;
++  }
+   lsr(ARMEmitter::Size::i64Bit, TMP2, EA, 16);
+   BindOrRestart(&Trap.Site);
+   cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Trap.Trap);
+   BindOrRestart(&Trap.Resume);
+ }
+ 
+-// A compile-time constant guest address: a constant or a RIP-relative address.
+-bool Arm64JITCore::GuestConstantAddress(IR::OrderedNodeWrapper Node, uint64_t* Value) const {
+-  if (Node.IsInvalid() || Node.IsImmediate()) {
+-    return false;
+-  }
+-  if (IsInlineConstant(Node, Value) || IsInlineEntrypointOffset(Node, Value)) {
+-    return true;
+-  }
+-  auto OpHeader = IR->GetOp<IR::IROp_Header>(Node);
+-  if (OpHeader->Op == IR::IROps::OP_CONSTANT) {
+-    *Value = OpHeader->C<IR::IROp_Constant>()->Constant;
+-    return true;
+-  }
+-  if (OpHeader->Op == IR::IROps::OP_ENTRYPOINTOFFSET) {
+-    const uint64_t Mask = OpHeader->Size == IR::OpSize::i32Bit ? 0xFFFF'FFFFULL : ~0ULL;
+-    *Value = (Entry + OpHeader->C<IR::IROp_EntrypointOffset>()->Offset) & Mask;
+-    return true;
+-  }
+-  return false;
+-}
+-
+-// The guest RSP as read at block level: a thread's stack is never in the null page.
+-bool Arm64JITCore::IsGuestStackPointer(IR::OrderedNodeWrapper Node) const {
+-  if (Node.IsInvalid() || Node.IsImmediate()) {
+-    return false;
++// Switch 2 port: the original (pre-RA) node behind Arg, a reference into the IR op being emitted, or 0. After RA the
++// op's arguments hold physical registers: GuestNullCheckInfoPass kept the nodes.
++uint32_t Arm64JITCore::NullCheckOrigArg(const IR::OrderedNodeWrapper& Arg) const {
++  if (!NullCheckInfoValid || !CurrentNullCheckOp) {
++    return 0;
+   }
+-  auto OpHeader = IR->GetOp<IR::IROp_Header>(Node);
+-  if (OpHeader->Op != IR::IROps::OP_LOADREGISTER) {
+-    return false;
++  const auto Index = &Arg - CurrentNullCheckOp->Args;
++  if (Index < 0 || Index >= IR::GetArgs(CurrentNullCheckOp->Op)) {
++    return 0;
+   }
+-  auto Op = OpHeader->C<IR::IROp_LoadRegister>();
+-  return Op->Class == IR::RegClass::GPR && Op->Reg == X86State::REG_RSP;
++  return NullCheckInfo->OrigArg(CurrentNullCheckNode, CurrentNullCheckOp->Op, static_cast<uint32_t>(Index));
+ }
+ 
+ // Whether an access at AddrNode + (RegOffset extended and shifted) + Imm needs a runtime check, recording what the
+-// check will prove. Skipped: constant addresses at or above the null page (below it the check stays and always
+-// traps), RSP plus a displacement, and accesses an earlier check in this code block already covers (same base and
+-// register offset, displacement at least as large: addresses grow with it, and nothing in a 47-bit user address
+-// space wraps around).
+-bool Arm64JITCore::GuestNullCheckNeeded(IR::OrderedNodeWrapper AddrNode, IR::OrderedNodeWrapper RegOffset,
++// check will prove. AddrNode and RegOffset are references into the op being emitted. Skipped: the stack (RSP, also
++// after push and `sub rsp, frame`, plus a displacement), constant addresses at or above the null page (below it the
++// check stays and always traps), and accesses an earlier check in this code block already covers: same pointer
++// (the SSA value it derives from by constant adds) and register offset, displacement at least as large (addresses
++// grow with it, and nothing in a 47-bit user address space wraps around). Without the pre-RA info, every access is
++// checked.
++bool Arm64JITCore::GuestNullCheckNeeded(const IR::OrderedNodeWrapper& AddrNode, const IR::OrderedNodeWrapper* RegOffset,
+                                         IR::MemOffsetType OffsetType, uint8_t Shift, int64_t Imm) {
+-  const bool HasReg = !RegOffset.IsInvalid();
+-  if (!HasReg) {
+-    uint64_t Const {};
+-    if (GuestConstantAddress(AddrNode, &Const)) {
+-      return Const + static_cast<uint64_t>(Imm) < Core::GUEST_NULL_PAGE_LIMIT;
+-    }
+-    if (IsGuestStackPointer(AddrNode)) {
+-      return false;
++  using Info = IR::GuestNullCheckInfoPass;
++  const uint32_t AddrID = NullCheckOrigArg(AddrNode);
++  const bool HasReg = RegOffset != nullptr;
++  const uint32_t RegID = HasReg ? NullCheckOrigArg(*RegOffset) : 0;
++  bool Needed = true;
++  if (AddrID && NullCheckInfo->Has(AddrID) && (!HasReg || RegID)) {
++    const auto& A = NullCheckInfo->Get(AddrID);
++    Imm += A.Disp;
++    const char* Why = "checked";
++    if (!HasReg && A.Kind == Info::ROOT_STACK && Imm < (1LL << 20) && Imm > -(1LL << 20)) {
++      Needed = false;
++      Why = "stack";
++    } else if (!HasReg && A.Kind == Info::ROOT_CONSTANT) {
++      Needed = A.Const + static_cast<uint64_t>(Imm) < Core::GUEST_NULL_PAGE_LIMIT;
++      Why = "constant";
++    } else if (!HasReg && A.Kind == Info::ROOT_ENTRYPOINT) {
++      const uint64_t Mask = A.Narrow ? 0xFFFF'FFFFULL : ~0ULL;
++      Needed = ((Entry + A.Const) & Mask) + static_cast<uint64_t>(Imm) < Core::GUEST_NULL_PAGE_LIMIT;
++      Why = "rip-relative";
++    } else {
++      for (const auto& P : ProvenNullChecks) {
++        if (P.Base == A.Root && P.HasRegOffset == HasReg && Imm >= P.Imm &&
++            (!HasReg || (P.RegOffset == RegID && P.OffsetType == FEXCore::ToUnderlying(OffsetType) && P.Shift == Shift))) {
++          Needed = false;
++          Why = "covered";
++          break;
++        }
++      }
++      if (Needed) {
++        if (ProvenNullChecks.size() >= 64) {
++          // Bounds the compile-time cost of the scan; later checks just stay.
++          ProvenNullChecks.clear();
++        }
++        ProvenNullChecks.push_back({A.Root, RegID, HasReg, FEXCore::ToUnderlying(OffsetType), Shift, Imm});
++      }
+     }
+-  }
+-  if (AddrNode.IsInvalid() || AddrNode.IsImmediate() || (HasReg && RegOffset.IsImmediate())) {
+-    return true;
+-  }
+-
+-  const uint32_t Base = AddrNode.ID().Value;
+-  const uint32_t Reg = HasReg ? RegOffset.ID().Value : 0;
+-  for (const auto& P : ProvenNullChecks) {
+-    if (P.Base == Base && P.HasRegOffset == HasReg && Imm >= P.Imm &&
+-        (!HasReg || (P.RegOffset == Reg && P.OffsetType == FEXCore::ToUnderlying(OffsetType) && P.Shift == Shift))) {
+-      return false;
++    // Debug: HZ_FEX_NCDBG=<guest entry> (1: every unit) logs each decision in that unit.
++    static const uint64_t NcDbg = [] {
++      const char* p = getenv("HZ_FEX_NCDBG");
++      return p ? strtoull(p, nullptr, 16) : 0ULL;
++    }();
++    if (NcDbg && (NcDbg == 1 || Entry == NcDbg)) {
++      LogMan::Msg::EFmt("fexnc: node {} addr {} root {} kind {} disp {} -> imm {} reg {} : {}", CurrentNullCheckNode, AddrID, A.Root,
++                        FEXCore::ToUnderlying(A.Kind), A.Disp, Imm, RegID, Why);
+     }
+   }
+-  if (ProvenNullChecks.size() >= 64) {
+-    // Bounds the compile-time cost of the scan; later checks just stay.
+-    ProvenNullChecks.clear();
+-  }
+-  ProvenNullChecks.push_back({Base, Reg, HasReg, FEXCore::ToUnderlying(OffsetType), Shift, Imm});
+-  return true;
++  return Needed;
+ }
+ 
+-void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
++void Arm64JITCore::EmitGuestNullCheck(const IR::OrderedNodeWrapper& AddrNode, ARMEmitter::Register Base, const IR::OrderedNodeWrapper& Offset,
+                                       IR::MemOffsetType OffsetType, uint8_t OffsetScale, bool IsWrite) {
+   if (!CTX->Config.GuestNullChecks) {
+     return;
+@@ -989,7 +997,7 @@ void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitte
+   {
+     const bool ConstOffset = !Offset.IsInvalid() && IsInlineConstant(Offset, &Const);
+     const auto Imm = ConstOffset ? static_cast<int64_t>(Const << Shift) : 0;
+-    const auto RegOffset = Offset.IsInvalid() || ConstOffset ? IR::OrderedNodeWrapper {} : Offset;
++    const auto* RegOffset = Offset.IsInvalid() || ConstOffset ? nullptr : &Offset;
+     if (!GuestNullCheckNeeded(AddrNode, RegOffset, OffsetType, Shift, Imm)) {
+       return;
+     }
+@@ -999,6 +1007,13 @@ void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitte
+   auto EA = Base;
+   if (Offset.IsInvalid()) {
+     // Base only.
++  } else if (IsInlineConstant(Offset, &Const) && Const && (static_cast<int64_t>(Const << Shift) > 0) &&
++             (static_cast<int64_t>(Const << Shift) < (1LL << 31)) && Base.Idx() != TMP2.Idx()) {
++    // Switch 2 port: base + positive displacement checks only the base inline (2 instructions instead of 4: no
++    // constant load, no add); a base below 64 KiB goes out of line, which adds the displacement and resumes when
++    // the full address is outside the null page. Base >= 64 KiB with a positive displacement can't be below it.
++    EmitGuestNullTrapBranch(Base, IsWrite, static_cast<int64_t>(Const << Shift));
++    return;
+   } else if (IsInlineConstant(Offset, &Const)) {
+     if (Const) {
+       LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Const);
+@@ -1019,15 +1034,20 @@ void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitte
+   EmitGuestNullTrapBranch(EA, IsWrite);
+ }
+ 
+-void Arm64JITCore::EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite) {
++void Arm64JITCore::EmitGuestNullCheck(const IR::OrderedNodeWrapper& AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite) {
+   if (!CTX->Config.GuestNullChecks) {
+     return;
+   }
+-  if (!GuestNullCheckNeeded(AddrNode, IR::OrderedNodeWrapper {}, IR::MemOffsetType::SXTX, 0, ImmOffset)) {
++  if (!GuestNullCheckNeeded(AddrNode, nullptr, IR::MemOffsetType::SXTX, 0, ImmOffset)) {
+     return;
+   }
+ 
+   auto EA = Base;
++  if (ImmOffset > 0 && ImmOffset < (1LL << 31) && Base.Idx() != TMP2.Idx()) {
++    // Base-only inline check, as in the overload above.
++    EmitGuestNullTrapBranch(Base, IsWrite, ImmOffset);
++    return;
++  }
+   if (ImmOffset) {
+     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(ImmOffset));
+     add(ARMEmitter::Size::i64Bit, TMP1, Base, TMP1);
+@@ -1044,8 +1064,61 @@ Arm64JITCore::PendingHostTrap& Arm64JITCore::AddHostTrap(uint64_t Reason, std::o
+ }
+ 
+ void Arm64JITCore::EmitPendingHostTraps() {
++  // Switch 2 port: the stubs are out of line and only run on a real trap, but there is one per check (most of them
++  // null checks), so their size adds up: each site only loads its fault address and trap-site PC and branches to a
++  // tail shared by the unit's traps with the same reason, which calls HostTrapStub and resumes at trap-site PC + 4
++  // (the instruction after the trap-site branch, which is where Resume is bound). The trap-site PC is pushed next to
++  // the guest LR, so the resume address doesn't depend on the handler's view of TMP2. Same registers and ABI as a
++  // per-site stub: TMP1 = fault address, TMP2 = trap-site PC, TMP4 = reason, [sp] = guest LR.
++  // A tail costs 6 instructions and saves 5 per site: only reasons with at least two such sites get one.
++  constexpr size_t MaxTails = 4;
++  uint64_t TailReason[MaxTails] {};
++  uint32_t TailSites[MaxTails] {};
++  ARMEmitter::ForwardLabel TailLabel[MaxTails] {};
++  size_t NumTails = 0;
++  const auto CanUseTail = [](const PendingHostTrap& Trap) {
++    return Trap.Resume.Location == Trap.Site.Location + 4;
++  };
++  for (const auto& Trap : PendingHostTraps) {
++    if (!CanUseTail(Trap)) {
++      continue;
++    }
++    size_t Tail = 0;
++    while (Tail < NumTails && TailReason[Tail] != Trap.Reason) {
++      ++Tail;
++    }
++    if (Tail == NumTails) {
++      if (NumTails == MaxTails) {
++        continue;
++      }
++      TailReason[NumTails++] = Trap.Reason;
++    }
++    ++TailSites[Tail];
++  }
++
+   for (auto& Trap : PendingHostTraps) {
+     BindOrRestart(&Trap.Trap);
++    if (Trap.RecheckBase) {
++      // Base-only check failed: the base is below 64 KiB. Resume if base + displacement is not. Only TMP2 is used
++      // on the way back (the inline check already clobbered it); the base may be TMP1, which the access still needs.
++      const auto RBase = *Trap.RecheckBase;
++      const auto Imm = static_cast<uint64_t>(Trap.RecheckImm);
++      if (Imm <= 0xFFF) {
++        add(ARMEmitter::Size::i64Bit, TMP2, RBase, Imm);
++      } else {
++        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Imm);
++        add(ARMEmitter::Size::i64Bit, TMP2, RBase, TMP2);
++      }
++      lsr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 16);
++      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Trap.Resume);
++      // A real null access: report the full address (the guest gets an access violation, no resume).
++      if (Imm <= 0xFFF) {
++        add(ARMEmitter::Size::i64Bit, TMP1, RBase, Imm);
++      } else {
++        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Imm);
++        add(ARMEmitter::Size::i64Bit, TMP1, RBase, TMP2);
++      }
++    }
+     if (!Trap.Address) {
+       LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0);
+     } else if (Trap.Address->Idx() != TMP1.Idx()) {
+@@ -1053,6 +1126,18 @@ void Arm64JITCore::EmitPendingHostTraps() {
+     }
+     // Report the check itself as the trap PC so the frontend reconstructs the guest RIP of the faulting instruction.
+     adr_OrRestart(TMP2, &Trap.Site);
++
++    size_t Tail = 0;
++    while (Tail < NumTails && TailReason[Tail] != Trap.Reason) {
++      ++Tail;
++    }
++    if (Tail < NumTails && TailSites[Tail] >= 2 && CanUseTail(Trap)) {
++      b_OrRestart(&TailLabel[Tail]);
++      continue;
++    }
++
++    // Per-site stub (a single site with this reason, resume label not right after the trap-site branch, or too many
++    // distinct reasons).
+     LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Trap.Reason);
+     str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+     ldr(TMP3, STATE_PTR(CpuStateFrame, Pointers.HostTrapStub));
+@@ -1061,6 +1146,21 @@ void Arm64JITCore::EmitPendingHostTraps() {
+     // Only reached if the frontend handler returned.
+     b_OrRestart(&Trap.Resume);
+   }
++
++  for (size_t Tail = 0; Tail < NumTails; ++Tail) {
++    if (TailLabel[Tail].FirstInst.Location == nullptr) {
++      continue;
++    }
++    BindOrRestart(&TailLabel[Tail]);
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, TailReason[Tail]);
++    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, TMP2, ARMEmitter::Reg::rsp, -16);
++    ldr(TMP3, STATE_PTR(CpuStateFrame, Pointers.HostTrapStub));
++    blr(TMP3);
++    ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, TMP2, ARMEmitter::Reg::rsp, 16);
++    // Only reached if the frontend handler returned: continue after the trap-site branch.
++    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 4);
++    br(TMP2);
++  }
+   PendingHostTraps.clear();
+ }
+ 
+@@ -1148,14 +1248,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   // X4-r18 = RA
+ 
+   SpillSlots = IR->SpillSlots();
++  NullCheckInfoValid = NullCheckInfo && NullCheckInfo->Claim(IR->GetHeader()->OriginalRIP);
++  CurrentNullCheckOp = nullptr;
+ 
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
+ 
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+-    // A code block can be entered from several places: checks from another block prove nothing here.
+-    ProvenNullChecks.clear();
++    // A code block can be entered from several places: checks from another block prove nothing here, unless its only
++    // way in is from the block emitted just before it (GuestNullCheckInfoPass).
++    if (!(NullCheckInfoValid && NullCheckInfo->KeepsProofs(BlockIROp->ID))) {
++      ProvenNullChecks.clear();
++    }
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
+ #endif
+@@ -1205,6 +1310,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     }
+ 
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      CurrentNullCheckOp = IROp;
++      CurrentNullCheckNode = IR->GetID(CodeNode).Value;
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1230,7 +1337,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  // Everything after this point is out of line (host trap stubs, jump thunks, literals).
++  [[maybe_unused]] const uint64_t InlineCodeSize = GetCursorAddress<uint8_t*>() - CodeBegin;
+   EmitPendingHostTraps();
++  [[maybe_unused]] const uint64_t TrapCodeSize = GetCursorAddress<uint8_t*>() - CodeBegin - InlineCodeSize;
+ 
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+@@ -1375,6 +1485,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     LogMan::Msg::IFmt("Guest Code instructions: {}", HeaderOp->NumHostInstructions);
+     LogMan::Msg::IFmt("Host Code instructions: {}", CodeOnlySize >> 2);
+     LogMan::Msg::IFmt("Blow-up Amt: {}x", double(CodeOnlySize >> 2) / double(HeaderOp->NumHostInstructions));
++    LogMan::Msg::IFmt("INLINEBYTES {} CODEBYTES {} TRAPBYTES {}", InlineCodeSize, CodeOnlySize, TrapCodeSize);
+   }
+ 
+   if (Disassemble() & FEXCore::Config::Disassemble::BLOCKS) {
+@@ -1387,6 +1498,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       LogMan::Msg::IFmt("{}", Output);
+     }
+     LogMan::Msg::IFmt("Disassemble End");
++    // Switch 2 port: guest instruction -> host offset (every instruction with FEX_GDBSYMBOLS=1), for tools/fex-local.
++    for (const auto& G : DebugData->GuestOpcodes) {
++      LogMan::Msg::IFmt("MAP {:x} {:x}", G.HostEntryOffset - (CodeBegin - CodeData.BlockBegin), Entry + G.GuestEntryOffset);
++    }
+   }
+ #endif
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 442ad8dba..f430a0648 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -42,6 +42,7 @@ struct ExitFunctionLinkData;
+ }
+ namespace FEXCore::IR {
+ class RegisterAllocationPass;
++class GuestNullCheckInfoPass;
+ }
+ 
+ namespace FEXCore::CPU {
+@@ -126,17 +127,24 @@ private:
+     // Register holding HostTrapContext::FaultAddress, if any (otherwise 0 is reported).
+     std::optional<ARMEmitter::Register> Address;
+     uint64_t Reason {};
++    // Base-only null checks (see EmitGuestNullTrapBranch): the base and its displacement
++    std::optional<ARMEmitter::Register> RecheckBase;
++    int64_t RecheckImm {};
+   };
+   fextl::vector<PendingHostTrap> PendingHostTraps;
+   PendingHostTrap& AddHostTrap(uint64_t Reason, std::optional<ARMEmitter::Register> Address);
+   // AddrNode is the IR node of Base: what is known about it at compile time decides whether a check is emitted.
+-  void EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
++  void EmitGuestNullCheck(const IR::OrderedNodeWrapper& AddrNode, ARMEmitter::Register Base, const IR::OrderedNodeWrapper& Offset,
+                           IR::MemOffsetType OffsetType, uint8_t OffsetScale, bool IsWrite);
+-  void EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
+-  bool GuestNullCheckNeeded(IR::OrderedNodeWrapper AddrNode, IR::OrderedNodeWrapper RegOffset, IR::MemOffsetType OffsetType,
+-                            uint8_t Shift, int64_t Imm);
+-  bool GuestConstantAddress(IR::OrderedNodeWrapper Node, uint64_t* Value) const;
+-  bool IsGuestStackPointer(IR::OrderedNodeWrapper Node) const;
++  void EmitGuestNullCheck(const IR::OrderedNodeWrapper& AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
++  bool GuestNullCheckNeeded(const IR::OrderedNodeWrapper& AddrNode, const IR::OrderedNodeWrapper* RegOffset,
++                            IR::MemOffsetType OffsetType, uint8_t Shift, int64_t Imm);
++  uint32_t NullCheckOrigArg(const IR::OrderedNodeWrapper& Arg) const;
++  // Pre-RA facts about addresses (see GuestNullCheckInfoPass), valid for the IR being emitted when NullCheckInfoValid.
++  IR::GuestNullCheckInfoPass* NullCheckInfo {};
++  bool NullCheckInfoValid {};
++  const IR::IROp_Header* CurrentNullCheckOp {};
++  uint32_t CurrentNullCheckNode {};
+   // What the checks already emitted in the current code block prove (reset at each block): Base + Imm (+ the
+   // register offset, when there is one) is at or above the null page. The IR is SSA, so a node's value never
+   // changes, and a code block runs straight through: a later access the earlier check covers needs no check.
+@@ -149,7 +157,9 @@ private:
+     int64_t Imm;
+   };
+   fextl::vector<ProvenNullCheck> ProvenNullChecks;
+-  void EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite);
++  // RecheckImm > 0: EA is only the base of an access at base + RecheckImm; the inline check tests the base, and
++  // the out-of-line trap path adds the displacement and resumes if the full address is outside the null page.
++  void EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite, int64_t RecheckImm = 0);
+   void EmitPendingHostTraps();
+ 
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index ab28f56ed..63076af61 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -799,7 +799,9 @@ DEF_OP(LoadMemTSO) {
+       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
+       }
+       // Half-barrier once back-patched.
+-      nop();
++      if (CTX->Config.TSOBackpatchPadding) {
++        nop();
++      }
+     }
+   } else if (CTX->HostFeatures.SupportsRCPC && Op->Class == IR::RegClass::GPR) {
+     const auto Dst = GetReg(Node);
+@@ -814,7 +816,9 @@ DEF_OP(LoadMemTSO) {
+       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
+       }
+       // Half-barrier once back-patched.
+-      nop();
++      if (CTX->Config.TSOBackpatchPadding) {
++        nop();
++      }
+     }
+   } else if (Op->Class == IR::RegClass::GPR) {
+     const auto Dst = GetReg(Node);
+@@ -829,7 +833,9 @@ DEF_OP(LoadMemTSO) {
+       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
+       }
+       // Half-barrier once back-patched.
+-      nop();
++      if (CTX->Config.TSOBackpatchPadding) {
++        nop();
++      }
+     }
+   } else {
+     const auto Dst = GetVReg(Node);
+@@ -1822,7 +1828,9 @@ DEF_OP(StoreMemTSO) {
+       stlurb(Src, MemReg, Offset);
+     } else {
+       // Half-barrier once back-patched.
+-      nop();
++      if (CTX->Config.TSOBackpatchPadding) {
++        nop();
++      }
+       switch (OpSize) {
+       case IR::OpSize::i16Bit: stlurh(Src, MemReg, Offset); break;
+       case IR::OpSize::i32Bit: stlur(Src.W(), MemReg, Offset); break;
+@@ -1838,7 +1846,9 @@ DEF_OP(StoreMemTSO) {
+       stlrb(Src, MemReg);
+     } else {
+       // Half-barrier once back-patched.
+-      nop();
++      if (CTX->Config.TSOBackpatchPadding) {
++        nop();
++      }
+       switch (OpSize) {
+       case IR::OpSize::i16Bit: stlrh(Src, MemReg); break;
+       case IR::OpSize::i32Bit: stlr(Src.W(), MemReg); break;
+@@ -1925,7 +1935,9 @@ DEF_OP(MemSet) {
+       // 8bit load is always aligned to natural alignment
+       stlrb(Value.W(), TMP2);
+     } else {
+-      nop();
++      if (CTX->Config.TSOBackpatchPadding) {
++        nop();
++      }
+       switch (OpSize) {
+       case 2: stlrh(Value.W(), TMP2); break;
+       case 4: stlr(Value.W(), TMP2); break;
+@@ -2190,8 +2202,12 @@ DEF_OP(MemCpy) {
+         }
+ 
+         // Placeholders for backpatching barriers (one per load/store)
+-        nop();
+-        nop();
++        if (CTX->Config.TSOBackpatchPadding) {
++          nop();
++        }
++        if (CTX->Config.TSOBackpatchPadding) {
++          nop();
++        }
+ 
+         switch (OpSize) {
+         case 2: stlrh(TMP4.W(), TMP2); break;
+@@ -2214,8 +2230,12 @@ DEF_OP(MemCpy) {
+         }
+ 
+         // Placeholders for backpatching barriers (one per load/store)
+-        nop();
+-        nop();
++        if (CTX->Config.TSOBackpatchPadding) {
++          nop();
++        }
++        if (CTX->Config.TSOBackpatchPadding) {
++          nop();
++        }
+ 
+         switch (OpSize) {
+         case 2: stlrh(TMP4.W(), TMP2); break;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index b061eb1fa..751e3c655 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -40,8 +40,18 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   // At 64GB of virtual memory this will allocate 128MB of virtual memory space
+ #if defined(_M_ARM64EC) || defined(_M_ARM64)
+   // Horizon port: committed. A reserved-only page has no memory there (Wine maps it PROT_NONE) and there
+-  // are no faults to commit it on access: the dispatcher reads any entry of the table.
+-  PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, true));
++  // are no faults to commit it on access: the dispatcher reads any entry of the table. With DisableL2Cache
++  // nothing reads the table (dispatcher, FindBlock, CacheBlockMapping, InvalidateCache all skip it), so only
++  // the L1 at its end is committed: 4 MB a thread less (NieR:Automata, logs_t16: 56 threads, 280 MB of these).
++  if (DisableL2Cache()) {
++    PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
++    if (PagePointer && !::VirtualAlloc(reinterpret_cast<void*>(PagePointer + TotalCacheSize - MAX_L1_SIZE), MAX_L1_SIZE, MEM_COMMIT, PAGE_READWRITE)) {
++      FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
++      PagePointer = 0;
++    }
++  } else {
++    PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, true));
++  }
+ #else
+   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+ #endif
+@@ -88,8 +98,11 @@ LookupCache::~LookupCache() {
+ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+-                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + BACKING_IN_TOTAL, false);
++  // Horizon port: with DisableL2Cache the table has no memory (and VirtualDontNeed would commit it).
++  if (!DisableL2Cache()) {
++    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
++                                        ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + BACKING_IN_TOTAL, false);
++  }
+   FreePageBlocks();
+   AllocateOffset = 0;
+ }
+@@ -97,11 +110,17 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++  if (DisableL2Cache()) { // Horizon port: only the L1 has memory (see the constructor)
++    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE, false);
++  } else {
++    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++  }
+   FreePageBlocks(); // the L2 table no longer points at them
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
++  L1PageMin = ~0ULL;
++  L1PageMax = 0;
+ }
+ 
+ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 13aa21b2a..1d15e07f4 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -342,6 +342,24 @@ public:
+   bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
+     auto lk = Shared->AcquireWriteLock();
+ 
++    if (DisableL2Cache()) {
++      // Switch 2 port: with no L2 the per-block page map is not kept (CacheBlockMapping ran a std::map + set
++      // insert on every L1 miss, ~2% of DS3's main thread). Only the span of pages that ever entered L1 is
++      // known, so an overlapping invalidation (rare: ~40 a session) drops all of L1.
++      const uint64_t FirstPage = Start >> 12, LastPage = (Start + Length - 1) >> 12;
++      if (L1PageMin > LastPage || L1PageMax < FirstPage) {
++        return false;
++      }
++      auto Entries = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++      for (size_t i = 0; i < MAX_L1_ENTRIES; i++) {
++        // HostCode stays, as in InvalidateCache, for lookups racing with this
++        Entries[i].GuestCode = 0;
++      }
++      L1PageMin = ~0ULL;
++      L1PageMax = 0;
++      return true;
++    }
++
+     auto lower = CachedCodePages.lower_bound(Start >> 12);
+     auto upper = CachedCodePages.upper_bound((Start + Length - 1) >> 12);
+ 
+@@ -396,8 +414,15 @@ private:
+   }
+ 
+   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+-    for (const auto& CodePage : Entry.CodePages) {
+-      CachedCodePages[CodePage >> 12].insert(Address);
++    if (DisableL2Cache()) {
++      for (const auto& CodePage : Entry.CodePages) {
++        L1PageMin = std::min<uint64_t>(L1PageMin, CodePage >> 12);
++        L1PageMax = std::max<uint64_t>(L1PageMax, CodePage >> 12);
++      }
++    } else {
++      for (const auto& CodePage : Entry.CodePages) {
++        CachedCodePages[CodePage >> 12].insert(Address);
++      }
+     }
+ 
+     // Do L1
+@@ -476,11 +501,14 @@ private:
+   constexpr static size_t BACKING_IN_TOTAL = 0;
+ #else
+   void FreePageBlocks() {}
+-  constexpr static size_t BACKING_IN_TOTAL = CODE_SIZE;
++  constexpr static size_t BACKING_IN_TOTAL = 128 * 1024 * 1024; // CODE_SIZE, declared further down
+ #endif
+ 
+   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
++  // With DisableL2Cache, in place of CachedCodePages: the lowest and highest guest page of any block put in L1
++  uint64_t L1PageMin = ~0ULL;
++  uint64_t L1PageMax = 0;
+ 
+   uintptr_t PagePointer;
+   uintptr_t PageMemory;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 356fc3bb1..7f6b7e0e9 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -114,6 +114,8 @@ void OpDispatchBuilder::RETOp(OpcodeArgs) {
+   // Store the new stack pointer
+   StoreGPRRegister(X86State::REG_RSP, SP);
+ 
++  InvalidateFlagsAtABIBoundary();
++
+   // Store the new RIP
+   ExitFunction(NewRIP, BranchHint::Return);
+   BlockSetRIP = true;
+@@ -489,6 +491,9 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+   Push(GPRSize, ConstantPC);
+ 
+   if (TargetOffset != 0) {
++    // Not for `call $+5` (the get-RIP idiom): it continues in the same function, where flags may still be live.
++    InvalidateFlagsAtABIBoundary();
++
+     // Store the RIP
+     const uint64_t NextRIP = Op->PC + Op->InstSize;
+ 
+@@ -514,6 +519,8 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+   auto ConstantPC = GetRelocatedPC(Op);
+   Push(Size, ConstantPC);
+ 
++  InvalidateFlagsAtABIBoundary();
++
+   // Store the RIP
+   const uint64_t NextRIP = Op->PC + Op->InstSize;
+   ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, [&]() {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index d3e523d9b..49f78d022 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1997,6 +1997,22 @@ private:
+     InvalidateReg(Core::CPUState::AF_AS_GREG);
+   }
+ 
++  // ABILocalFlags: at a call or ret every x86 flag is dead (undefined across calls in the x86 ABIs). Drops a pending
++  // NZCV write, marks the flags written with undefined values (so the flag elimination pass removes computations
++  // only this exit would have read) and takes the carry as already canonical (nothing to invert at the exit).
++  void InvalidateFlagsAtABIBoundary() {
++    if (!CTX->Config.ABILocalFlags()) {
++      return;
++    }
++    CachedNZCV = nullptr;
++    NZCVDirty = false;
++    _InvalidateFlags((1u << X86State::RFLAG_SF_RAW_LOC) | (1u << X86State::RFLAG_ZF_RAW_LOC) | (1u << X86State::RFLAG_CF_RAW_LOC) |
++                     (1u << X86State::RFLAG_OF_RAW_LOC) | (1u << X86State::RFLAG_PF_RAW_LOC) | (1u << X86State::RFLAG_AF_RAW_LOC));
++    InvalidateReg(Core::CPUState::PF_AS_GREG);
++    InvalidateReg(Core::CPUState::AF_AS_GREG);
++    CFInverted = CFInvertedABI;
++  }
++
+   void InvalidatePF_AF() {
+     _InvalidateFlags((1u << X86State::RFLAG_PF_RAW_LOC) | (1u << X86State::RFLAG_AF_RAW_LOC));
+     InvalidateReg(Core::CPUState::PF_AS_GREG);
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index 5d3bcec8b..ee8cdfedd 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -13,6 +13,7 @@ $end_info$
+ #include "Interface/IR/Passes/RegisterAllocationPass.h"
+ 
+ #include <FEXCore/Config/Config.h>
++#include <cstdlib>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ 
+@@ -77,6 +78,12 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+     InsertPass(CreateDeadFlagCalculationEliminination());
+   }
+ 
++  // HZ_FEX_NCINFO=0 leaves the pass out: every null check is then emitted, as before the pass (to isolate a hang).
++  const char* HzNcInfo = getenv("HZ_FEX_NCINFO");
++  if (ctx->Config.GuestNullChecks && !(HzNcInfo && HzNcInfo[0] == '0')) {
++    // Switch 2 port: must see the IR before RA turns the arguments into physical registers.
++    InsertPass(IR::CreateGuestNullCheckInfoPass(), "NullCheckInfo");
++  }
+   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
+ 
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+index 213967a09..cb8388086 100644
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -12,6 +12,7 @@ namespace FEXCore::IR {
+ class Pass;
+ 
+ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
++fextl::unique_ptr<Pass> CreateGuestNullCheckInfoPass();
+ fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+ fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.cpp b/FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.cpp
+new file mode 100644
+index 000000000..7a219ad1e
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.cpp
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: MIT
++// Switch 2 port: see GuestNullCheckInfo.h.
++#include "Interface/IR/Passes/GuestNullCheckInfo.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/IR.h"
++#include "Interface/IR/RegisterAllocationData.h"
++
++#include <FEXCore/Core/X86Enums.h>
++#include <FEXCore/fextl/memory.h>
++
++namespace FEXCore::IR {
++
++void GuestNullCheckInfoPass::Run(IREmitter* IREmit) {
++  auto IR = IREmit->ViewIR();
++  const size_t Count = IR.GetSSACount();
++  Info.assign(Count, NodeInfo {0, 0, 0, ROOT_OTHER, false});
++  ArgStart.assign(Count, 0);
++  ArgCount.assign(Count, 0);
++  OpAt.assign(Count, OP_LAST);
++  Args.clear();
++  RIP = IR.GetHeader()->OriginalRIP;
++  Fresh = true;
++
++  // Reads of the same guest GPR with no write in between are the same value, though each read after a register
++  // cache flush is a new LoadRegister node: key them by (register, version). A StoreRegister to the register, or an
++  // op that may change guest registers behind the IR's back, starts a new version.
++  RegKey.assign(Count, 0);
++  uint32_t Version[16] {};
++  uint32_t Counter = 0;
++  auto NewVersions = [&] {
++    for (auto& V : Version) {
++      V = ++Counter;
++    }
++  };
++  NewVersions();
++
++  auto Trace = [&](OrderedNodeWrapper Node) -> NodeInfo {
++    NodeInfo R {Node.ID().Value, 0, 0, ROOT_OTHER, false};
++    for (int Step = 0; Step < 8; Step++) {
++      if (Node.IsInvalid() || Node.IsImmediate()) {
++        break;
++      }
++      R.Root = Node.ID().Value;
++      auto H = IR.GetOp<IROp_Header>(Node);
++      if (H->Op == OP_LOADREGISTER) {
++        auto L = H->C<IROp_LoadRegister>();
++        if (L->Class == RegClass::GPR && L->Reg == X86State::REG_RSP) {
++          R.Kind = ROOT_STACK;
++        }
++        if (R.Root < RegKey.size() && RegKey[R.Root]) {
++          R.Root = RegKey[R.Root];
++        }
++        break;
++      }
++      if (H->Op == OP_CONSTANT || H->Op == OP_INLINECONSTANT) {
++        R.Kind = ROOT_CONSTANT;
++        R.Const = H->Op == OP_CONSTANT ? H->C<IROp_Constant>()->Constant : H->C<IROp_InlineConstant>()->Constant;
++        break;
++      }
++      if (H->Op == OP_ENTRYPOINTOFFSET) {
++        R.Kind = ROOT_ENTRYPOINT;
++        R.Const = H->C<IROp_EntrypointOffset>()->Offset;
++        R.Narrow = H->Size == OpSize::i32Bit;
++        break;
++      }
++      if (H->Op == OP_PUSH) {
++        // push: the result is the new stack pointer, Addr - ValueSize (RSP after `push rbp`).
++        auto P = H->C<IROp_Push>();
++        R.Disp -= static_cast<int64_t>(OpSizeToSize(P->ValueSize));
++        Node = P->Addr;
++        continue;
++      }
++      if ((H->Op != OP_ADD && H->Op != OP_SUB) || H->Size != OpSize::i64Bit) {
++        break;
++      }
++      // Add/Sub of an inline constant: follow the other operand.
++      auto IsK = [&](OrderedNodeWrapper A, uint64_t* V) {
++        if (A.IsInvalid() || A.IsImmediate()) {
++          return false;
++        }
++        auto AH = IR.GetOp<IROp_Header>(A);
++        if (AH->Op == OP_INLINECONSTANT) {
++          *V = AH->C<IROp_InlineConstant>()->Constant;
++          return true;
++        }
++        if (AH->Op == OP_CONSTANT) {
++          *V = AH->C<IROp_Constant>()->Constant;
++          return true;
++        }
++        return false;
++      };
++      uint64_t C {};
++      OrderedNodeWrapper Next;
++      if (IsK(H->Args[1], &C)) {
++        Next = H->Args[0];
++      } else if (H->Op == OP_ADD && IsK(H->Args[0], &C)) {
++        Next = H->Args[1];
++      } else {
++        break;
++      }
++      const auto SC = static_cast<int64_t>(C);
++      const auto NewDisp = R.Disp + (H->Op == OP_ADD ? SC : -SC);
++      if (SC >= (1LL << 31) || SC < -(1LL << 31) || NewDisp >= (1LL << 31) || NewDisp < -(1LL << 31)) {
++        break;
++      }
++      R.Disp = NewDisp;
++      Node = Next;
++    }
++    return R;
++  };
++
++  // Blocks whose only way in is falling or jumping from the block emitted just before them: the checks proven at
++  // the end of that block still hold. Entry points and call-return blocks are entered from outside.
++  {
++    const uint32_t NumBlocks = IR.GetHeader()->BlockCount;
++    fextl::vector<uint32_t> Preds(NumBlocks, 0), PredFrom(NumBlocks, ~0u), Previous(NumBlocks, ~0u);
++    uint32_t Prev = ~0u;
++    bool First = true;
++    auto BlockID = [&](OrderedNodeWrapper W) -> uint32_t {
++      return IR.GetOp<IROp_CodeBlock>(W)->ID;
++    };
++    auto Edge = [&](uint32_t From, uint32_t To) {
++      if (To < NumBlocks) {
++        Preds[To]++;
++        PredFrom[To] = From;
++      }
++    };
++    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
++      const auto Block = BlockHeader->C<IROp_CodeBlock>();
++      if (Block->ID < NumBlocks) {
++        Previous[Block->ID] = Prev;
++        if (First || Block->EntryPoint) {
++          Preds[Block->ID] += 2; // entered from outside
++        }
++      }
++      First = false;
++      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
++        if (IROp->Op == OP_JUMP) {
++          Edge(Block->ID, BlockID(IROp->C<IROp_Jump>()->TargetBlock));
++        } else if (IROp->Op == OP_CONDJUMP) {
++          Edge(Block->ID, BlockID(IROp->C<IROp_CondJump>()->TrueBlock));
++          Edge(Block->ID, BlockID(IROp->C<IROp_CondJump>()->FalseBlock));
++        } else if (IROp->Op == OP_EXITFUNCTION) {
++          const auto R = IROp->C<IROp_ExitFunction>()->CallReturnBlock;
++          if (!R.IsInvalid() && !R.IsImmediate()) {
++            const auto RID = BlockID(R);
++            if (RID < NumBlocks) {
++              Preds[RID] += 2;
++            }
++          }
++        }
++      }
++      Prev = Block->ID;
++    }
++    KeepProofs.assign(NumBlocks, false);
++    for (uint32_t b = 0; b < NumBlocks; b++) {
++      KeepProofs[b] = Preds[b] == 1 && PredFrom[b] == Previous[b] && Previous[b] != ~0u;
++    }
++  }
++
++  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
++    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
++      const uint32_t ID = IR.GetID(CodeNode).Value;
++      if (ID >= Count) {
++        continue;
++      }
++      switch (IROp->Op) {
++      case OP_LOADREGISTER: {
++        auto L = IROp->C<IROp_LoadRegister>();
++        if (L->Class == RegClass::GPR && L->Reg < 16 && Counter < (1u << 20)) {
++          RegKey[ID] = 0x8000'0000u | (L->Reg << 20) | Version[L->Reg];
++        }
++        break;
++      }
++      case OP_STOREREGISTER: {
++        const PhysicalRegister Dst(CodeNode);
++        if (Dst.AsRegClass() == RegClass::GPRFixed && Dst.Reg < 16) {
++          Version[Dst.Reg] = ++Counter;
++        } else if (Dst.AsRegClass() != RegClass::FPRFixed) {
++          NewVersions();
++        }
++        break;
++      }
++      case OP_SYSCALL:
++      case OP_THUNK:
++      case OP_CPUID:
++      case OP_XGETBV:
++      case OP_CALLBACKRETURN:
++      case OP_BREAK:
++      case OP_EXITFUNCTION:
++      case OP_STORECONTEXT:
++      case OP_STORECONTEXTPAIR:
++      case OP_STORECONTEXTINDEXED:
++      case OP_CONTEXTCLEAR: NewVersions(); break;
++      default: break;
++      }
++      Info[ID] = Trace(IR.WrapNode(CodeNode));
++      const uint8_t N = GetArgs(IROp->Op);
++      OpAt[ID] = IROp->Op;
++      ArgStart[ID] = Args.size();
++      ArgCount[ID] = N;
++      for (uint8_t i = 0; i < N; i++) {
++        const auto A = IROp->Args[i];
++        const uint32_t AID = (A.IsInvalid() || A.IsImmediate()) ? 0 : A.ID().Value;
++        Args.push_back(AID);
++        if (AID && AID < Count && Info[AID].Root == 0 && Info[AID].Kind == ROOT_OTHER) {
++          // Arguments defined outside this walk (inline constants live outside the code list).
++          Info[AID] = Trace(A);
++        }
++      }
++    }
++  }
++}
++
++fextl::unique_ptr<Pass> CreateGuestNullCheckInfoPass() {
++  return fextl::make_unique<GuestNullCheckInfoPass>();
++}
++} // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.h b/FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.h
+new file mode 100644
+index 000000000..c2297e9ab
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/GuestNullCheckInfo.h
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: MIT
++// Switch 2 port: what the guest null checks need to know about addresses, recorded before register allocation.
++// After RA every SSA argument holds a physical register, so the JIT can no longer see where an address came from
++// (RSP minus a frame, a constant, base + displacement), and register numbers can't key "already checked": the
++// register may hold a new value by then. This pass keeps, per node, its original arguments and the pointer its
++// value is derived from by constant adds (root + displacement).
++#pragma once
++
++#include "Interface/IR/PassManager.h"
++
++#include <FEXCore/fextl/vector.h>
++#include "Interface/IR/IR.h"
++
++#include <cstdint>
++
++namespace FEXCore::IR {
++
++class GuestNullCheckInfoPass final : public Pass {
++public:
++  enum RootKind : uint8_t {
++    ROOT_OTHER,
++    ROOT_STACK,      // the guest RSP read at block level: never in the null page
++    ROOT_CONSTANT,   // a constant address, in Const
++    ROOT_ENTRYPOINT, // entry + Const (RIP-relative), masked to 32 bits if Narrow
++  };
++  struct NodeInfo {
++    uint32_t Root;   // node ID of the pointer this value derives from (itself when nothing is followed)
++    int64_t Disp;    // value = Root + Disp
++    uint64_t Const;  // for ROOT_CONSTANT and ROOT_ENTRYPOINT
++    RootKind Kind;
++    bool Narrow;
++  };
++
++  void Run(IREmitter* IREmit) override;
++
++  // The JIT takes the info once, for the IR this pass just saw (same entry RIP); IR that didn't come through the
++  // pass (or a second compile of the same IR) gets none, and every check stays.
++  bool Claim(uint64_t OriginalRIP) {
++    const bool Ok = Fresh && OriginalRIP == RIP;
++    Fresh = false;
++    return Ok;
++  }
++
++  // Node IDs as the JIT sees them. Nodes RA adds later (IDs past the end) have no info.
++  bool Has(uint32_t NodeID) const {
++    return NodeID < Info.size();
++  }
++  const NodeInfo& Get(uint32_t NodeID) const {
++    return Info[NodeID];
++  }
++  // Whether code block BlockID (IROp_CodeBlock::ID) may keep the checks proven in the block emitted before it.
++  bool KeepsProofs(uint32_t BlockID) const {
++    return BlockID < KeepProofs.size() && KeepProofs[BlockID];
++  }
++  // The original (pre-RA) node ID of argument Index of node NodeID, or 0 when unknown.
++  // Op must be the op the JIT is emitting at NodeID: a node RA changed gets no info.
++  uint32_t OrigArg(uint32_t NodeID, IROps Op, uint32_t Index) const {
++    if (NodeID >= ArgStart.size() || OpAt[NodeID] != Op || Index >= ArgCount[NodeID]) {
++      return 0;
++    }
++    return Args[ArgStart[NodeID] + Index];
++  }
++
++private:
++  bool Fresh {};
++  uint64_t RIP {};
++  fextl::vector<NodeInfo> Info;
++  fextl::vector<uint32_t> ArgStart;
++  fextl::vector<uint8_t> ArgCount;
++  fextl::vector<IROps> OpAt;
++  fextl::vector<uint32_t> Args;
++  // Per LoadRegister of a guest GPR: its (register, version) key, a root ID with the top bit set.
++  fextl::vector<uint32_t> RegKey;
++  fextl::vector<bool> KeepProofs;
++};
++
++fextl::unique_ptr<Pass> CreateGuestNullCheckInfoPass();
++} // namespace FEXCore::IR
+diff --git a/FEXCore/include/FEXCore/Config/Config.h b/FEXCore/include/FEXCore/Config/Config.h
+index 22339e63b..3bf69e665 100644
+--- a/FEXCore/include/FEXCore/Config/Config.h
++++ b/FEXCore/include/FEXCore/Config/Config.h
+@@ -27,6 +27,8 @@ namespace Handler {
+       return "2";
+     } else if (Value == "wxfull") {
+       return "3";
++    } else if (Value == "wximage") {
++      return "4";
+     }
+     return "0";
+   }
+@@ -52,6 +54,11 @@ enum ConfigSMCChecks {
+   // explicit invalidation (NtProtectVirtualMemory, NtFreeVirtualMemory, NtFlushInstructionCache, ...). Never write-protects
+   // guest pages, so it works on hosts that can't deliver memory faults to the process.
+   CONFIG_SMC_WXFULL,
++  // As wxfull, except that image sections whose PE header says executable and not writable are never hash-validated,
++  // even after the guest makes them writable (copy protections set whole images to PAGE_EXECUTE_READWRITE once and
++  // leave them so). Code changes there still invalidate through the explicit paths (protection changes, frees,
++  // NtFlushInstructionCache); a plain write into such a section is not seen.
++  CONFIG_SMC_WXIMAGE,
+ };
+ 
+ enum class LayerType {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 47be3902e..b9ec0eff5 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -469,6 +469,15 @@ struct CpuStateFrame {
+    */
+   uint64_t CallRetStackTop {};
+ 
++  /**
++   * @brief The call-ret stack's lowest address (0: none), and where callret_sp goes back to at either end
++   *
++   * steamgrator-switch2: with a call-ret stack under 4 MiB (CallRetStackKB) a push checks the bottom first; the
++   * resets at both ends load CallRetStackDefault, so the size is not baked into the code.
++   */
++  uint64_t CallRetStackBottom {};
++  uint64_t CallRetStackDefault {};
++
+   /**
+    * @brief Generation of the code buffer this thread runs (CodeBuffer::Generation), and where the newest one's is
+    *
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index 80a18f5ad..fea2e643b 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -110,6 +110,8 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+   void* FrontendPtr;
+ 
+   static constexpr size_t CALLRET_STACK_SIZE {0x400000};
++  // steamgrator-switch2: this thread's (CallRetStackKB; CALLRET_STACK_SIZE where nothing sets it)
++  size_t CallRetStackSize {CALLRET_STACK_SIZE};
+ 
+   // The low address of the call-ret stack allocation (not including guard pages)
+   void* CallRetStackBase {};
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index 428cba6b8..f208baf72 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++#include <cstring>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/EnumOperators.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -74,6 +75,17 @@ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   // Zero the page-aligned region, preserving permissions.
+   MEMORY_BASIC_INFORMATION Info;
+   ::VirtualQuery(Ptr, &Info, sizeof(Info));
++#if defined(ARCHITECTURE_arm64ec) || defined(_M_ARM64)
++  // Horizon port: zero in place. Decommit + recommit leaves the pages unmapped for a moment, and the lookup
++  // cache is read without a lock by its thread's dispatcher (a clear can come from another thread, e.g. a
++  // code invalidation): a read in that window is fatal (no faults). Ley-Line (logs75): the audio thread died
++  // in its vorbis code's block exit when the movie ended. A zeroed entry is just a miss.
++  if (Info.State == MEM_COMMIT && (Info.Protect == PAGE_READWRITE || Info.Protect == PAGE_EXECUTE_READWRITE) &&
++      reinterpret_cast<uintptr_t>(Ptr) + Size <= reinterpret_cast<uintptr_t>(Info.BaseAddress) + Info.RegionSize) {
++    memset(Ptr, 0, Size);
++    return;
++  }
++#endif
+   ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
+ #if defined(ARCHITECTURE_arm64ec) || defined(_M_ARM64)
+   // Horizon port: always recommit. Reserved-only pages have no memory there and touching one is fatal (no
+diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
+index d27b5f5e6..322d4355f 100644
+--- a/Source/Tools/CodeSizeValidation/Main.cpp
++++ b/Source/Tools/CodeSizeValidation/Main.cpp
+@@ -13,7 +13,9 @@
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ 
+ #include <charconv>
++#include <sys/mman.h>
+ #include <sys/stat.h>
++#include <unistd.h>
+ 
+ namespace CodeSize {
+ class CodeSizeValidation final {
+@@ -193,8 +195,16 @@ void CodeSizeValidation::CalculateBaseStats(FEXCore::Context::Context* CTX, FEXC
+ static CodeSizeValidation* Validation {};
+ } // namespace CodeSize
+ 
++// Switch 2 port: HZ_IMAGE=<PE file> HZ_RVAS=<file of hex guest addresses> maps the image at its preferred base and
++// compiles each address as the JIT would on the console, printing the raw disassembly (see tools/fex-local).
++static bool RawImageOutput {};
++
+ void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
+   const char* CharLevel {LogMan::DebugLevelStr(Level)};
++  if (RawImageOutput) {
++    fextl::fmt::print("{} {}\n", CharLevel, Message);
++    return;
++  }
+ 
+   if (Level == LogMan::INFO) {
+     // Disassemble information is sent through the Info log level.
+@@ -494,6 +504,65 @@ public:
+ };
+ } // namespace
+ 
++static int RunImage(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Thread) {
++  const char* Path = getenv("HZ_IMAGE");
++  const char* RVAs = getenv("HZ_RVAS");
++  fextl::string Data;
++  if (!FEXCore::FileLoading::LoadFile(Data, Path)) {
++    LogMan::Msg::EFmt("Couldn't read {}", Path);
++    return 1;
++  }
++  auto U16 = [&](size_t o) { uint16_t v; memcpy(&v, Data.data() + o, 2); return v; };
++  auto U32 = [&](size_t o) { uint32_t v; memcpy(&v, Data.data() + o, 4); return v; };
++  auto U64 = [&](size_t o) { uint64_t v; memcpy(&v, Data.data() + o, 8); return v; };
++  const size_t PE = U32(0x3c);
++  const uint16_t NumSections = U16(PE + 6);
++  const size_t Opt = PE + 24;
++  const uint64_t Base = U64(Opt + 24);
++  const uint64_t ImageSize = U32(Opt + 56);
++  const uint32_t HeaderSize = U32(Opt + 60);
++  void* Image = ::mmap(reinterpret_cast<void*>(Base), ImageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++  if (Image != reinterpret_cast<void*>(Base)) {
++    LogMan::Msg::EFmt("Couldn't map the image at {:x}", Base);
++    return 1;
++  }
++  memcpy(Image, Data.data(), std::min<size_t>(HeaderSize, Data.size()));
++  const size_t SecTable = Opt + U16(PE + 20);
++  for (uint16_t i = 0; i < NumSections; i++) {
++    const size_t S = SecTable + i * 40;
++    const uint32_t VA = U32(S + 12), RawSize = U32(S + 16), RawPtr = U32(S + 20);
++    if (RawPtr && RawPtr + static_cast<uint64_t>(RawSize) <= Data.size() && VA + static_cast<uint64_t>(RawSize) <= ImageSize) {
++      memcpy(reinterpret_cast<uint8_t*>(Image) + VA, Data.data() + RawPtr, RawSize);
++    }
++  }
++  fextl::string List;
++  if (!RVAs || !FEXCore::FileLoading::LoadFile(List, RVAs)) {
++    LogMan::Msg::EFmt("Couldn't read HZ_RVAS");
++    return 1;
++  }
++  RawImageOutput = true;
++  size_t Pos = 0;
++  while (Pos < List.size()) {
++    size_t End = List.find('\n', Pos);
++    if (End == fextl::string::npos) {
++      End = List.size();
++    }
++    const uint64_t Addr = strtoull(List.substr(Pos, End - Pos).c_str(), nullptr, 16);
++    Pos = End + 1;
++    if (Addr < Base || Addr >= Base + ImageSize) {
++      continue;
++    }
++    {
++      auto lk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
++      CTX->InvalidateCodeBuffersCodeRange(Base, ImageSize);
++      CTX->InvalidateThreadCachedCodeRange(Thread, Base, ImageSize);
++    }
++    fextl::fmt::print("UNIT {:x}\n", Addr);
++    CTX->CompileRIP(Thread, Addr);
++  }
++  return 0;
++}
++
+ int main(int argc, char** argv, char** const envp) {
+   FEXCore::Allocator::GLIBCScopedFault GLIBFaultScope;
+ 
+@@ -520,8 +589,10 @@ int main(int argc, char** argv, char** const envp) {
+   FEXCore::Config::ReloadMetaLayer();
+ 
+   // Setup configurations that this tool needs
+-  // Maximum one instruction.
+-  FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "1");
++  // Maximum one instruction (image mode: the default, as on the console).
++  if (!getenv("HZ_IMAGE")) {
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "1");
++  }
+   // Enable block disassembly.
+   FEXCore::Config::Set(
+     FEXCore::Config::CONFIG_DISASSEMBLE,
+@@ -718,7 +789,8 @@ int main(int argc, char** argv, char** const envp) {
+   fextl::unique_ptr<FEXCore::Context::Context> CTX;
+   {
+     auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
+-    HostFeatures.IsInstCountCI = true;
++    // Image mode compiles like the console: no instruction-count CI markers (udf at each block exit).
++    HostFeatures.IsInstCountCI = !getenv("HZ_IMAGE");
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+@@ -762,6 +834,12 @@ int main(int argc, char** argv, char** const envp) {
+   // Calculate the base stats for instruction testing.
+   CodeSize::Validation->CalculateBaseStats(CTX.get(), ParentThread);
+ 
++  if (getenv("HZ_IMAGE")) {
++    const auto R = RunImage(CTX.get(), ParentThread);
++    fflush(nullptr);
++    _exit(R);
++  }
++
+   // Test all the instructions.
+   auto Result = TestInstructions(CTX.get(), ParentThread, argc >= 2 ? argv[2] : nullptr) ? 0 : 1;
+   CTX->DestroyThread(ParentThread);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 5a54da6a9..379b653de 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -885,7 +885,8 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
+   HostHandlers[SIGKILL].Installed = true;
+   HostHandlers[SIGSTOP].Installed = true;
+ 
+-  if (HalfBarrierTSOEnabled()) {
++  // Without the nop padding (TSOBackpatchPadding=0) there is no slot for the half-barrier: patch non-atomic.
++  if (HalfBarrierTSOEnabled() && TSOBackpatchPadding()) {
+     UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier;
+   } else {
+     UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 5d2d774d5..9bbbcc58d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -172,6 +172,7 @@ private:
+   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
+   const fextl::string ApplicationName;
+   FEX_CONFIG_OPT(HalfBarrierTSOEnabled, HALFBARRIERTSOENABLED);
++  FEX_CONFIG_OPT(TSOBackpatchPadding, TSOBACKPATCHPADDING);
+ 
+   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType UnalignedHandlerType {FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier};
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 0a690221a..2ca1ce80b 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -56,9 +56,15 @@ BeginSimulation:
+ .global ExitFunctionEC
+ ExitFunctionEC:
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // steamgrator-switch2: only write FPCR when one of them is set. An FPCR write is serializing and costs much more
++  // than the read; on hosts without FEAT_AFP (Switch 2's Cortex-A78C) both bits are RES0, so the write never changed
++  // anything and was ~3.5% of Dark Souls III's main thread (every call into native code passes here).
+   mrs x17, fpcr
+-  and x17, x17, #~6 // NEP + AH
++  tst x17, #6 // NEP + AH
++  b.eq 1f
++  and x17, x17, #~6
+   msr fpcr, x17
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index d1e524a7d..a9367ff92 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -16,26 +16,33 @@ struct CallRetStackInfo {
+ CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
+   uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
+   // Leave some room from the base for the default location to allow for underflows without constant exceptions
+-  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_PAGE_SIZE,
+-          Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
++  const uint64_t Size = Thread->CallRetStackSize;
++  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + Size + FEXCore::Utils::FEX_PAGE_SIZE, Base + Size / 4};
+ }
+ 
+ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
++  // steamgrator-switch2: the size from CallRetStackKB (256 KiB to 4 MiB): all of it is committed memory on Horizon,
++  // ~60 threads in a big game. Under 4 MiB the JIT checks the bottom before each push.
++  FEX_CONFIG_OPT(CallRetStackKB, CALLRETSTACKKB);
++  constexpr uint64_t MaxKb = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 1024;
++  uint64_t Kb = CallRetStackKB();
++  Kb = Kb < 256 ? 256 : Kb > MaxKb ? MaxKb : Kb;
++  const size_t Size = (Kb * 1024) & ~(size_t)(FEXCore::Utils::FEX_PAGE_SIZE * 4 - 1); // Size / 4 stays page aligned
++  Thread->CallRetStackSize = Size;
++
+   // Allocate the call-ret stack with guard pages on both sides
+-  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
+-                                                 MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
++  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+ 
+-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc,
+-                                  FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
+-  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
+-                                        FEXCore::Allocator::THPControl::Disable);
++  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
++  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, Size + 2 * FEXCore::Utils::FEX_PAGE_SIZE, FEXCore::Allocator::THPControl::Disable);
+ 
+   Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
+-  ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
++  ::VirtualAlloc(Thread->CallRetStackBase, Size, MEM_COMMIT, PAGE_READWRITE);
+ 
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+-  Thread->CurrentFrame->CallRetStackTop =
+-    reinterpret_cast<uintptr_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++  Thread->CurrentFrame->CallRetStackTop = reinterpret_cast<uintptr_t>(Thread->CallRetStackBase) + Size;
++  Thread->CurrentFrame->CallRetStackBottom = reinterpret_cast<uintptr_t>(Thread->CallRetStackBase);
++  Thread->CurrentFrame->CallRetStackDefault = GetInfoThread(Thread).DefaultLocation;
+ }
+ 
+ void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 8d8b5f72f..e6e39c504 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -7,6 +7,7 @@
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include "InvalidationTracker.h"
++#include <atomic>
+ #include <windef.h>
+ #include <winternl.h>
+ 
+@@ -17,7 +18,10 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
+   // wxfull: writable+executable code is hash-validated by the JIT, so guest pages are never write-protected
+   // (hosts like Horizon can't deliver the resulting write faults). Explicit invalidation stays active.
+-  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE || SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL);
++  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE || SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL ||
++                          SMCChecks == FEXCore::Config::CONFIG_SMC_WXIMAGE);
++  // wximage: image code sections keep counting as read-only code when the guest makes them writable.
++  ImageCodeStaysReadOnly = SMCChecks == FEXCore::Config::CONFIG_SMC_WXIMAGE;
+ 
+   MEMORY_BASIC_INFORMATION Info;
+   uint64_t Address = 0;
+@@ -41,6 +45,13 @@ static bool ProtIsReadable(ULONG Prot) {
+                   PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 
++// Statistics for the Switch 2 port: how often guest code is invalidated, and why.
++static std::atomic<uint64_t> StatProtectCalls, StatProtectExec, StatInvalidations, StatInvalidatedBytes;
++
++static bool StatDue(uint64_t N) {
++  return N <= 40 || (N % 500) == 0;
++}
++
+ static bool ProtIsWritable(ULONG Prot) {
+   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+@@ -57,12 +68,27 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+     const bool HasExec = ProtHasExec(Prot);
+     const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
+     const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
++    const auto Calls = ++StatProtectCalls;
++    if (EffectiveExec || XIntervals.Intersect(ProtInterval)) {
++      const auto N = ++StatProtectExec;
++      if (StatDue(N)) {
++        LogMan::Msg::EFmt("fexstat: protect #{} of {} on code: {:X}+{:X} prot {:X}{}", N, Calls, AlignedBase, AlignedSize, Prot,
++                          EffectiveRWX ? " (RWX: hash-checked)" : "");
++      }
++    }
+ 
+     if (EffectiveExec) {
+       XIntervals.Insert(ProtInterval);
+       if (EffectiveRWX) {
+         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+         RWXIntervals.Insert(ProtInterval);
++        if (ImageCodeStaysReadOnly) {
++          for (const auto& Image : ImageCodeIntervals) {
++            if (Image.Offset < ProtInterval.End && ProtInterval.Offset < Image.End) {
++              RWXIntervals.Remove({std::max(Image.Offset, ProtInterval.Offset), std::min(Image.End, ProtInterval.End)});
++            }
++          }
++        }
+       }
+       if (DEPDisabled && !HasExec) {
+         DEPPromotedIntervals.Insert(ProtInterval);
+@@ -97,6 +123,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+   }
+ 
+   DEPDisabled = DisableDEP;
++  LogMan::Msg::EFmt("fexstat: DEP {}", DisableDEP ? "disabled (readable data counts as code)" : "enabled");
+ 
+   if (DisableDEP) {
+     DEPPromotedIntervals.Clear();
+@@ -150,6 +177,8 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
+       if (Section->Characteristics & IMAGE_SCN_MEM_WRITE) {
+         LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionBase + Section->Misc.VirtualSize);
+         RWXIntervals.Insert({SectionBase, SectionBase + Section->Misc.VirtualSize});
++      } else if (ImageCodeStaysReadOnly) {
++        ImageCodeIntervals.Insert({SectionBase, SectionEnd});
+       }
+     }
+   }
+@@ -191,6 +220,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    ImageCodeIntervals.Remove({SectionBase, SectionBase + SectionSize});
+   }
+ 
+   return {SectionBase, SectionSize};
+@@ -204,14 +234,29 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+ 
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
++  const auto AlignedEnd = AlignedSize > ~AlignedBase ? std::numeric_limits<uint64_t>::max() : AlignedBase + AlignedSize;
+ 
+-  InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  // Code is only compiled from executable memory (XIntervals, DEP-promoted data included; a range that stops being
++  // executable is invalidated when its protection changes), so freeing, dirtying (file reads, NotifyMemoryDirty) or
++  // flushing memory that is not executable has nothing to invalidate. Games do this thousands of times a second on
++  // heap and I/O buffers; each invalidation takes the code invalidation mutex and walks every thread's caches.
++  if (Address) {
++    std::shared_lock Lock(IntervalsLock);
++    if (!XIntervals.Intersect({AlignedBase, AlignedEnd})) {
++      return;
++    }
++  }
+ 
+   if (Free) {
++    InvalidateIntervalInternal(AlignedBase, AlignedSize);
+     std::unique_lock Lock(IntervalsLock);
+-    XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    XIntervals.Remove({AlignedBase, AlignedEnd});
++    RWXIntervals.Remove({AlignedBase, AlignedEnd});
++    ImageCodeIntervals.Remove({AlignedBase, AlignedEnd});
++    return;
+   }
++
++  InvalidateIntervalInternal(AlignedBase, AlignedSize);
+ }
+ 
+ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+@@ -334,6 +379,13 @@ void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t
+ 
+ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
+   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
++  {
++    const auto N = ++StatInvalidations;
++    const auto Bytes = (StatInvalidatedBytes += (Size > (1ULL << 40) ? 0 : Size));
++    if (StatDue(N)) {
++      LogMan::Msg::EFmt("fexstat: invalidation #{}: {:X}+{:X} ({} MB invalidated so far)", N, Address, Size, Bytes >> 20);
++    }
++  }
+   CTX.InvalidateCodeBuffersCodeRange(Address, Size);
+   for (auto Thread : Threads) {
+     CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index d2a80bcaa..6da33276e 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -65,6 +65,8 @@ private:
+   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
+   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
+   bool DEPDisabled {false};                             // Protected by IntervalsLock
++  bool ImageCodeStaysReadOnly {false};                  // SMCChecks=wximage
++  FEXCore::IntervalList<uint64_t> ImageCodeIntervals;   // Executable, non-writable image sections; protected by IntervalsLock
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+ 
+   bool MonoBackpatcherDetectionPending {false};
+diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
+index 21fbdfd1f..6d92fea90 100644
+--- a/Source/Windows/Common/Logging.cpp
++++ b/Source/Windows/Common/Logging.cpp
+@@ -12,8 +12,12 @@
+ namespace {
+ void (*WineDbgOut)(const char* Message);
+ FILE* LogFile;
++bool ErrorsOnly;
+ 
+ static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
++  if (ErrorsOnly && Level > LogMan::ERROR) {
++    return;
++  }
+   const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
+   if (WineDbgOut) {
+     WineDbgOut(Output.c_str());
+@@ -41,9 +45,8 @@ void UnimplementedLog(const char* Func) {
+ namespace FEX::Windows::Logging {
+ void Init() {
+   FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+-  if (SilentLog()) {
+-    return;
+-  }
++  // SilentLog keeps errors: the JIT statistics (code buffers, SMC invalidations) are reported at error level.
++  ErrorsOnly = SilentLog();
+ 
+   WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
+   if (!WineDbgOut) {
+diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
+index f63478d79..f7ff36bb8 100644
+--- a/Source/Windows/Common/TSOHandlerConfig.h
++++ b/Source/Windows/Common/TSOHandlerConfig.h
+@@ -11,7 +11,8 @@ namespace FEX::Windows {
+ class TSOHandlerConfig final {
+ public:
+   TSOHandlerConfig(FEXCore::Context::Context& CTX) {
+-    if (HalfBarrierTSOEnabled()) {
++    // Without the nop padding (TSOBackpatchPadding=0) there is no slot for the half-barrier: patch non-atomic.
++    if (HalfBarrierTSOEnabled() && TSOBackpatchPadding()) {
+       UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier;
+     } else {
+       UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
+@@ -36,6 +37,7 @@ public:
+ private:
+   FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+   FEX_CONFIG_OPT(HalfBarrierTSOEnabled, HALFBARRIERTSOENABLED);
++  FEX_CONFIG_OPT(TSOBackpatchPadding, TSOBACKPATCHPADDING);
+   FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+   FEX_CONFIG_OPT(KernelUnalignedAtomicBackpatching, KERNELUNALIGNEDATOMICBACKPATCHING);
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 2f080714f..7d5a3bd13 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -630,7 +630,7 @@ public:
+     {
+       const auto Info = FEX::Windows::CallRetStack::GetInfoThread(GetTLS().ThreadState());
+       const uint64_t Base = Info.AllocationBase + FEXCore::Utils::FEX_PAGE_SIZE;
+-      const uint64_t Top = Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++      const uint64_t Top = Base + GetTLS().ThreadState()->CallRetStackSize;
+       uint64_t& CallRetSp = Frame->State.callret_sp;
+       if (CallRetSp >= Base && CallRetSp + 0x10 <= Top && *reinterpret_cast<const uint32_t*>(CallRetSp) == ReturnRIP) {
+         CallRetSp += 0x10;
+-- 
+2.50.1.windows.1
+

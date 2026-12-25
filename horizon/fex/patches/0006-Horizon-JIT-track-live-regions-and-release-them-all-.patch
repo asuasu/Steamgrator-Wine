@@ -1,0 +1,132 @@
+From 9c818869e05fef906eaa6254d67409584905f34f Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:00:00 -0300
+Subject: [PATCH 06/14] Horizon JIT: track live regions and release them all at
+ process exit
+
+A homebrew NRO returns to hbloader, which reuses the heap. kaiHEN JIT regions
+are RO mappings backed by heap pages, so they must all be unmapped first.
+FEXUnixLib_HorizonJitReleaseAll closes every live region; the Wine port calls
+it at exit after pausing every other thread.
+---
+ .../Windows/UnixLib/FEXUnixLibHorizonJit.cpp  | 62 ++++++++++++++++---
+ 1 file changed, 54 insertions(+), 8 deletions(-)
+
+diff --git a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+index 770832247..e44da5c34 100644
+--- a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <cstdint>
+ #include <cstdlib>
++#include <mutex>
+ #include <new>
+ 
+ #include "FEXUnixLib.h"
+@@ -35,6 +36,18 @@ extern "C" void fex_horizon_mark_ec_code(void* Base, uint64_t Size, bool IsCode)
+ // Keep mappings large: kaiHEN (RO) tracks at most 4096 live JIT mappings in total.
+ static constexpr uint64_t MinJitAllocation = 1024 * 1024;
+ 
++// Every live region, so process exit can give them all back (FEXUnixLib_HorizonJitReleaseAll). The Jit comes
++// first: the handle FEX gets is also a Jit*.
++namespace {
++struct TrackedJit {
++  Jit J;
++  TrackedJit* Prev;
++  TrackedJit* Next;
++};
++std::mutex TrackedLock;
++TrackedJit* Tracked;
++} // namespace
++
+ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+   auto Args = static_cast<FEXUnixLib_JitRegion*>(_Args);
+   if (Args->Size == 0) {
+@@ -44,13 +57,14 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+ 
+   const uint64_t Size = (Args->Size < MinJitAllocation ? MinJitAllocation : (Args->Size + 0xFFF) & ~uint64_t {0xFFF});
+ 
+-  auto J = new (std::nothrow) Jit {};
+-  if (!J) {
++  auto T = new (std::nothrow) TrackedJit {};
++  if (!T) {
+     return STATUS_NO_MEMORY;
+   }
++  auto J = &T->J;
+ 
+   if (R_FAILED(jitCreate(J, Size))) {
+-    delete J;
++    delete T;
+     return STATUS_NO_MEMORY;
+   }
+ 
+@@ -66,28 +80,60 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+   if (Args->Exec == Args->Write) {
+     // Not the kaiHEN persistent alias backend: publishing ranges isn't possible.
+     jitClose(J);
+-    delete J;
++    delete T;
+     return STATUS_INTERNAL_ERROR;
+   }
+ 
++  {
++    std::scoped_lock Lock(TrackedLock);
++    T->Next = Tracked;
++    if (Tracked) {
++      Tracked->Prev = T;
++    }
++    Tracked = T;
++  }
+   fex_horizon_mark_ec_code(Args->Exec, Size, true);
+   return STATUS_SUCCESS;
+ }
+ 
+ extern "C" NTSTATUS FEXUnixLib_HorizonJitFree(void* _Args) {
+   auto Args = static_cast<FEXUnixLib_JitRegion*>(_Args);
+-  auto J = reinterpret_cast<Jit*>(Args->Handle);
+-  if (!J) {
++  auto T = reinterpret_cast<TrackedJit*>(Args->Handle);
++  if (!T) {
+     return STATUS_INVALID_PARAMETER;
+   }
+ 
++  {
++    std::scoped_lock Lock(TrackedLock);
++    if (T->Prev) {
++      T->Prev->Next = T->Next;
++    } else {
++      Tracked = T->Next;
++    }
++    if (T->Next) {
++      T->Next->Prev = T->Prev;
++    }
++  }
+   // FEX only frees a code buffer once no thread can execute from it anymore.
+   fex_horizon_mark_ec_code(Args->Exec, Args->Size, false);
+-  jitClose(J);
+-  delete J;
++  jitClose(&T->J);
++  delete T;
+   return STATUS_SUCCESS;
+ }
+ 
++// Process exit, with every other thread paused for good (one may hold TrackedLock, so no lock here): unmap every
++// JIT region, so nothing of this process stays mapped through RO when the loader takes the heap back. The
++// TrackedJit blocks are not freed (the process is going away). Returns how many regions were closed.
++extern "C" int FEXUnixLib_HorizonJitReleaseAll(void) {
++  int Count = 0;
++  for (auto T = Tracked; T; T = T->Next) {
++    jitClose(&T->J);
++    ++Count;
++  }
++  Tracked = nullptr;
++  return Count;
++}
++
+ extern "C" NTSTATUS FEXUnixLib_HorizonJitPublish(void* _Args) {
+   auto Args = static_cast<FEXUnixLib_JitPublish*>(_Args);
+   auto J = reinterpret_cast<Jit*>(Args->Region.Handle);
+-- 
+2.50.1.windows.1
+

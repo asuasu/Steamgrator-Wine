@@ -1,0 +1,263 @@
+From ff2155a335327868ac9e9729b47d459310deb4be Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 03:26:25 -0300
+Subject: [PATCH 04/14] ARM64EC: Cooperative suspend doorbell and
+ SetThreadContext without BRK
+
+ARM64EC services Wine's suspend requests with a `brk #0xCAFE` at block
+boundaries (and in ExitFunctionEC's suspend point) and fixes up the context
+in the resulting exception. Horizon can't deliver BRK exceptions: they are
+fatal. Changing the context of a running thread also needs a signal there.
+
+With the new CooperativeSuspend option (default off, affects codegen):
+ - The JIT's doorbell check calls the dispatcher's HostTrapStub
+   (HOST_TRAP_SUSPEND_DOORBELL) instead of executing BRK. The frontend
+   handler does what the BRK path did: reconstruct the x64 state, clear the
+   doorbell, leave simulation and NtContinue, where Wine services the
+   suspend.
+ - FEXSetThreadContextCooperative(HANDLE, const CONTEXT*) (exported) queues
+   a context for a running thread and rings its doorbell. The target
+   applies it (ContextFlags honoured) at its next block boundary, so
+   SetThreadContext never interrupts a thread inside a JIT block.
+ - ExitFunctionSuspendPoint saves the native call state and calls
+   ExitFunctionCooperativeSuspend (clear doorbell + NtYieldExecution)
+   instead of BRK.
+
+Without CooperativeSuspend nothing changes.
+---
+ .../Source/Interface/Config/Config.json.in    | 10 +++
+ FEXCore/Source/Interface/Context/Context.h    |  1 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  9 +++
+ Source/Windows/ARM64EC/Module.S               | 40 ++++++++++
+ Source/Windows/ARM64EC/Module.cpp             | 74 +++++++++++++++++++
+ Source/Windows/ARM64EC/libarm64ecfex.def      |  1 +
+ 6 files changed, 135 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index af66f88dd..64f44d136 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -726,6 +726,16 @@
+           "through the frontend without a host fault. For hosts that can't deliver memory faults (Horizon).",
+           "Mono/.NET rely on null dereferences raising an exception. Requires a frontend HostTrapHandler (ARM64EC)."
+         ]
++      },
++      "CooperativeSuspend": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "ARM64EC: service the suspend doorbell with a fault-free host trap instead of a BRK exception, and apply",
++          "contexts queued with FEXSetThreadContextCooperative at the next block boundary.",
++          "For hosts that can't deliver BRK exceptions (Horizon)."
++        ]
+       }
+     },
+     "Misc": {
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index b99f6877e..47aa90297 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -373,6 +373,7 @@ public:
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(GuestNullChecks, GUESTNULLCHECKS);
++    FEX_CONFIG_OPT(CooperativeSuspend, COOPERATIVESUSPEND);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 2e0eacff7..89563de5b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -814,6 +814,15 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+                                              offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     static_assert(SuspendDoorbellOffset <= 16380 && SuspendDoorbellOffset % 4 == 0);
+     ldr(TMP2.W(), STATE, SuspendDoorbellOffset);
++    if (CTX->Config.CooperativeSuspend) {
++      // Same check, but the doorbell is serviced through a fault-free host trap (HOST_TRAP_SUSPEND_DOORBELL) whose
++      // trap-site PC is this check, so the frontend reconstructs exactly the state the BRK fault would have given.
++      auto& Trap = AddHostTrap(Core::HOST_TRAP_SUSPEND_DOORBELL, std::nullopt);
++      BindOrRestart(&Trap.Site);
++      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Trap.Trap);
++      BindOrRestart(&Trap.Resume);
++      return;
++    }
+     ARMEmitter::ForwardLabel l_NoSuspend;
+     (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+     brk(SuspendMagic);
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index ce36c1d68..0a690221a 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -98,9 +98,49 @@ ret_sp_misaligned:
+ 
+ .global ExitFunctionSuspendPoint
+ ExitFunctionSuspendPoint:
++  adrp x17, CooperativeSuspendEnabled
++  ldrb w17, [x17, #:lo12:CooperativeSuspendEnabled]
++  cbnz w17, cooperative_exit_suspend
+   brk #0xCAFE
+   // Resume will jump back to `ExitFunctionSuspendResumePoint`
+ 
++cooperative_exit_suspend:
++  // No BRK on this host: preserve the native call state (x0-x15, lr, q0-q7, x9 = target) on a 16-byte aligned
++  // frame below the current (possibly only 8-byte aligned) sp, call into C to service the suspend, then resume.
++  mov x16, sp
++  sub x17, x16, #0x120
++  and x17, x17, #~0xf
++  mov sp, x17
++  stp x0, x1, [sp, #0x00]
++  stp x2, x3, [sp, #0x10]
++  stp x4, x5, [sp, #0x20]
++  stp x6, x7, [sp, #0x30]
++  stp x8, x9, [sp, #0x40]
++  stp x10, x11, [sp, #0x50]
++  stp x12, x13, [sp, #0x60]
++  stp x14, x15, [sp, #0x70]
++  stp lr, x16, [sp, #0x80]
++  stp q0, q1, [sp, #0x90]
++  stp q2, q3, [sp, #0xb0]
++  stp q4, q5, [sp, #0xd0]
++  stp q6, q7, [sp, #0xf0]
++  bl "#ExitFunctionCooperativeSuspend"
++  ldp q6, q7, [sp, #0xf0]
++  ldp q4, q5, [sp, #0xd0]
++  ldp q2, q3, [sp, #0xb0]
++  ldp q0, q1, [sp, #0x90]
++  ldp lr, x16, [sp, #0x80]
++  ldp x14, x15, [sp, #0x70]
++  ldp x12, x13, [sp, #0x60]
++  ldp x10, x11, [sp, #0x50]
++  ldp x8, x9, [sp, #0x40]
++  ldp x6, x7, [sp, #0x30]
++  ldp x4, x5, [sp, #0x20]
++  ldp x2, x3, [sp, #0x10]
++  ldp x0, x1, [sp, #0x00]
++  mov sp, x16
++  b ExitFunctionSuspendResumePoint
++
+   // This table will contain all of the possible SVC #x instructions that we might need.
+   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find
+   // by parsing the table __arm64ec_syscall_ffs from NTDLL.
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 9ac9cde0c..2ced0d972 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -141,6 +141,11 @@ struct ThreadCPUArea {
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   bool InLockedRWXRead {};
++
++  // Context queued by FEXSetThreadContextCooperative, applied by the thread itself at its next block boundary.
++  std::mutex PendingContextMutex;
++  bool HasPendingContext {};
++  CONTEXT PendingContext {};
+   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {}
+ };
+@@ -706,6 +711,29 @@ static void HostTrapHandler(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Core::
+     RethrowGuestException(Thread, Rec, Native);
+     break;
+   }
++  case FEXCore::Core::HOST_TRAP_SUSPEND_DOORBELL: {
++    // Equivalent of the BRK #0xCAFE path in ResetToConsistentStateImpl: leave the JIT with a consistent x64
++    // context. NtContinue is the point where Wine services the pending suspend.
++    const auto CPUArea = GetCPUArea();
++    ReconstructThreadState(Thread, Native);
++
++    // Clear the doorbell before taking the queued context: a context queued after this point rings it again.
++    __atomic_store_n(CPUArea.Area->SuspendDoorbell, 0, __ATOMIC_SEQ_CST);
++    {
++      auto Data = GetFrontendThreadData(Thread);
++      std::scoped_lock Lock(Data->PendingContextMutex);
++      if (Data->HasPendingContext) {
++        Data->HasPendingContext = false;
++        LoadStateFromECContext(Thread, Data->PendingContext);
++      }
++    }
++
++    Native = StoreStateToPackedECContext(Thread, Native.Fpcr, Native.Fpsr);
++    LogMan::Msg::DFmt("Cooperative suspend: RIP: {:X} SP: {:X}", Native.Pc, Native.Sp);
++    CPUArea.Area->InSimulation = 0;
++    NtContinueNative(&Native, false);
++    break;
++  }
+   default: break;
+   }
+ 
+@@ -778,6 +806,50 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+ 
++/**
++ * Queues an x64 context for a thread that is running guest code. The target applies it (honouring ContextFlags)
++ * at its next block boundary, without being interrupted by a signal or fault. Requires CooperativeSuspend.
++ *
++ * Intended for the Wine port's NtSetContextThread on a thread that is in simulation and not suspended; a suspended
++ * thread's saved context should be changed directly instead.
++ */
++extern "C" NTSTATUS FEXSetThreadContextCooperative(HANDLE ThreadHandle, const CONTEXT* Context) {
++  if (!Context) {
++    return STATUS_INVALID_PARAMETER;
++  }
++
++  const auto [Err, CPUArea] = GetThreadCPUArea(ThreadHandle);
++  if (Err) {
++    return Err;
++  }
++
++  std::scoped_lock Lock(ThreadCreationMutex);
++  auto Thread = CPUArea.ThreadState();
++  if (!Thread || !Thread->FrontendPtr) {
++    return STATUS_INVALID_PARAMETER;
++  }
++
++  auto Data = GetFrontendThreadData(Thread);
++  {
++    std::scoped_lock ContextLock(Data->PendingContextMutex);
++    Data->PendingContext = *Context;
++    Data->HasPendingContext = true;
++  }
++  __atomic_store_n(CPUArea.Area->SuspendDoorbell, 1, __ATOMIC_SEQ_CST);
++  return STATUS_SUCCESS;
++}
++
++// Called from ExitFunctionSuspendPoint (Module.S) instead of BRK #0xCAFE with CooperativeSuspend: the thread has
++// already left simulation, so it only has to clear the doorbell and enter the kernel, where Wine services the
++// pending suspend.
++extern "C" uint8_t CooperativeSuspendEnabled = 0;
++extern "C" NTSTATUS WINAPI NtYieldExecution();
++extern "C" void ExitFunctionCooperativeSuspend() {
++  const auto CPUArea = GetCPUArea();
++  __atomic_store_n(CPUArea.Area->SuspendDoorbell, 0, __ATOMIC_SEQ_CST);
++  NtYieldExecution();
++}
++
+ NTSTATUS ProcessInit() {
+   if (!InitSyscalls()) {
+     return STATUS_NOT_SUPPORTED;
+@@ -844,6 +916,8 @@ NTSTATUS ProcessInit() {
+   Exception::KiUserExceptionDispatcher = NtDllRedirectionLUT[KiUserExceptionDispatcherFFS - NtDllBase] + NtDllBase;
+ 
+   FEX_CONFIG_OPT(ProfileStats, PROFILESTATS);
++  FEX_CONFIG_OPT(CooperativeSuspend, COOPERATIVESUSPEND);
++  CooperativeSuspendEnabled = CooperativeSuspend() ? 1 : 0;
+   FEX_CONFIG_OPT(StartupSleep, STARTUPSLEEP);
+   FEX_CONFIG_OPT(StartupSleepProcName, STARTUPSLEEPPROCNAME);
+ 
+diff --git a/Source/Windows/ARM64EC/libarm64ecfex.def b/Source/Windows/ARM64EC/libarm64ecfex.def
+index bb51ca889..db6dbcf46 100644
+--- a/Source/Windows/ARM64EC/libarm64ecfex.def
++++ b/Source/Windows/ARM64EC/libarm64ecfex.def
+@@ -9,6 +9,7 @@ EXPORTS
+   RetToEntryThunk DATA
+   ExitToX64 DATA
+   BeginSimulation DATA
++  FEXSetThreadContextCooperative
+   FlushInstructionCacheHeavy
+   NotifyMapViewOfSection
+   NotifyMemoryAlloc
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,686 @@
+From 4cc25bb847790792568695cb302ee15728de8ffe Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 03:19:47 -0300
+Subject: [PATCH 03/14] FEXCore/ARM64EC: Fault-free host traps and explicit
+ guest null checks
+
+Horizon (Switch 2) never delivers memory faults or BRK exceptions to the
+process: any fault is fatal. Mono/.NET (and plenty of native code) rely on
+a guest NULL dereference raising EXCEPTION_ACCESS_VIOLATION through SEH,
+which FEX normally gets for free from the host fault.
+
+This adds:
+ - FEXCore/Core/HostTrap.h: a HostTrapContext (x0-x30, sp, pc, nzcv, fpcr,
+   fpsr, q0-q31) and a frontend HostTrapHandler pointer in CpuStateFrame.
+ - Dispatcher HostTrapStub: called with blr from a JIT trap site, captures
+   the host registers exactly as they were at the trap site, calls the
+   frontend handler and restores them if it returns. The context is what
+   a fault handler would have seen, so the frontend reuses its fault-based
+   state reconstruction (RestoreRIPFromHostPC, SRA mapping, NZCV flags).
+ - Config option GuestNullChecks (default off, affects codegen): every
+   guest load/store/atomic computes its effective address and branches to
+   a cold per-block trap stub when it is below 64KiB (lsr+cbz, NZCV is not
+   touched). The stub reports the check's PC, the address and read/write.
+ - ARM64EC frontend HostTrapHandler: raises the access violation to the
+   guest exactly like the fault path (RethrowGuestException).
+
+Not covered by the checks: MemCpy/MemSet (rep movs/stos) and Push/Pop.
+Without GuestNullChecks code generation is unchanged.
+---
+ .../Source/Interface/Config/Config.json.in    | 10 +++
+ FEXCore/Source/Interface/Context/Context.h    |  1 +
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 74 ++++++++++++++++
+ .../Interface/Core/Dispatcher/Dispatcher.h    |  1 +
+ .../Source/Interface/Core/JIT/AtomicOps.cpp   | 10 +++
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 88 +++++++++++++++++++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 19 ++++
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   | 12 +++
+ FEXCore/include/FEXCore/Core/CoreState.h      |  4 +
+ FEXCore/include/FEXCore/Core/HostTrap.h       | 60 +++++++++++++
+ Source/Windows/ARM64EC/Module.cpp             | 42 +++++++++
+ 11 files changed, 321 insertions(+)
+ create mode 100644 FEXCore/include/FEXCore/Core/HostTrap.h
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 04c2d8970..af66f88dd 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -716,6 +716,16 @@
+         "Desc": [
+           "Permits a hook-based SMC approach and smaller JIT blocks when mono is detected."
+         ]
++      },
++      "GuestNullChecks": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Explicitly checks guest memory accesses for addresses below 64KiB and raises the access violation",
++          "through the frontend without a host fault. For hosts that can't deliver memory faults (Horizon).",
++          "Mono/.NET rely on null dereferences raising an exception. Requires a frontend HostTrapHandler (ARM64EC)."
++        ]
+       }
+     },
+     "Misc": {
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index cce4d5113..b99f6877e 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -372,6 +372,7 @@ public:
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
++    FEX_CONFIG_OPT(GuestNullChecks, GUESTNULLCHECKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 76f77d362..69759fb1a 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -14,6 +14,7 @@
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Core/HostTrap.h>
+ #include <FEXCore/Utils/JITMemory.h>
+ #include <FEXCore/Utils/Event.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -87,6 +88,7 @@ void Dispatcher::RelocateToExecutableAlias() {
+          &SignalHandlerReturnAddress,
+          &SignalHandlerReturnAddressRT,
+          &GuestSignal_SynchronousFault,
++         &HostTrapStubAddress,
+          &F64SinHandlerAddress,
+          &F64CosHandlerAddress,
+          &F64TanHandlerAddress,
+@@ -671,6 +673,77 @@ void Dispatcher::EmitDispatcher() {
+     br(TMP1);
+   }
+ 
++  {
++    // Fault-free host trap (see FEXCore/Core/HostTrap.h).
++    // Entered with `blr` from a JIT trap site: x30 = return address into the trap site, [sp] = guest LR,
++    // TMP1 = fault address, TMP2 = trap-site PC, TMP4 = reason. Captures every host register as it was at the trap
++    // site, calls the frontend handler and, if it returns, restores the (possibly modified) registers.
++    using Core::HostTrapContext;
++    constexpr uint64_t TrapContextSize = sizeof(HostTrapContext);
++    static_assert(TrapContextSize % 16 == 0);
++    const auto XOffset = [](uint32_t Reg) {
++      return static_cast<uint32_t>(offsetof(HostTrapContext, X) + Reg * 8);
++    };
++
++    HostTrapStubAddress = GetCursorAddress<uint64_t>();
++    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, TrapContextSize);
++    for (uint32_t i = 0; i < 30; i += 2) {
++      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, XOffset(i));
++    }
++    str(ARMEmitter::XReg::x30, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, ReturnAddress));
++    for (uint32_t i = 0; i < 32; i += 2) {
++      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp,
++                                         offsetof(HostTrapContext, V) + i * 16);
++    }
++
++    // x0..x29 are saved, x0 is free from here on.
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, TrapContextSize); // Guest LR pushed by the trap site.
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(30));
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::rsp, TrapContextSize + 16);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Sp));
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(TMP2.Idx()));
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Pc));
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(TMP4.Idx()));
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Reason));
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(TMP1.Idx()));
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, FaultAddress));
++    mrs(ARMEmitter::XReg::x0, ARMEmitter::SystemRegister::NZCV);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Nzcv));
++    mrs(ARMEmitter::XReg::x0, ARMEmitter::SystemRegister::FPCR);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Fpcr));
++    mrs(ARMEmitter::XReg::x0, ARMEmitter::SystemRegister::FPSR);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Fpsr));
++
++    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::rsp, 0);
++    ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.HostTrapHandler));
++    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++      GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
++    } else {
++      blr(ARMEmitter::Reg::r2);
++    }
++
++    // The handler returned: resume at the trap site with the (possibly updated) context.
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(30));
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, TrapContextSize); // Popped back into LR by the trap site.
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Fpcr));
++    msr(ARMEmitter::SystemRegister::FPCR, ARMEmitter::XReg::x0);
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Fpsr));
++    msr(ARMEmitter::SystemRegister::FPSR, ARMEmitter::XReg::x0);
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Nzcv));
++    msr(ARMEmitter::SystemRegister::NZCV, ARMEmitter::XReg::x0);
++    for (uint32_t i = 0; i < 32; i += 2) {
++      ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp,
++                                         offsetof(HostTrapContext, V) + i * 16);
++    }
++    for (uint32_t i = 0; i < 30; i += 2) {
++      ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, XOffset(i));
++    }
++    ldr(ARMEmitter::XReg::x30, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, ReturnAddress));
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, TrapContextSize);
++    ret();
++  }
++
+   {
+     // All dynamic and static registers are spilled coming in to this handler.
+     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
+@@ -2770,6 +2843,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
+     Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
+     Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
++    Ptrs.HostTrapStub = HostTrapStubAddress;
+     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;
+     Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
+     Ptrs.F64SinHandler = F64SinHandlerAddress;
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 378532534..4dc4e42d2 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -87,6 +87,7 @@ private:
+   uint64_t SignalHandlerReturnAddress {};
+   uint64_t SignalHandlerReturnAddressRT {};
+   uint64_t GuestSignal_SynchronousFault {};
++  uint64_t HostTrapStubAddress {};
+ 
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+   /**  @} */
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index 014a8c690..7ff9a8249 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -21,6 +21,7 @@ DEF_OP(CASPair) {
+   auto Desired0 = GetReg(Op->DesiredLo);
+   auto Desired1 = GetReg(Op->DesiredHi);
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+ 
+   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -100,6 +101,7 @@ DEF_OP(CAS) {
+   auto Expected = GetReg(Op->Expected);
+   auto Desired = GetReg(Op->Desired);
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Dst = GetReg(Node);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -147,6 +149,7 @@ DEF_OP(AtomicSwap) {
+                                                                                                                                  "size");
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   const auto EmitSize = ConvertSize(IROp);
+@@ -173,6 +176,7 @@ DEF_OP(AtomicFetchAdd) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -194,6 +198,7 @@ DEF_OP(AtomicFetchSub) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -216,6 +221,7 @@ DEF_OP(AtomicFetchAnd) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -238,6 +244,7 @@ DEF_OP(AtomicFetchCLR) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -259,6 +266,7 @@ DEF_OP(AtomicFetchOr) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -280,6 +288,7 @@ DEF_OP(AtomicFetchXor) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+@@ -301,6 +310,7 @@ DEF_OP(AtomicFetchNeg) {
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
+   auto MemSrc = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemSrc, 0, true);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 7e0f44d8d..2e0eacff7 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -22,6 +22,7 @@ $end_info$
+ #include "Utils/MemberFunctionToPointer.h"
+ #include "Utils/variable_length_integer.h"
+ 
++#include <FEXCore/Core/HostTrap.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/Allocator.h>
+@@ -871,6 +872,90 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   return AllocatedInfo;
+ }
+ 
++void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite) {
++  // EA < 64KiB <=> (EA >> 16) == 0. Doesn't touch NZCV, which may hold guest flags.
++  static_assert(Core::GUEST_NULL_PAGE_LIMIT == (1ULL << 16));
++  auto& Trap = AddHostTrap(Core::HOST_TRAP_GUEST_NULL_ACCESS | (IsWrite ? Core::HOST_TRAP_FLAG_WRITE : 0), EA);
++  lsr(ARMEmitter::Size::i64Bit, TMP2, EA, 16);
++  BindOrRestart(&Trap.Site);
++  cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Trap.Trap);
++  BindOrRestart(&Trap.Resume);
++}
++
++void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
++                                      uint8_t OffsetScale, bool IsWrite) {
++  if (!CTX->Config.GuestNullChecks) {
++    return;
++  }
++
++  // Compute the full effective address: a small base with a large displacement (e.g. [index + table]) is valid.
++  auto EA = Base;
++  uint64_t Const {};
++  const auto Shift = FEXCore::ilog2(OffsetScale);
++  if (Offset.IsInvalid()) {
++    // Base only.
++  } else if (IsInlineConstant(Offset, &Const)) {
++    if (Const) {
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Const);
++      add(ARMEmitter::Size::i64Bit, TMP1, Base, TMP1, ARMEmitter::ShiftType::LSL, Shift);
++      EA = TMP1;
++    }
++  } else {
++    const auto RegOffset = GetReg(Offset);
++    switch (OffsetType) {
++    case IR::MemOffsetType::SXTX: add(ARMEmitter::Size::i64Bit, TMP1, Base, RegOffset, ARMEmitter::ExtendedType::SXTX, Shift); break;
++    case IR::MemOffsetType::UXTW: add(ARMEmitter::Size::i64Bit, TMP1, Base, RegOffset, ARMEmitter::ExtendedType::UXTW, Shift); break;
++    case IR::MemOffsetType::SXTW: add(ARMEmitter::Size::i64Bit, TMP1, Base, RegOffset, ARMEmitter::ExtendedType::SXTW, Shift); break;
++    default: LOGMAN_MSG_A_FMT("Unhandled OffsetType: {}", OffsetType); break;
++    }
++    EA = TMP1;
++  }
++
++  EmitGuestNullTrapBranch(EA, IsWrite);
++}
++
++void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite) {
++  if (!CTX->Config.GuestNullChecks) {
++    return;
++  }
++
++  auto EA = Base;
++  if (ImmOffset) {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(ImmOffset));
++    add(ARMEmitter::Size::i64Bit, TMP1, Base, TMP1);
++    EA = TMP1;
++  }
++  EmitGuestNullTrapBranch(EA, IsWrite);
++}
++
++Arm64JITCore::PendingHostTrap& Arm64JITCore::AddHostTrap(uint64_t Reason, std::optional<ARMEmitter::Register> Address) {
++  auto& Trap = PendingHostTraps.emplace_back();
++  Trap.Reason = Reason;
++  Trap.Address = Address;
++  return Trap;
++}
++
++void Arm64JITCore::EmitPendingHostTraps() {
++  for (auto& Trap : PendingHostTraps) {
++    BindOrRestart(&Trap.Trap);
++    if (!Trap.Address) {
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0);
++    } else if (Trap.Address->Idx() != TMP1.Idx()) {
++      mov(ARMEmitter::Size::i64Bit, TMP1, *Trap.Address);
++    }
++    // Report the check itself as the trap PC so the frontend reconstructs the guest RIP of the faulting instruction.
++    adr_OrRestart(TMP2, &Trap.Site);
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Trap.Reason);
++    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
++    ldr(TMP3, STATE_PTR(CpuStateFrame, Pointers.HostTrapStub));
++    blr(TMP3);
++    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
++    // Only reached if the frontend handler returned.
++    b_OrRestart(&Trap.Resume);
++  }
++  PendingHostTraps.clear();
++}
++
+ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+@@ -902,6 +987,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingHostTraps.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1034,6 +1120,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  EmitPendingHostTraps();
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 7bb682eba..a0d8ef280 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -115,6 +115,25 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // Fault-free host traps (see HostTrap.h), e.g. explicit guest null-pointer checks (GuestNullChecks). Each trap site
++  // branches to a cold stub emitted after the block's code, which calls the dispatcher's HostTrapStub with the
++  // trap-site PC. If the frontend handler returns, execution continues after the trap-site branch.
++  struct PendingHostTrap {
++    ARMEmitter::BackwardLabel Site;
++    ARMEmitter::BackwardLabel Resume;
++    ARMEmitter::ForwardLabel Trap;
++    // Register holding HostTrapContext::FaultAddress, if any (otherwise 0 is reported).
++    std::optional<ARMEmitter::Register> Address;
++    uint64_t Reason {};
++  };
++  fextl::vector<PendingHostTrap> PendingHostTraps;
++  PendingHostTrap& AddHostTrap(uint64_t Reason, std::optional<ARMEmitter::Register> Address);
++  void EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale,
++                          bool IsWrite);
++  void EmitGuestNullCheck(ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
++  void EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite);
++  void EmitPendingHostTraps();
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index d7b716cab..566af7cbc 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -706,6 +706,7 @@ DEF_OP(LoadMem) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, false);
+   const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+@@ -741,6 +742,7 @@ DEF_OP(LoadMem) {
+ DEF_OP(LoadMemPair) {
+   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
+   const auto Addr = GetReg(Op->Addr);
++  EmitGuestNullCheck(Addr, Op->Offset, false);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     const auto Dst1 = GetReg(Op->OutValue1);
+@@ -769,6 +771,7 @@ DEF_OP(LoadMemTSO) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, false);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     LOGMAN_THROW_A_FMT(Op->Offset.IsInvalid() || CTX->HostFeatures.SupportsTSOImm9, "unexpected offset");
+@@ -1369,6 +1372,7 @@ DEF_OP(VLoadVectorElement) {
+   const auto Dst = GetVReg(Node);
+   const auto DstSrc = GetVReg(Op->DstSrc);
+   const auto MemReg = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemReg, 0, false);
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
+                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
+@@ -1406,6 +1410,7 @@ DEF_OP(VStoreVectorElement) {
+ 
+   const auto Value = GetVReg(Op->Value);
+   const auto MemReg = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemReg, 0, true);
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
+                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
+@@ -1441,6 +1446,7 @@ DEF_OP(VBroadcastFromMem) {
+ 
+   const auto Dst = GetVReg(Node);
+   const auto MemReg = GetReg(Op->Address);
++  EmitGuestNullCheck(MemReg, 0, false);
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
+                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
+@@ -1654,6 +1660,7 @@ DEF_OP(StoreMem) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, true);
+   const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+@@ -1766,6 +1773,7 @@ DEF_OP(StoreMemPair) {
+   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
+   const auto OpSize = IROp->Size;
+   const auto Addr = GetReg(Op->Addr);
++  EmitGuestNullCheck(Addr, Op->Offset, true);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     const auto Src1 = GetZeroableReg(Op->Value1);
+@@ -1793,6 +1801,7 @@ DEF_OP(StoreMemTSO) {
+   const auto OpSize = IROp->Size;
+ 
+   const auto MemReg = GetReg(Op->Addr);
++  EmitGuestNullCheck(MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, true);
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     LOGMAN_THROW_A_FMT(Op->Offset.IsInvalid() || CTX->HostFeatures.SupportsTSOImm9, "unexpected offset");
+@@ -2525,6 +2534,7 @@ DEF_OP(VStoreNonTemporal) {
+   const auto Value = GetVReg(Op->Value);
+   const auto MemReg = GetReg(Op->Addr);
+   const auto Offset = Op->Offset;
++  EmitGuestNullCheck(MemReg, Offset, true);
+ 
+   if (Is256Bit) {
+     const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
+@@ -2552,6 +2562,7 @@ DEF_OP(VStoreNonTemporalPair) {
+ 
+   const auto MemReg = GetReg(Op->Addr);
+   const auto Offset = Op->Offset;
++  EmitGuestNullCheck(MemReg, Offset, true);
+ 
+   stnp(ValueLow.Q(), ValueHigh.Q(), MemReg, Offset);
+ }
+@@ -2567,6 +2578,7 @@ DEF_OP(VLoadNonTemporal) {
+   const auto Dst = GetVReg(Node);
+   const auto MemReg = GetReg(Op->Addr);
+   const auto Offset = Op->Offset;
++  EmitGuestNullCheck(MemReg, Offset, false);
+ 
+   if (Is256Bit) {
+     const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 65778c9a9..aaf9e7f25 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -396,6 +396,8 @@ struct JITPointers {
+   uint64_t ExitFunctionEC {};
+   // Handles a synchronous exception without faulting to jump in to the handler. Frontend specific.
+   uint64_t SynchronousExceptionHandler {};
++  // Receives fault-free traps from JIT code (FEXCore::Core::HostTrapHandlerFn, see HostTrap.h). Frontend specific.
++  uint64_t HostTrapHandler {};
+   /**  @} */
+ 
+   FallbackABIInfo FallbackHandlerPointers[FallbackHandlerIndex::OPINDEX_MAX];
+@@ -417,6 +419,8 @@ struct JITPointers {
+   uint64_t ThreadDispatchCPUIDHandler {};
+   uint64_t ThreadDispatchRemoveCodeEntry {};
+   uint64_t GuestSignal_SynchronousFault {};
++  // Captures a HostTrapContext and calls HostTrapHandler (see HostTrap.h).
++  uint64_t HostTrapStub {};
+   uint64_t SignalReturnHandler {};
+   uint64_t SignalReturnHandlerRT {};
+   uint64_t L2Pointer {};
+diff --git a/FEXCore/include/FEXCore/Core/HostTrap.h b/FEXCore/include/FEXCore/Core/HostTrap.h
+new file mode 100644
+index 000000000..a7eb437f1
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Core/HostTrap.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace FEXCore::Core {
++struct CpuStateFrame;
++
++/**
++ * @brief Fault-free traps out of JIT code.
++ *
++ * On hosts that can't deliver memory faults or BRK exceptions to the process (Horizon: every fault is fatal),
++ * JIT code can't rely on a fault to hand control to the frontend with a full host register context. Instead, it
++ * calls the dispatcher's HostTrapStub, which captures the host registers as they were at the trap site into a
++ * HostTrapContext and calls the frontend's HostTrapHandler (CpuStateFrame::Pointers.HostTrapHandler).
++ *
++ * The context has the same information a fault handler would get, with Pc pointing inside the JIT block at the
++ * trap site, so frontends can reuse their fault-based state reconstruction (RestoreRIPFromHostPC, SRA mapping).
++ *
++ * If the handler returns, the registers in the context are restored (except Pc and Sp, which are ignored) and
++ * execution continues right after the trap-site branch.
++ *
++ * JIT trap-site ABI: TMP1 = fault address, TMP2 = trap-site PC, TMP4 = HostTrapReason | (flags << 8),
++ * TMP3 = HostTrapStub address; the guest LR is pushed on the host stack before `blr TMP3` and popped after.
++ */
++enum HostTrapReason : uint64_t {
++  // Guest memory access below GUEST_NULL_PAGE_LIMIT. FaultAddress = effective address.
++  HOST_TRAP_GUEST_NULL_ACCESS = 1,
++  // The frontend asked the thread to stop at the next block boundary (cooperative suspend/SetThreadContext).
++  HOST_TRAP_SUSPEND_DOORBELL = 2,
++};
++
++// Flags in bits [15:8] of HostTrapContext::Reason.
++enum HostTrapFlags : uint64_t {
++  HOST_TRAP_FLAG_WRITE = 1ULL << 8,
++};
++
++// Windows never maps the first 64KiB of the address space; any guest access there is an access violation.
++constexpr uint64_t GUEST_NULL_PAGE_LIMIT = 0x10000;
++
++struct alignas(16) HostTrapContext {
++  uint64_t X[31]; // x0..x30 at the trap site (x30 is the guest-visible LR, not the stub's return address)
++  uint64_t Sp;    // host SP at the trap site
++  uint64_t Pc;    // trap-site PC inside the JIT block
++  uint64_t Nzcv;
++  uint64_t Fpcr;
++  uint64_t Fpsr;
++  uint64_t Reason;       // HostTrapReason | HostTrapFlags
++  uint64_t FaultAddress; // Reason specific
++  uint64_t ReturnAddress;
++  uint64_t _pad;
++  alignas(16) uint64_t V[32][2]; // v0..v31 low 128 bits
++};
++static_assert(offsetof(HostTrapContext, Sp) == 31 * 8);
++static_assert(offsetof(HostTrapContext, Pc) == 32 * 8);
++static_assert(offsetof(HostTrapContext, V) == 320);
++static_assert(sizeof(HostTrapContext) == 320 + 32 * 16);
++
++using HostTrapHandlerFn = void (*)(CpuStateFrame* Frame, HostTrapContext* Context);
++} // namespace FEXCore::Core
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index d9fe14eea..9ac9cde0c 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -12,6 +12,7 @@ $end_info$
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/Core/DiskCacheFileMapper.h>
++#include <FEXCore/Core/HostTrap.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Config/Config.h>
+@@ -671,6 +672,46 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+   ERROR_AND_DIE_FMT("This should always noreturn");
+ }
+ 
++static ARM64_NT_CONTEXT NativeContextFromHostTrap(const FEXCore::Core::HostTrapContext& Trap) {
++  ARM64_NT_CONTEXT Native {};
++  Native.ContextFlags = CONTEXT_ARM64_FULL;
++  static_assert(sizeof(Native.X) == sizeof(Trap.X));
++  memcpy(Native.X, Trap.X, sizeof(Trap.X));
++  Native.Sp = Trap.Sp;
++  Native.Pc = Trap.Pc;
++  Native.Cpsr = static_cast<uint32_t>(Trap.Nzcv);
++  Native.Fpcr = static_cast<uint32_t>(Trap.Fpcr);
++  Native.Fpsr = static_cast<uint32_t>(Trap.Fpsr);
++  static_assert(sizeof(Native.V) == sizeof(Trap.V));
++  memcpy(Native.V, Trap.V, sizeof(Trap.V));
++  return Native;
++}
++
++// Fault-free traps from JIT code (see FEXCore/Core/HostTrap.h). The context is equivalent to the one a host fault
++// at the trap site would have produced, so the regular fault-based reconstruction applies.
++static void HostTrapHandler(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Core::HostTrapContext* Trap) {
++  auto Thread = Frame->Thread;
++  auto Native = NativeContextFromHostTrap(*Trap);
++
++  switch (Trap->Reason & 0xFF) {
++  case FEXCore::Core::HOST_TRAP_GUEST_NULL_ACCESS: {
++    // Same record the kernel would give for a guest access to the never-mapped first 64KiB.
++    EXCEPTION_RECORD Rec {};
++    Rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++    Rec.ExceptionAddress = reinterpret_cast<void*>(Trap->Pc);
++    Rec.NumberParameters = 2;
++    Rec.ExceptionInformation[0] = (Trap->Reason & FEXCore::Core::HOST_TRAP_FLAG_WRITE) ? 1 : 0;
++    Rec.ExceptionInformation[1] = Trap->FaultAddress;
++    LogMan::Msg::DFmt("Guest null access: pc: {:X} address: {:X}", Trap->Pc, Trap->FaultAddress);
++    RethrowGuestException(Thread, Rec, Native);
++    break;
++  }
++  default: break;
++  }
++
++  ERROR_AND_DIE_FMT("Unhandled host trap {:X} at {:X}", Trap->Reason, Trap->Pc);
++}
++
+ class ECSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
+ public:
+   ECSyscallHandler() = default;
+@@ -1268,6 +1309,7 @@ NTSTATUS ThreadInit() {
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
+   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
++  Thread->CurrentFrame->Pointers.HostTrapHandler = reinterpret_cast<uintptr_t>(&Exception::HostTrapHandler);
+   CPUArea.StateFrame() = Thread->CurrentFrame;
+ 
+   uint64_t EnterEC = Thread->CurrentFrame->Pointers.DispatcherLoopTopEnterEC;
+-- 
+2.50.1.windows.1
+

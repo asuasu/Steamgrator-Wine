@@ -1,0 +1,14 @@
+# steamgrator-switch-pe: steamgrator-switch + llvm-mingw (ARM64EC/aarch64/x86_64 Windows targets) for the PE side:
+# Wine's ARM64EC DLLs, FEX's libarm64ecfex.dll and test .exe files. Built offline from the verified tarball:
+#   podman build --network none -t steamgrator-switch-pe -f horizon/Containerfile.pe <folder with the tarball>
+# The tarball: llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz (github.com/mstorsjo/llvm-mingw),
+# sha256 a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b.
+FROM localhost/steamgrator-switch:latest
+ADD llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz /opt/
+RUN mv /opt/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64 /opt/llvm-mingw
+# <triple>-as in this release is the plain clang wrapper (no -c), so `as -o x.o x.s` links instead of
+# assembling; winebuild calls it that way for import libraries. Replace it with a real assemble-only call.
+RUN for t in aarch64 arm64ec x86_64 i686; do f=/opt/llvm-mingw/bin/$t-w64-mingw32-as; rm -f $f; \
+      printf '#!/bin/sh\nexec /opt/llvm-mingw/bin/clang -target %s-w64-mingw32 -c "$@"\n' $t > $f; \
+      chmod +x $f; done
+ENV PATH=/opt/llvm-mingw/bin:$PATH

@@ -1,0 +1,664 @@
+From 84a557adfd9d411de5330dbe3e44160f2031a7e4 Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:26:06 -0300
+Subject: [PATCH 10/14] Horizon: session 1218 snapshot (JIT, lookup cache,
+ allocator hooks, traces)
+
+Grab bag of Horizon fixes collected during the 1218 console sessions:
+- call-ret stack: reset callret_sp before a pop instead of relying on the guard page fault
+  (Horizon can't catch it); CpuStateFrame::CallRetStackTop, EmitCallRetTopReset.
+- lookup cache: page blocks committed one at a time (no demand paging), always recommit,
+  WoW64 (FEX_SWITCH2) guest space halved.
+- AllocatorHooks: commit instead of reserve-only on Horizon.
+- code buffer: 64 MB cap (libnx jitCreate backs each buffer twice).
+- FEX_TRACECOMPILE=1 / FEXCore_CompileTraceHook: log each compiled block (guest RIP, host code, size).
+- WOW64: FEX_TRACESYSCALLS, shadow-stack pop at the syscall bridge, FEX_SWITCH2 suspend.
+- FEXUnixLibHorizonJit: libnx allocations from the lazy region; log the JIT RX range for the profiler.
+---
+ FEXCore/Source/Interface/Context/Context.h    |  10 +-
+ .../Core/ArchHelpers/Arm64Emitter.cpp         |  13 ++
+ .../Interface/Core/ArchHelpers/Arm64Emitter.h |   2 +
+ FEXCore/Source/Interface/Core/Core.cpp        |  18 +++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |   1 +
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |   1 +
+ FEXCore/Source/Interface/Core/LookupCache.cpp |  17 ++-
+ FEXCore/Source/Interface/Core/LookupCache.h   |  38 ++++-
+ .../Core/SharedCodeBufferManager.cpp          |   4 +-
+ FEXCore/include/FEXCore/Core/CoreState.h      |   9 ++
+ .../include/FEXCore/Utils/AllocatorHooks.h    |   5 +
+ Source/Windows/ARM64EC/Module.cpp             |  35 +++++
+ Source/Windows/Common/CallRetStack.h          |   2 +
+ .../Windows/UnixLib/FEXUnixLibHorizonJit.cpp  |  31 ++++-
+ Source/Windows/WOW64/Module.cpp               | 130 ++++++++++++++++++
+ 15 files changed, 304 insertions(+), 12 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 17d03d10f..f5e512741 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -349,9 +349,15 @@ public:
+     // Horizon port: the lookup cache's page table is per thread and, with no demand paging there,
+     // fully committed. 2^34 covers the guest's address space (Wine's arena starts at 8 GB); higher
+     // addresses alias, which the L2 lookup and the dispatcher already reject by comparing the full RIP.
+-    // DS3 (boot 1217m): ~35 x86 threads at 41 MB each ran the arena out; 2^32 makes the table 8 MB a thread.
+-    // The game's code (0x14xxxxxxx) and Wine's arena (0x2..-0x3d.......) then alias: only cache misses.
++#if defined(_M_ARM64EC)
++    // DS3 (boot 1217m): ~35 x86 threads at 41 MB each ran the arena out; 2^32 made the table 8 MB a thread,
++    // 2^31 (boot 1217s: ~50 tables, 840 MB in all) 4 MB. The game's code (0x14xxxxxxx) and steam_api64
++    // (0x18xxxxxxx) still land apart; other addresses alias: only cache misses.
++    uint64_t VirtualMemSize {1ULL << 31};
++#else
++    // WOW64: the guest is 32-bit code, every guest address is below 4 GB (8 MB of page table, not 32)
+     uint64_t VirtualMemSize {1ULL << 32};
++#endif
+ #else
+     uint64_t VirtualMemSize {1ULL << 36};
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 09828be17..e93c18eb3 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -4,6 +4,7 @@
+ #include "Interface/Context/Context.h"
+ 
+ #include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+@@ -1134,4 +1135,16 @@ ARMEmitter::Register Arm64Emitter::GetX86GPRMapping(FEXCore::X86State::X86Reg Re
+   return StaticRegisters[Reg];
+ }
+ 
++void Arm64Emitter::EmitCallRetTopReset() {
++  // At the top a pop would read the guard page: go back to the default location, as the fault handler would.
++  constexpr uint32_t Back = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE * 3 / 4;
++  static_assert(Back % 4096 == 0 && (Back >> 12) < 4096, "one sub with LSL #12");
++  ARMEmitter::ForwardLabel NotTop;
++  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetStackTop));
++  sub(TMP1, TMP1, REG_CALLRET_SP);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotTop);
++  sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, Back >> 12, true);
++  (void)Bind(&NotTop);
++}
++
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 02d22e149..5d120bc6f 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -166,6 +166,8 @@ protected:
+   };
+ 
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
++  // steamgrator-switch2: before a pop from the call-ret stack (see CpuStateFrame::CallRetStackTop). Clobbers TMP1, not NZCV.
++  void EmitCallRetTopReset();
+   void FillStaticRegs(FillStaticRegOptions Options);
+ 
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index f5ca53278..506311507 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -86,6 +86,14 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   if (!Config.Is64BitMode()) {
+     // When operating in 32-bit mode, the virtual memory we care about is only the lower 32-bits.
+     Config.VirtualMemSize = 1ULL << 32;
++#ifdef FEX_SWITCH2
++    // Switch 2 (steamgrator-switch2): the WoW64 guest lives in the arena below 0x7f000000, so no x86 code
++    // is ever above 2 GB. Each thread's lookup cache holds one page pointer per guest page, all of it backed
++    // memory on Horizon: 2 GB of guest space halves that table (8 -> 4 MB a thread). Lookups mask the
++    // address with VirtualMemSize - 1 and compare the full guest address, so an alias only misses.
++    // Boot 85: with the menu movie's threads the process ran out of memory again.
++    Config.VirtualMemSize = 1ULL << 31;
++#endif
+   }
+ 
+   if (Config.BlockJITNaming() || Config.GlobalJITNaming() || Config.LibraryJITNaming()) {
+@@ -902,6 +910,12 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++// steamgrator-switch2: the WOW64 frontend sets this to log each compiled block (guest RIP, host code start and size).
++// Horizon can't catch a guest fault and a crash report only has the host PC inside the JIT's code: with this log from
++// the same run the PC names the guest code (boot 109).
++extern "C" void (*FEXCore_CompileTraceHook)(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize);
++extern "C" void (*FEXCore_CompileTraceHook)(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize) = nullptr;
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+@@ -986,6 +1000,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     DiskCache.Validate(*DiskCacheGuestCodeKey, *Hit, CompiledCode, Region);
+   }
+ 
++  if (FEXCore_CompileTraceHook) {
++    FEXCore_CompileTraceHook(GuestRIP, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size);
++  }
++
+   // if this ever fires, we need to serialize the offset into disk cache
+   LOGMAN_THROW_A_FMT(StartAddr == GuestRIP, "StartAddr offset from GuestRIP");
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 69759fb1a..544ab56db 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -181,6 +181,7 @@ void Dispatcher::EmitDispatcher() {
+ 
+   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+   // using the call-ret stack to avoid unbalancing it.
++  EmitCallRetTopReset();
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index ae3ed51e4..283b867f8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -197,6 +197,7 @@ DEF_OP(ExitFunction) {
+ 
+     if (Op->Hint == IR::BranchHint::Return) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
++      EmitCallRetTopReset();
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 0b230306f..b061eb1fa 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -24,7 +24,7 @@ GuestToHostMap::GuestToHostMap()
+ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   : ctx {CTX} {
+ 
+-  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE + MAX_L1_SIZE;
++  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + BACKING_IN_TOTAL + MAX_L1_SIZE;
+ 
+   // Block cache ends up looking like this
+   // PageMemoryMap[VirtualMemoryRegion >> 12]
+@@ -38,14 +38,20 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   // Allocate a region of memory that we can use to back our block pointers
+   // We need one pointer per page of virtual memory
+   // At 64GB of virtual memory this will allocate 128MB of virtual memory space
++#if defined(_M_ARM64EC) || defined(_M_ARM64)
++  // Horizon port: committed. A reserved-only page has no memory there (Wine maps it PROT_NONE) and there
++  // are no faults to commit it on access: the dispatcher reads any entry of the table.
++  PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, true));
++#else
+   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
++#endif
+   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
+ 
+   // Disable THP on the Lookup cache.
+   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
+ 
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer),
+-                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
++                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + BACKING_IN_TOTAL);
+   CTX->SyscallHandler->MarkOvercommitRange(PagePointer, TotalCacheSize);
+ 
+   // Allocate our memory backing our pages
+@@ -56,7 +62,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+ 
+   // L1 Cache
+-  L1Pointer = PageMemory + CODE_SIZE;
++  L1Pointer = PageMemory + BACKING_IN_TOTAL;
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+ 
+   VirtualMemSize = ctx->Config.VirtualMemSize;
+@@ -71,6 +77,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ }
+ 
+ LookupCache::~LookupCache() {
++  FreePageBlocks();
+   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
+   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
+ 
+@@ -82,7 +89,8 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+-                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
++                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + BACKING_IN_TOTAL, false);
++  FreePageBlocks();
+   AllocateOffset = 0;
+ }
+ 
+@@ -90,6 +98,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++  FreePageBlocks(); // the L2 table no longer points at them
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 85cd22693..13aa21b2a 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -446,10 +446,39 @@ private:
+       return 0;
+     }
+ 
++#if defined(_M_ARM64EC) || defined(_M_ARM64)
++    // Horizon port: no demand paging, so the page blocks are allocated (committed) one at a time, when a
++    // guest code page first enters the cache, instead of 8 MB a thread up front (boot 1217s: most of
++    // ~50 threads never fill theirs, DXVK's and the audio's never run x86 code at all).
++    void* Block = FEXCore::Allocator::VirtualAlloc(SIZE_PER_PAGE);
++    if (!Block) {
++      return 0;
++    }
++    PageBlocks.push_back(Block);
++    AllocateOffset = NewEnd;
++    return reinterpret_cast<uintptr_t>(Block);
++#else
+     AllocateOffset = NewEnd;
+     return PageMemory + NewBase;
++#endif
+   }
+ 
++#if defined(_M_ARM64EC) || defined(_M_ARM64)
++  fextl::vector<void*> PageBlocks;
++  void FreePageBlocks() {
++    for (void* Block : PageBlocks) {
++      FEXCore::Allocator::VirtualFree(Block, SIZE_PER_PAGE);
++    }
++    PageBlocks.clear();
++    AllocateOffset = 0;
++  }
++  // The page blocks are not in the big allocation: what it holds besides the L1 cache.
++  constexpr static size_t BACKING_IN_TOTAL = 0;
++#else
++  void FreePageBlocks() {}
++  constexpr static size_t BACKING_IN_TOTAL = CODE_SIZE;
++#endif
++
+   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+ 
+@@ -465,11 +494,12 @@ private:
+   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
+ #if defined(_M_ARM64EC) || defined(_M_ARM64) // Horizon: ARM64EC and WOW64 frontends
+   // Horizon port: every thread of the process (DXVK's workers included, which never run x86 code)
+-  // gets one of these and it is all committed memory: 4 MB of L1 and 32 MB of L2 pages at most
+-  // (when the L2 pages run out the cache is cleared, as with the 128 MB default).
+-  constexpr static size_t MAX_L1_ENTRIES = 256 * 1024; // Must be a power of 2
++  // gets one of these and it is all committed memory: 1 MB of L1 and 8 MB of L2 pages at most
++  // (when the L2 pages run out the cache is cleared, as with the 128 MB default). Boot 72: LeyLine with
++  // DXVK and sound ran ~17 x86 threads and ran out of memory at 32 MB + 4 MB each.
++  constexpr static size_t MAX_L1_ENTRIES = 64 * 1024; // Must be a power of 2
+ 
+-  constexpr static size_t CODE_SIZE = 32 * 1024 * 1024;
++  constexpr static size_t CODE_SIZE = 8 * 1024 * 1024;
+ #else
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+ 
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 854b5a33c..7ed856f3b 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -14,7 +14,9 @@
+ namespace FEXCore::CPU {
+ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
++// Switch 2: libnx jitCreate backs each buffer twice (source + staging), and old generations live on (boot 1218j
++// died growing to 128 MB); a full buffer starts a new one and the code is recompiled.
++static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 64;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index aaf9e7f25..13dfe9cc9 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -460,6 +460,15 @@ struct CpuStateFrame {
+    */
+   uint64_t InSyscallInfo {};
+ 
++  /**
++   * @brief One past the call-ret stack (its top guard page), or 0
++   *
++   * steamgrator-switch2: a return that would pop from here resets callret_sp to the default location first. Upstream
++   * lets the pop fault on the guard page and resets in the fault handler; Horizon can't catch the fault. Code that
++   * returns far more than it calls (DRM obfuscation: push target; ret) walks up to it (Dark Souls III).
++   */
++  uint64_t CallRetStackTop {};
++
+   struct SynchronousFaultDataStruct {
+     bool FaultToTopAndGeneratedException {};
+     uint8_t Signal;
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index c4cadf40a..428cba6b8 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -75,6 +75,11 @@ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   MEMORY_BASIC_INFORMATION Info;
+   ::VirtualQuery(Ptr, &Info, sizeof(Info));
+   ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
++#if defined(ARCHITECTURE_arm64ec) || defined(_M_ARM64)
++  // Horizon port: always recommit. Reserved-only pages have no memory there and touching one is fatal (no
++  // faults): the lookup cache's clears would leave its table, which the dispatcher reads, unbacked.
++  Recommit = true;
++#endif
+   if (Recommit) {
+     ::VirtualAlloc(Ptr, Size, MEM_COMMIT, Info.Protect);
+   }
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 2ced0d972..f5954c3f2 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -842,6 +842,35 @@ extern "C" NTSTATUS FEXSetThreadContextCooperative(HANDLE ThreadHandle, const CO
+ // Called from ExitFunctionSuspendPoint (Module.S) instead of BRK #0xCAFE with CooperativeSuspend: the thread has
+ // already left simulation, so it only has to clear the doorbell and enter the kernel, where Wine services the
+ // pending suspend.
++// steamgrator-switch2: FEX_TRACECOMPILE=1 logs each compiled block ("fexjit <guest rip> <host code> <size>") through
++// __wine_dbg_output: Horizon can't catch a guest fault, and the crash report's host PC inside the JIT names the guest
++// code only with this log from the same run (as the WOW64 frontend does, boot 110).
++extern "C" void (*FEXCore_CompileTraceHook)(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize);
++namespace CompileTrace {
++  void (*DbgOut)(const char*) {};
++  void Hook(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize) {
++    static const char Hex[] = "0123456789abcdef";
++    char Buf[64];
++    size_t n = 0;
++    auto Put = [&](uint64_t V, int Digits) {
++      for (int Shift = (Digits - 1) * 4; Shift >= 0; Shift -= 4) {
++        Buf[n++] = Hex[(V >> Shift) & 15];
++      }
++    };
++    for (const char* p = "fexjit "; *p; p++) {
++      Buf[n++] = *p;
++    }
++    Put(GuestRIP, 12);
++    Buf[n++] = ' ';
++    Put(HostCode, 12);
++    Buf[n++] = ' ';
++    Put(HostSize, 6);
++    Buf[n++] = '\n';
++    Buf[n] = 0;
++    DbgOut(Buf);
++  }
++} // namespace CompileTrace
++
+ extern "C" uint8_t CooperativeSuspendEnabled = 0;
+ extern "C" NTSTATUS WINAPI NtYieldExecution();
+ extern "C" void ExitFunctionCooperativeSuspend() {
+@@ -878,6 +907,12 @@ NTSTATUS ProcessInit() {
+ 
+   FEX::Windows::SetupEnvironmentVariableValues(NtDll);
+ 
++  if (const char* Trace = getenv("FEX_TRACECOMPILE"); Trace && Trace[0] == '1') {
++    CompileTrace::DbgOut = reinterpret_cast<void (*)(const char*)>(GetProcAddress(NtDll, "__wine_dbg_output"));
++    if (CompileTrace::DbgOut) {
++      FEXCore_CompileTraceHook = CompileTrace::Hook;
++    }
++  }
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+   FEX::Windows::UnixLib::Init(NtDll);
+   // Must happen before the context (and its dispatcher/code buffers) is created.
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index 215591b39..d1e524a7d 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -34,6 +34,8 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+ 
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
++  Thread->CurrentFrame->CallRetStackTop =
++    reinterpret_cast<uintptr_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+ }
+ 
+ void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+diff --git a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+index e44da5c34..8d998c16c 100644
+--- a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
+@@ -33,6 +33,10 @@ constexpr NTSTATUS STATUS_INTERNAL_ERROR = static_cast<NTSTATUS>(0xC00000E5);
+ // Provided by the Horizon Wine port: marks/unmarks [Base, Base + Size) in the ARM64EC code bitmap.
+ extern "C" void fex_horizon_mark_ec_code(void* Base, uint64_t Size, bool IsCode);
+ 
++// Provided by the Horizon Wine port (horizon_posix.c): libnx's allocations on this thread come from the lazy region.
++extern "C" void hz_jit_lazy(int On);
++extern "C" void hz_logf(const char* Fmt, ...);
++
+ // Keep mappings large: kaiHEN (RO) tracks at most 4096 live JIT mappings in total.
+ static constexpr uint64_t MinJitAllocation = 1024 * 1024;
+ 
+@@ -63,7 +67,29 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+   }
+   auto J = &T->J;
+ 
+-  if (R_FAILED(jitCreate(J, Size))) {
++  // The source and staging buffers (2x Size) from the lazy region; malloc's heap if RO refuses that memory.
++  static bool LazyOk = true;
++  Result Rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
++  bool UsedLazy = false;
++  if (LazyOk) {
++    hz_jit_lazy(1);
++    Rc = jitCreate(J, Size);
++    hz_jit_lazy(0);
++    UsedLazy = R_SUCCEEDED(Rc);
++    if (R_FAILED(Rc)) {
++      hz_logf("fex: JIT %llu MB from the lazy region failed (rc 0x%x), heap instead", (unsigned long long)(Size >> 20), Rc);
++      if (Rc != MAKERESULT(Module_Libnx, LibnxError_OutOfMemory)) {
++        LazyOk = false;
++      }
++    }
++  }
++  if (R_FAILED(Rc)) {
++    Rc = jitCreate(J, Size);
++  }
++  if (Size >= (16 << 20)) {
++    hz_logf("fex: JIT buffer %llu MB: %s", (unsigned long long)(Size >> 20), R_FAILED(Rc) ? "failed" : UsedLazy ? "lazy region" : "heap");
++  }
++  if (R_FAILED(Rc)) {
+     delete T;
+     return STATUS_NO_MEMORY;
+   }
+@@ -77,6 +103,9 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+   Args->Size = Size;
+   Args->Handle = reinterpret_cast<uint64_t>(J);
+ 
++  // the RX range, so the profiler's hot spots there can be named "FEX JIT code" (x86 translated to ARM64)
++  hz_logf("fex: JIT code %p-%p (%llu KB)", (void*)(uintptr_t)Args->Exec, (void*)((uintptr_t)Args->Exec + Size), (unsigned long long)(Size >> 10));
++
+   if (Args->Exec == Args->Write) {
+     // Not the kaiHEN persistent alias backend: publishing ranges isn't possible.
+     jitClose(J);
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index cd09bb900..2f080714f 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -131,6 +131,74 @@ struct FrontendThreadData {
+ class WowSyscallHandler;
+ 
+ namespace {
++// Horizon: FEX_TRACESYSCALLS=1 logs every guest syscall and unix call (entry and exit) through
++// __wine_dbg_output, so a process that dies without a fault report still shows its last call
++namespace SyscallTrace {
++  void (*DbgOut)(const char*) {};
++  void Out(const char* Fmt, uint32_t A, uint32_t B, uint32_t C, uint32_t D = 0) {
++    if (!DbgOut) {
++      return;
++    }
++    char Buf[96];
++    static const char Hex[] = "0123456789abcdef";
++    size_t n = 0;
++    const uint32_t Args[4] = {A, B, C, D};
++    int ArgIdx = 0;
++    for (const char* f = Fmt; *f && n < sizeof(Buf) - 12; f++) {
++      if (*f == '%' && ArgIdx < 4) {
++        for (int Shift = 28; Shift >= 0; Shift -= 4) {
++          Buf[n++] = Hex[(Args[ArgIdx] >> Shift) & 15];
++        }
++        ArgIdx++;
++      } else {
++        Buf[n++] = *f;
++      }
++    }
++    Buf[n++] = '\n';
++    Buf[n] = 0;
++    DbgOut(Buf);
++  }
++  // FEX_TRACESKIP=14ca,...: syscall numbers not to log (an idle message loop calls NtUserPeekMessage
++  // thousands of times a second, and the trace slowed it enough to hide a crash, boot 55)
++  bool UnixCalls {};  // FEX_TRACESKIP=unix,...: leave out unix calls (DXVK's Vulkan calls, many per frame)
++  uint32_t SkipList[8] {};
++  size_t SkipCount {};
++  void ParseSkip(const char* List) {
++    UnixCalls = true;
++    while (List && *List && SkipCount < 8) {
++      if (!strncmp(List, "unix", 4)) {
++        UnixCalls = false;
++        List += 4;
++        List += *List == ',';
++        continue;
++      }
++      char* End {};
++      const auto Value = strtoul(List, &End, 16);
++      if (End == List) {
++        break;
++      }
++      SkipList[SkipCount++] = static_cast<uint32_t>(Value);
++      List = *End == ',' ? End + 1 : End;
++    }
++  }
++  bool Skip(uint32_t Number) {
++    for (size_t i = 0; i < SkipCount; i++) {
++      if (SkipList[i] == Number) {
++        return true;
++      }
++    }
++    return false;
++  }
++  // Not "fex: ": these lines are written from the start, whatever R3 says (the crashing block may be compiled long
++  // before the crash). "fexjit <guest rip> <host code> <host size>"
++  void CompileTrace(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize) {
++    Out("fexjit % %% %", static_cast<uint32_t>(GuestRIP), static_cast<uint32_t>(HostCode >> 32), static_cast<uint32_t>(HostCode),
++        static_cast<uint32_t>(HostSize));
++  }
++} // namespace SyscallTrace
++
++extern "C" void (*FEXCore_CompileTraceHook)(uint64_t GuestRIP, uint64_t HostCode, uint64_t HostSize);
++
+ namespace BridgeInstrs {
+   // These directly jumped to by the guest to make system calls
+   void* Syscall {};
+@@ -554,6 +622,24 @@ public:
+     uint32_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
+     uint32_t ReturnRAX = 0;
+ 
++    // Horizon: the guest reached the bridge with a CALL (ntdll's syscall thunks, win32u's __wine_syscall) and leaves
++    // to ReturnRIP without a RET, so the call-ret stack keeps the CALL's entry. Pop it as a RET would. Upstream
++    // relies on the guard page fault to reset an unbalanced stack (CallRetStack::HandleAccessViolation); on Horizon
++    // that fault is fatal and every syscall leaked one entry: LeyLine's PeekMessage loop overran the 4 MB stack
++    // after ~65k syscalls (boots 50/54/56, x25 at the allocation base). Same reset, without the fault, near the edges.
++    {
++      const auto Info = FEX::Windows::CallRetStack::GetInfoThread(GetTLS().ThreadState());
++      const uint64_t Base = Info.AllocationBase + FEXCore::Utils::FEX_PAGE_SIZE;
++      const uint64_t Top = Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++      uint64_t& CallRetSp = Frame->State.callret_sp;
++      if (CallRetSp >= Base && CallRetSp + 0x10 <= Top && *reinterpret_cast<const uint32_t*>(CallRetSp) == ReturnRIP) {
++        CallRetSp += 0x10;
++      }
++      if (CallRetSp < Base + FEXCore::Utils::FEX_PAGE_SIZE || CallRetSp > Top) {
++        CallRetSp = Info.DefaultLocation;
++      }
++    }
++
+     if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::UnixCall))) {
+       struct StackLayout {
+         unixlib_handle_t Handle;
+@@ -566,7 +652,13 @@ public:
+ 
+       Context::FlushThreadStateContext();
+       Context::UnlockJITContext();
++      if (SyscallTrace::UnixCalls) {
++        SyscallTrace::Out("fex: unixcall % id % ret %", static_cast<uint32_t>(StackArgs->Handle), StackArgs->ID, ReturnRIP);
++      }
+       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
++      if (SyscallTrace::UnixCalls) {
++        SyscallTrace::Out("fex: unixcall % -> %", StackArgs->ID, ReturnRAX, 0);
++      }
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+@@ -578,7 +670,14 @@ public:
+       Context::FlushThreadStateContext();
+       Context::UnlockJITContext();
+       Wow64ProcessPendingCrossProcessItems();
++      const bool Traced = SyscallTrace::DbgOut && !SyscallTrace::Skip(static_cast<uint32_t>(EntryRAX));
++      if (Traced) {
++        SyscallTrace::Out("fex: syscall % ret % esp %", EntryRAX, ReturnRIP, ReturnRSP);
++      }
+       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
++      if (Traced) {
++        SyscallTrace::Out("fex: syscall % -> %", EntryRAX, ReturnRAX, 0);
++      }
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     }
+@@ -647,6 +746,8 @@ static void HostTrapHandler(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Core::
+   auto Thread = Frame->Thread;
+   auto Native = NativeContextFromHostTrap(*Trap);
+ 
++  SyscallTrace::Out("fex: host trap reason % pc-lo % fault-lo %", static_cast<uint32_t>(Trap->Reason),
++                     static_cast<uint32_t>(Trap->Pc), static_cast<uint32_t>(Trap->FaultAddress));
+   switch (Trap->Reason & 0xFF) {
+   case FEXCore::Core::HOST_TRAP_GUEST_NULL_ACCESS: {
+     // Same record the kernel would give for a guest access to the never-mapped first 64KiB.
+@@ -708,6 +809,11 @@ void BTCpuProcessInit() {
+   SyscallHandler = fextl::make_unique<WowSyscallHandler>();
+   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+   const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
++  if (const char* Trace = getenv("FEX_TRACESYSCALLS"); Trace && Trace[0] == '1') {
++    SyscallTrace::DbgOut = reinterpret_cast<void (*)(const char*)>(GetProcAddress(NtDll, "__wine_dbg_output"));
++    SyscallTrace::ParseSkip(getenv("FEX_TRACESKIP"));
++    FEXCore_CompileTraceHook = SyscallTrace::CompileTrace;
++  }
+   OvercommitTracker.emplace(IsWine);
+ 
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+@@ -773,6 +879,29 @@ void BTCpuProcessInit() {
+   }
+ }
+ 
++#ifdef FEX_SWITCH2
++// Switch 2 (steamgrator-switch2): Horizon has no signals, so the server can only stop a thread that is
++// blocked in a server wait. A thread inside a long unix call (DirectShow's streaming threads wait in
++// winegstreamer's GStreamer queues) never completes its suspend context, and NtGetContextThread waits on
++// it forever: "End game" hung here (boot 84). Ask every thread to suspend, give the ones running guest
++// code a moment to reach their suspend point, and go on; the NRO pauses whatever is left at the very
++// end of the exit.
++static void SuspendAllThreads() {
++  const auto CurrentThread = GetCurrentThreadId();
++  {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    for (auto& Thread : Threads) {
++      if (Thread.first == CurrentThread) {
++        continue;
++      }
++      auto FrontendData = GetFrontendThreadData(Thread.second);
++      ULONG SuspendCount {};
++      RtlWow64SuspendThread(*FrontendData->ThreadHandle, &SuspendCount);
++    }
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(100));
++}
++#else
+ static void SuspendAllThreads() {
+   // Pulse suspending with lock to ensure threads exit.
+ 
+@@ -815,6 +944,7 @@ static void SuspendAllThreads() {
+     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+   }
+ }
++#endif
+ 
+ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+   if (After == false) {
+-- 
+2.50.1.windows.1
+

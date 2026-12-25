@@ -1,0 +1,149 @@
+From 918928e3507939862f13d5651b18c86958a44680 Mon Sep 17 00:00:00 2001
+From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:00:00 -0300
+Subject: [PATCH 05/14] Option to read the physical counter for hosts whose EL0
+ cannot read CNTVCT_EL0
+
+Horizon lets EL0 read CNTPCT_EL0 and CNTFRQ_EL0, but CNTVCT_EL0 is an
+undefined instruction there, which is fatal (no signal to recover from). Seen
+on hardware: the static initializer of JIT.cpp (__builtin_readcyclecounter)
+killed the process.
+
+FEX_PHYSICAL_COUNTER (CMake, default off, so other platforms are unchanged):
+the cycle counter is read from CNTPCT_EL0 (CNTPCTSS_EL0 with ECV) by the JIT's
+CycleCounter op (RDTSC), SHMStats, SpinWaitLock and the JIT's RNG seed.
+---
+ CMakeLists.txt                               |  5 +++++
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp | 12 ++++++++++--
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp    | 10 ++++++++++
+ FEXCore/include/FEXCore/Utils/SHMStats.h     |  8 ++++++++
+ FEXCore/include/FEXCore/Utils/SpinWaitLock.h |  8 ++++++++
+ 5 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 138d7ffa6..61b759691 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -49,6 +49,7 @@ option(ENABLE_GLIBC_ALLOCATOR_HOOK_FAULT "Enables glibc memory allocation hookin
+ 
+ option(USE_PDB_DEBUGINFO "Build debug info in PDB format" FALSE)
+ option(BUILD_STEAM_SUPPORT "Enable Steam integration" FALSE)
++option(FEX_PHYSICAL_COUNTER "Read the cycle counter from CNTPCT_EL0 (hosts whose EL0 may read only the physical counter, e.g. Horizon)" FALSE)
+ 
+ set(X86_32_TOOLCHAIN_FILE
+   "${CMAKE_CURRENT_SOURCE_DIR}/Data/CMake/toolchain_x86_32.cmake"
+@@ -150,6 +151,10 @@ if (BUILD_STEAM_SUPPORT)
+   add_compile_definitions(FEX_STEAM_SUPPORT=1)
+ endif()
+ 
++if (FEX_PHYSICAL_COUNTER)
++  add_compile_definitions(FEX_PHYSICAL_COUNTER=1)
++endif()
++
+ if (ENABLE_FEXCORE_PROFILER)
+   add_compile_definitions(ENABLE_FEXCORE_PROFILER=1)
+   string(TOUPPER "${FEXCORE_PROFILER_BACKEND}" FEXCORE_PROFILER_BACKEND)
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index 7d553cd41..bc4004f80 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -90,16 +90,24 @@ DEF_OP(InlineEntrypointOffset) {
+ 
+ DEF_OP(CycleCounter) {
+   auto Op = IROp->C<IR::IROp_CycleCounter>();
++#ifdef FEX_PHYSICAL_COUNTER
++  // The host lets EL0 read only the physical counter (Horizon): the virtual one is an undefined instruction.
++  constexpr auto Counter = ARMEmitter::SystemRegister::CNTPCT_EL0;
++  constexpr auto CounterSS = ARMEmitter::SystemRegister::CNTPCTSS_EL0;
++#else
++  constexpr auto Counter = ARMEmitter::SystemRegister::CNTVCT_EL0;
++  constexpr auto CounterSS = ARMEmitter::SystemRegister::CNTVCTSS_EL0;
++#endif
+   if (CTX->HostFeatures.SupportsECV && Op->SelfSynchronizingLoads) {
+     // CNTVCTSS_EL0 is "self-synchronizing", which means loads can't speculate past this instruction.
+     // Stores still aren't synchronized although.
+-    mrs(GetReg(Node), ARMEmitter::SystemRegister::CNTVCTSS_EL0);
++    mrs(GetReg(Node), CounterSS);
+   } else {
+     if (Op->SelfSynchronizingLoads) {
+       // If ECV isn't supported then an ISB must be emitted to synchronize all instructions and loads before the cycle read.
+       isb();
+     }
+-    mrs(GetReg(Node), ARMEmitter::SystemRegister::CNTVCT_EL0);
++    mrs(GetReg(Node), Counter);
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 89563de5b..3df752b7d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -64,7 +64,17 @@ static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
+ 
+ // Reference implementation by Sebastiano Vigna, public domain (CC0)
+ // https://prng.di.unimi.it/splitmix64.c
++#ifdef FEX_PHYSICAL_COUNTER
++// __builtin_readcyclecounter reads CNTVCT_EL0, which this host does not let EL0 read
++static uint64_t ReadSeedCounter() {
++  uint64_t Result;
++  __asm volatile("mrs %[Res], CNTPCT_EL0" : [Res] "=r"(Result));
++  return Result;
++}
++static std::atomic<uint64_t> RNGState {ReadSeedCounter()};
++#else
+ static std::atomic<uint64_t> RNGState {static_cast<uint64_t>(__builtin_readcyclecounter())};
++#endif
+ 
+ static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
+   const uint64_t State = RNGState.load(std::memory_order_relaxed) + 0x9E3779B97F4A7C15ULL;
+diff --git a/FEXCore/include/FEXCore/Utils/SHMStats.h b/FEXCore/include/FEXCore/Utils/SHMStats.h
+index c5844fe10..7e2590437 100644
+--- a/FEXCore/include/FEXCore/Utils/SHMStats.h
++++ b/FEXCore/include/FEXCore/Utils/SHMStats.h
+@@ -17,11 +17,19 @@ namespace FEXCore::SHMStats {
+  */
+ static inline uint64_t GetCycleCounter() {
+   uint64_t Result {};
++#ifdef FEX_PHYSICAL_COUNTER
++  __asm volatile(R"(
++      isb;
++      mrs %[Res], CNTPCT_EL0;
++    )"
++                 : [Res] "=r"(Result));
++#else
+   __asm volatile(R"(
+       isb;
+       mrs %[Res], CNTVCT_EL0;
+     )"
+                  : [Res] "=r"(Result));
++#endif
+   return Result;
+ }
+ #else
+diff --git a/FEXCore/include/FEXCore/Utils/SpinWaitLock.h b/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
+index af59a6efb..1b8fe589a 100644
+--- a/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
++++ b/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
+@@ -58,11 +58,19 @@ FEX_DEFAULT_VISIBILITY extern uint64_t CyclesPerNanosecond;
+ /// `CNTVCTSS_EL0` also does the same thing, but requires the FEAT_ECV feature.
+ static inline uint64_t GetCycleCounter() {
+   uint64_t Result {};
++#ifdef FEX_PHYSICAL_COUNTER
++  __asm volatile(R"(
++      isb;
++      mrs %[Res], CNTPCT_EL0;
++    )"
++                 : [Res] "=r"(Result));
++#else
+   __asm volatile(R"(
+       isb;
+       mrs %[Res], CNTVCT_EL0;
+     )"
+                  : [Res] "=r"(Result));
++#endif
+   return Result;
+ }
+ 
+-- 
+2.50.1.windows.1
+

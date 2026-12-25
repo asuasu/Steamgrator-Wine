@@ -1,0 +1,128 @@
+--- a/rpmalloc/rpmalloc.c
++++ b/rpmalloc/rpmalloc.c
+@@ -433,6 +433,11 @@
+ 	uint32_t has_aligned_block : 1;
+ 	//! Fast combination flag for either huge, fully allocated or has aligned blocks
+ 	uint32_t generic_free : 1;
++#ifdef RPMALLOC_SMALL_SPANS
++	//! Memory pages (global_config.page_size) committed from the page start: medium and large pages
++	//! commit as their blocks are initialized. In the bit field: span_t embeds page_t in 128 bytes.
++	uint32_t committed_pages : 16;
++#endif
+ 	//! Local free list count
+ 	uint32_t local_free_count;
+ 	//! Local free list
+@@ -1218,12 +1223,63 @@
+ 	return block;
+ }
+ 
++#if defined(RPMALLOC_SMALL_SPANS) && ENABLE_DECOMMIT
++// Switch 2, boot 1219e: a medium or large page is 4 MB (the whole span) and was committed in full when a
++// thread first used it, though a thread may keep a single small block there: 418 such pages held
++// 1230 MB of backed memory at the out-of-memory (every reserved byte is backed memory on the console,
++// see 0001). Those pages now commit their first memory page, then grow as blocks are initialized, in
++// LAZY_COMMIT_CHUNK steps. Blocks are handed out only after page_initialize_blocks, so none lies past
++// what is committed. Small pages (64 KB) stay committed whole.
++#define LAZY_PAGE_COMMIT 1
++#define LAZY_COMMIT_CHUNK ((size_t)128 * 1024)
++
++static inline int
++page_is_lazy(page_t* page) {
++	return (page->page_type == PAGE_MEDIUM) || (page->page_type == PAGE_LARGE);
++}
++
++static inline size_t
++page_committed(page_t* page) {
++	return (size_t)page->committed_pages * global_config.page_size;
++}
++
++static inline void
++page_set_committed(page_t* page, size_t bytes) {
++	page->committed_pages = (uint32_t)(bytes / global_config.page_size);
++}
++
++//! Commit the page up to end bytes from its start (rounded up to the chunk, capped at the page)
++static inline void
++page_commit_through(page_t* page, size_t end) {
++	size_t from = page_committed(page);
++	if (end <= from)
++		return;
++	size_t size = page_get_size(page);
++	size_t to = (end + LAZY_COMMIT_CHUNK - 1) & ~(LAZY_COMMIT_CHUNK - 1);
++	if (to > size)
++		to = size;
++	global_memory_interface->memory_commit(pointer_offset(page, from), to - from);
++	page_set_committed(page, to);
++}
++#else
++#define LAZY_PAGE_COMMIT 0
++#endif
++
+ static inline void
+ page_decommit_memory_pages(page_t* page) {
+ 	if (page->is_decommitted)
+ 		return;
+ 	void* extra_page = pointer_offset(page, global_config.page_size);
+ 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
++#if LAZY_PAGE_COMMIT
++	if (page_is_lazy(page)) {
++		// only what was committed: the rest of the page never was
++		size_t committed = page_committed(page);
++		extra_page_size = (committed > global_config.page_size) ? committed - global_config.page_size : 0;
++		page_set_committed(page, global_config.page_size);
++	}
++	if (extra_page_size)
++#endif
+ 	global_memory_interface->memory_decommit(extra_page, extra_page_size);
+ 	page->is_decommitted = 1;
+ }
+@@ -1234,6 +1290,11 @@
+ 		return;
+ 	void* extra_page = pointer_offset(page, global_config.page_size);
+ 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
++#if LAZY_PAGE_COMMIT
++	if (page_is_lazy(page))
++		extra_page_size = 0; /* page_initialize_blocks commits as blocks are set up */
++	if (extra_page_size)
++#endif
+ 	global_memory_interface->memory_commit(extra_page, extra_page_size);
+ 	page->is_decommitted = 0;
+ #if ENABLE_DECOMMIT
+@@ -1382,6 +1443,10 @@
+ page_initialize_blocks(page_t* page) {
+ 	rpmalloc_assert(page->block_initialized < page->block_count, "Block initialization internal failure");
+ 	block_t* block = page_block(page, page->block_initialized);
++#if LAZY_PAGE_COMMIT
++	if (page_is_lazy(page))
++		page_commit_through(page, (size_t)pointer_diff(block, page) + page->block_size);
++#endif
+ 	++page->block_initialized;
+ 	++page->block_used;
+ 
+@@ -1479,7 +1544,13 @@
+ 	heap_t* heap = span->heap;
+ 	page_t* page = pointer_offset(span, span->page_size * span->page_initialized);
+ 
+-#if ENABLE_DECOMMIT
++#if LAZY_PAGE_COMMIT
++	// medium and large pages: the first memory page only (heap_get_span commits the same for page 0)
++	size_t first_commit = (span->page_type == PAGE_SMALL) ? span->page_size : global_config.page_size;
++	if (span->page_initialized)
++		global_memory_interface->memory_commit(page, first_commit);
++	page_set_committed(page, first_commit);
++#elif ENABLE_DECOMMIT
+ 	// The first page is always committed on initial span map of memory
+ 	if (span->page_initialized)
+ 		global_memory_interface->memory_commit(page, span->page_size);
+@@ -1733,7 +1804,10 @@
+ 			page_size = LARGE_PAGE_SIZE;
+ 			page_address_mask = LARGE_PAGE_MASK;
+ 		}
+-#if ENABLE_DECOMMIT
++#if LAZY_PAGE_COMMIT
++		// medium and large pages grow as their blocks are initialized (span_allocate_page)
++		global_memory_interface->memory_commit(span, (page_type == PAGE_SMALL) ? page_size : global_config.page_size);
++#elif ENABLE_DECOMMIT
+ 		global_memory_interface->memory_commit(span, page_size);
+ #endif
+ 		span->heap = heap;

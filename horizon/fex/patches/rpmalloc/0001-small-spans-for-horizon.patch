@@ -1,0 +1,27 @@
+diff --git a/rpmalloc/rpmalloc.c b/rpmalloc/rpmalloc.c
+--- a/rpmalloc/rpmalloc.c
++++ b/rpmalloc/rpmalloc.c
+@@ -181,11 +181,23 @@
+ #define MEDIUM_PAGE_SIZE_SHIFT 22
+ #define MEDIUM_PAGE_SIZE (1 << MEDIUM_PAGE_SIZE_SHIFT)
+ #define MEDIUM_PAGE_MASK (~((uintptr_t)MEDIUM_PAGE_SIZE - 1))
++#ifdef RPMALLOC_SMALL_SPANS
++// Switch 2 (steamgrator-switch2): there is no reserve-only address space, every reserved byte is
++// backed memory, and every thread heap maps its own spans. A 256 MB span (512 MB reserved to align
++// it) per page type per thread ran the process out of memory at the second thread. 16 MB spans
++// with one 16 MB large page still hold the largest block (LARGE_BLOCK_SIZE_LIMIT, 8 MB).
++#define LARGE_PAGE_SIZE_SHIFT 24
++#else
+ #define LARGE_PAGE_SIZE_SHIFT 26
++#endif
+ #define LARGE_PAGE_SIZE (1 << LARGE_PAGE_SIZE_SHIFT)
+ #define LARGE_PAGE_MASK (~((uintptr_t)LARGE_PAGE_SIZE - 1))
+ 
++#ifdef RPMALLOC_SMALL_SPANS
++#define SPAN_SIZE (16 * 1024 * 1024)
++#else
+ #define SPAN_SIZE (256 * 1024 * 1024)
++#endif
+ #define SPAN_MASK (~((uintptr_t)(SPAN_SIZE - 1)))
+ 
+ ////////////
