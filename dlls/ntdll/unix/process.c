@@ -470,6 +470,15 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
  */
 NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
+#ifdef __horizon__
+    return STATUS_NOT_SUPPORTED;  /* one process: no fork, no exec */
+#endif
+#ifdef __horizon__
+    return STATUS_NOT_SUPPORTED;  /* one process: no fork, no exec */
+#endif
+#ifdef __horizon__
+    return STATUS_NOT_SUPPORTED;  /* one process: no fork, no exec */
+#endif
     pid_t pid, wret;
     int fd[2], status, err;
 
@@ -677,6 +686,71 @@ static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_
     return STATUS_SUCCESS;
 }
 
+#ifdef __horizon__
+extern int horizon_chain_process( const char *path, const char *command_line );  /* horizon_chain.c */
+
+/* whether the program will run once this one ends: only files on Z:, the SD card */
+static BOOL horizon_chain_params( const RTL_USER_PROCESS_PARAMETERS *params )
+{
+    const WCHAR *image = params->ImagePathName.Buffer;
+    int i, len = params->ImagePathName.Length / sizeof(WCHAR), cmd_len = params->CommandLine.Length / sizeof(WCHAR);
+    char path[600], *cmd;
+    BOOL ret;
+
+    if (len < 4 || (image[0] != 'Z' && image[0] != 'z') || image[1] != ':') return FALSE;
+    if ((len = ntdll_wcstoumbs( image + 2, len - 2, path, sizeof(path) - 1, FALSE )) <= 0) return FALSE;
+    path[len] = 0;
+    for (i = 0; i < len; i++) if (path[i] == '\\') path[i] = '/';
+    if (!(cmd = malloc( cmd_len * 3 + 1 ))) return FALSE;
+    cmd[cmd_len ? max( 0, ntdll_wcstoumbs( params->CommandLine.Buffer, cmd_len, cmd, cmd_len * 3, FALSE )) : 0] = 0;
+    ret = horizon_chain_process( path, cmd );
+    free( cmd );
+    return ret;
+}
+
+static HANDLE chain_process, chain_thread;  /* the handles the caller got for the next program */
+
+BOOL horizon_chain_is_handle( HANDLE handle )
+{
+    return handle && (handle == chain_process || handle == chain_thread);
+}
+
+/* What the caller gets for a program that has not started: this process and thread, by handles that can only
+ * be waited on and queried (so ending "the child" does not end the caller). */
+static NTSTATUS horizon_chain_result( HANDLE *process, HANDLE *thread, PS_ATTRIBUTE_LIST *ps_attr )
+{
+    SIZE_T i, count = (ps_attr->TotalLength - sizeof(ps_attr->TotalLength)) / sizeof(PS_ATTRIBUTE);
+    CLIENT_ID id = NtCurrentTeb()->ClientId;
+    NTSTATUS status;
+
+    if ((status = NtDuplicateObject( GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), process,
+                                     SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, 0 )))
+        return status;
+    if ((status = NtDuplicateObject( GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), thread,
+                                     SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, 0, 0 )))
+    {
+        NtClose( *process );
+        return status;
+    }
+    for (i = 0; i < count; i++)
+    {
+        PS_ATTRIBUTE *attr = &ps_attr->Attributes[i];
+        const void *src;
+        SIZE_T size;
+
+        if (attr->Attribute == PS_ATTRIBUTE_CLIENT_ID) { src = &id; size = sizeof(id); }
+        else if (attr->Attribute == PS_ATTRIBUTE_IMAGE_INFO) { src = &main_image_info; size = sizeof(main_image_info); }
+        else continue;
+        size = min( attr->Size, size );
+        memcpy( attr->ValuePtr, src, size );
+        if (attr->ReturnLength) *attr->ReturnLength = size;
+    }
+    chain_process = *process;
+    chain_thread = *thread;
+    return STATUS_SUCCESS;
+}
+#endif
+
 /**********************************************************************
  *           NtCreateUserProcess  (NTDLL.@)
  */
@@ -708,6 +782,15 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
 
+#ifdef __horizon__
+    /* one process: no fork, no exec (horizon/README.md). A launcher and its game take turns
+     * (horizon_chain_process); for the rest, fail before the server makes a process object that would
+     * wait for a client that never comes. */
+    if (horizon_chain_params( params ))
+        return horizon_chain_result( process_handle_ptr, thread_handle_ptr, ps_attr );
+    FIXME( "process creation is not supported on Horizon: %s\n", debugstr_us( &params->ImagePathName ));
+    return STATUS_NOT_SUPPORTED;
+#endif
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
         WARN( "Invalid thread flags %#x.\n", thread_flags );
@@ -972,6 +1055,14 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
 
     TRACE("handle %p, exit_code %d, process_exiting %d.\n", handle, (int)exit_code, process_exiting);
 
+#ifdef __horizon__
+    {
+        /* boot 83: the exit hung between RtlExitUserProcess and the server's exit. If it does not
+         * finish in a few seconds, dump where every thread is (nro_main.c) */
+        extern void horizon_exit_watchdog(void);
+        if (!handle || handle == GetCurrentProcess()) horizon_exit_watchdog();
+    }
+#endif
     if (handle == GetCurrentProcess())
     {
         if (process_termination_delay)

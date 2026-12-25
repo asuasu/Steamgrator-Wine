@@ -1072,3 +1072,118 @@ HRESULT mpeg_layer3_decoder_create(IUnknown *outer, IUnknown **out)
     *out = &object->filter.IUnknown_inner;
     return hr;
 }
+
+/* Color Space Converter (quartz's CLSID_Colour): uncompressed video in, RGB out, through GStreamer's
+ * videoconvert (wg_transform). Wine has no such quartz filter, and wrapping colorcnv's DMO gives a filter
+ * without pins (its IMediaObject is stubbed): LeyLine's Pal.dll inserts this filter between the video
+ * decoder and VMR9 for every movie and drops the movie when it finds no pins (steamgrator-switch2,
+ * boot 84). */
+static HRESULT color_converter_sink_query_accept(struct transform *filter, const AM_MEDIA_TYPE *mt)
+{
+    struct wg_format format;
+
+    if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Video)
+            || !IsEqualGUID(&mt->formattype, &FORMAT_VideoInfo)
+            || mt->cbFormat < sizeof(VIDEOINFOHEADER) || !mt->pbFormat)
+        return S_FALSE;
+    if (!amt_to_wg_format(mt, &format) || format.major_type != WG_MAJOR_TYPE_VIDEO
+            || format.u.video.format == WG_VIDEO_FORMAT_UNKNOWN)
+        return S_FALSE;
+    return S_OK;
+}
+
+static HRESULT color_converter_source_query_accept(struct transform *filter, const AM_MEDIA_TYPE *mt)
+{
+    if (!filter->sink.pin.peer)
+        return S_FALSE;
+
+    if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Video)
+            || !IsEqualGUID(&mt->formattype, &FORMAT_VideoInfo)
+            || mt->cbFormat < sizeof(VIDEOINFOHEADER) || !mt->pbFormat)
+        return S_FALSE;
+
+    if (!IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB32)
+            && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_ARGB32)
+            && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB24)
+            && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB565)
+            && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB555))
+        return S_FALSE;
+
+    return S_OK;
+}
+
+static HRESULT color_converter_source_get_media_type(struct transform *filter, unsigned int index, AM_MEDIA_TYPE *mt)
+{
+    static const enum wg_video_format formats[] =
+    {
+        WG_VIDEO_FORMAT_BGRx,
+        WG_VIDEO_FORMAT_BGR,
+        WG_VIDEO_FORMAT_RGB16,
+        WG_VIDEO_FORMAT_RGB15,
+    };
+    const VIDEOINFOHEADER *input_format;
+    struct wg_format wg_format = {0};
+    VIDEOINFO *video_format;
+
+    if (!filter->sink.pin.peer || index >= ARRAY_SIZE(formats))
+        return VFW_S_NO_MORE_ITEMS;
+
+    input_format = (const VIDEOINFOHEADER *)filter->sink.pin.mt.pbFormat;
+    wg_format.major_type = WG_MAJOR_TYPE_VIDEO;
+    wg_format.u.video.format = formats[index];
+    wg_format.u.video.width = input_format->bmiHeader.biWidth;
+    wg_format.u.video.height = abs(input_format->bmiHeader.biHeight);
+    wg_format.u.video.fps_n = 10000000;
+    wg_format.u.video.fps_d = input_format->AvgTimePerFrame ? input_format->AvgTimePerFrame : 333333;
+    if (!amt_from_wg_format(mt, &wg_format, false))
+        return E_OUTOFMEMORY;
+
+    video_format = (VIDEOINFO *)mt->pbFormat;
+    video_format->bmiHeader.biHeight = abs(video_format->bmiHeader.biHeight);
+    SetRect(&video_format->rcSource, 0, 0, video_format->bmiHeader.biWidth, video_format->bmiHeader.biHeight);
+    video_format->AvgTimePerFrame = input_format->AvgTimePerFrame;
+    mt->lSampleSize = video_format->bmiHeader.biSizeImage;
+    mt->bTemporalCompression = FALSE;
+    mt->bFixedSizeSamples = TRUE;
+
+    return S_OK;
+}
+
+static HRESULT color_converter_source_decide_buffer_size(struct transform *filter, IMemAllocator *allocator, ALLOCATOR_PROPERTIES *props)
+{
+    VIDEOINFOHEADER *output_format = (VIDEOINFOHEADER *)filter->source.pin.mt.pbFormat;
+    ALLOCATOR_PROPERTIES ret_props;
+
+    props->cBuffers = max(props->cBuffers, 1);
+    props->cbBuffer = max(props->cbBuffer, output_format->bmiHeader.biSizeImage);
+    props->cbAlign = max(props->cbAlign, 1);
+
+    return IMemAllocator_SetProperties(allocator, props, &ret_props);
+}
+
+static const struct transform_ops color_converter_transform_ops =
+{
+    color_converter_sink_query_accept,
+    color_converter_source_query_accept,
+    color_converter_source_get_media_type,
+    color_converter_source_decide_buffer_size,
+    passthrough_source_qc_notify,
+};
+
+HRESULT quartz_color_converter_create(IUnknown *outer, IUnknown **out)
+{
+    static const GUID clsid_colour = {0x1643e180,0x90f5,0x11ce,{0x97,0xd5,0x00,0xaa,0x00,0x55,0x59,0x5a}};
+    struct transform *object;
+    HRESULT hr;
+
+    hr = transform_create(outer, &clsid_colour, &color_converter_transform_ops, &object);
+    if (FAILED(hr))
+        return hr;
+
+    wcscpy(object->sink.pin.name, L"Input");
+    wcscpy(object->source.pin.name, L"XForm Out");
+
+    TRACE("Created color space converter %p.\n", object);
+    *out = &object->filter.IUnknown_inner;
+    return hr;
+}

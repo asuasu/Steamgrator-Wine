@@ -199,6 +199,30 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     NTSTATUS status;
     DWORD i;
 
+#ifdef __arm64ec__
+    /* steamgrator-switch2: DS3 (boot 1217i) wrote to NULL in its SteamStub-encrypted .text; the file can't show the
+     * code. Guest null accesses (FEX's explicit check): x64 registers and the decrypted bytes around RIP. */
+    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
+        rec->ExceptionInformation[1] < 0x10000 && context->Rip > 0x10000)
+    {
+        const BYTE *p = (const BYTE *)context->Rip - 32;
+        const ULONG64 *s = (const ULONG64 *)context->Rsp;
+        char hex[3 * 48 + 1];
+
+        for (i = 0; i < 48; i++) sprintf( hex + 3 * i, "%02x ", p[i] );
+        ERR( "null %s %#I64x at rip %#I64x rsp %#I64x\n", rec->ExceptionInformation[0] ? "write" : "read",
+             rec->ExceptionInformation[1], context->Rip, context->Rsp );
+        ERR( "rax %I64x rbx %I64x rcx %I64x rdx %I64x rsi %I64x rdi %I64x rbp %I64x\n", context->Rax, context->Rbx,
+             context->Rcx, context->Rdx, context->Rsi, context->Rdi, context->Rbp );
+        ERR( "r8 %I64x r9 %I64x r10 %I64x r11 %I64x r12 %I64x r13 %I64x r14 %I64x r15 %I64x\n", context->R8,
+             context->R9, context->R10, context->R11, context->R12, context->R13, context->R14, context->R15 );
+        for (i = 0; i < 40; i += 8)
+            ERR( "stack+%02lx %I64x %I64x %I64x %I64x %I64x %I64x %I64x %I64x\n", i * 8, s[i], s[i + 1], s[i + 2],
+                 s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7] );
+        ERR( "code at rip-32: %s\n", hex );
+    }
+#endif
+
     if (need_backtrace(rec->ExceptionCode))
     {
         struct debugstr_pc_args params;

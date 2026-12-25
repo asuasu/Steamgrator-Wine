@@ -982,6 +982,12 @@ static int get_next_timeout( struct timespec *ts )
     return ret;
 }
 
+#ifdef __horizon__
+/* Set by the master pipe handler (request.c) when the process is exiting: the server thread must
+ * leave before libnx's exit unmounts the filesystems its fds live on (horizon_server.c). */
+volatile int horizon_server_stopping;
+#endif
+
 /* server main poll() loop */
 void main_loop(void)
 {
@@ -993,7 +999,11 @@ void main_loop(void)
     main_loop_epoll();
     /* fall through to normal poll loop */
 
+#ifdef __horizon__
+    while (active_users && !horizon_server_stopping)
+#else
     while (active_users)
+#endif
     {
         timeout = get_next_timeout( NULL );
 
@@ -1111,11 +1121,30 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
 {
     /* make sure it is still the same file */
     struct stat st;
+#ifdef __horizon__
+    /* no name (open_fd's realpath failed): Linux's stat(NULL) returns EFAULT, here it faults and
+     * takes the whole process down (Sexy Saint Emily, 2168-0002). The file stays. */
+    if (!fd->unix_name)
+    {
+        fprintf( stderr, "wineserver: horizon: delete on close of a file without a name: not deleted\n" );
+        return;
+    }
+    errno = 0;
+#endif
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
         if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
+#ifdef __horizon__
+        else if (unlink( fd->unix_name ))
+            fprintf( stderr, "wineserver: horizon: delete on close: unlink(%s): %s\n", fd->unix_name, strerror( errno ) );
+#else
         else unlink( fd->unix_name );
+#endif
     }
+#ifdef __horizon__
+    else if (errno && errno != ENOENT)  /* stat failed; 0: it is another file now */
+        fprintf( stderr, "wineserver: horizon: delete on close: %s not deleted: %s\n", fd->unix_name, strerror( errno ) );
+#endif
 }
 
 /* close all pending file descriptors in the closed list */
@@ -1214,7 +1243,7 @@ static int inode_has_pending_close( struct inode *inode, const char *path )
     struct closed_fd *fd;
 
     LIST_FOR_EACH_ENTRY( fd, &inode->closed, struct closed_fd, entry )
-        if (!strcmp( fd->unix_name, path )) return 1;
+        if (fd->unix_name && path && !strcmp( fd->unix_name, path )) return 1;
     return 0;
 }
 
@@ -2029,6 +2058,14 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         if ((path = dup_fd_name( root, name )))
         {
             fd->unix_name = realpath( path, NULL );
+#ifdef __horizon__
+            /* the file is open, so it exists: say why there is no name, keep the client's if absolute */
+            if (!fd->unix_name)
+            {
+                fprintf( stderr, "wineserver: horizon: realpath(%s) after open: %s\n", path, strerror( errno ) );
+                if (path[0] == '/') fd->unix_name = strdup( path );
+            }
+#endif
             free( path );
         }
 
@@ -2848,6 +2885,38 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
 }
 
 /* set new name for the fd */
+#ifdef __horizon__
+/* rename() for set_fd_name. Horizon's FS will not rename a file that is open (libnx reports EIO;
+ * wintest boot 23: MoveFileEx -> ERROR_NOACCESS), and MoveFileEx always renames through an open
+ * handle. So on EIO: close our descriptor, rename, reopen it (under the new name, or the old one
+ * if the rename still fails) at the same offset. 0, or -1 with errno. */
+static int horizon_rename_open( struct fd *fd, const char *name )
+{
+    int flags, unix_fd, err;
+    off_t pos;
+
+    if (!rename( fd->unix_name, name )) return 0;
+    if (errno != EIO || fd->unix_fd == -1) return -1;
+
+    flags = fcntl( fd->unix_fd, F_GETFL );
+    pos = lseek( fd->unix_fd, 0, SEEK_CUR );
+    close( fd->unix_fd );
+    err = rename( fd->unix_name, name ) ? errno : 0;
+    if (flags == -1) flags = O_RDWR;
+    flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
+    unix_fd = open( err ? fd->unix_name : name, flags );
+    if (unix_fd == -1 && (flags & O_ACCMODE) != O_RDONLY)
+        unix_fd = open( err ? fd->unix_name : name, (flags & ~O_ACCMODE) | O_RDONLY );
+    if (unix_fd != -1 && pos > 0) lseek( unix_fd, pos, SEEK_SET );
+    fprintf( stderr, "wineserver: horizon: rename of an open file: %s, reopened as fd %d\n",
+             err ? strerror( err ) : "ok", unix_fd );
+    fd->unix_fd = unix_fd;
+    if (fd->closed) fd->closed->unix_fd = unix_fd;
+    errno = err;
+    return err ? -1 : 0;
+}
+#endif
+
 static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, data_size_t len,
                          struct unicode_str nt_name, int create_link, unsigned int flags )
 {
@@ -2959,7 +3028,11 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         return;
     }
 
+#ifdef __horizon__
+    if (horizon_rename_open( fd, name ))
+#else
     if (rename( fd->unix_name, name ))
+#endif
     {
         file_set_error();
         goto failed;
@@ -2979,6 +3052,15 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = realpath( name, NULL );
+#ifdef __horizon__
+    /* wintest boot 24: the rename worked but realpath of the new name failed (MoveFileEx ->
+     * ERROR_NOT_ENOUGH_MEMORY). Say why, and keep the name the client gave when it is absolute. */
+    if (!fd->unix_name)
+    {
+        fprintf( stderr, "wineserver: horizon: realpath(%s) after rename: %s\n", name, strerror( errno ) );
+        if (name[0] == '/') fd->closed->unix_name = fd->unix_name = strdup( name );
+    }
+#endif
     free( name );
     if (!fd->unix_name)
         set_error( STATUS_NO_MEMORY );

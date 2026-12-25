@@ -814,7 +814,13 @@ void file_set_error(void)
     case EOVERFLOW: set_error( STATUS_INVALID_PARAMETER ); break;
 #endif
     default:
+#ifdef __horizon__
+        /* which request: the cause is not always an obvious call (bring-up diagnostics) */
+        fprintf( stderr, "wineserver: file_set_error() can't map errno %d (%s), request %d\n",
+                 errno, strerror( errno ), current ? (int)current->req.request_header.req : -1 );
+#else
         perror("wineserver: file_set_error() can't map error");
+#endif
         set_error( STATUS_UNSUCCESSFUL );
         break;
     }

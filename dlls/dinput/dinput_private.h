@@ -58,6 +58,9 @@ extern HRESULT keyboard_create_device( struct dinput *dinput, const GUID *guid, 
 extern HRESULT hid_joystick_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index );
 extern HRESULT hid_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
 extern HRESULT hid_joystick_refresh_devices(void);
+extern BOOL xpad_matches_guid( const GUID *guid );
+extern HRESULT xpad_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version );
+extern HRESULT xpad_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
 extern void hid_joystick_cleanup_devices(void);
 
 struct DevicePlayer {

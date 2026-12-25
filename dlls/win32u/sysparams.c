@@ -5606,6 +5606,10 @@ static void get_text_metr_size( HDC hdc, LOGFONTW *lf, TEXTMETRICW *metric, UINT
         if (hfont) NtGdiDeleteObjectApp( hfont );
         return;
     }
+    /* as when the font can't be selected: if GetTextMetrics fails (no font engine, e.g. Horizon without
+     * FreeType) the metrics would stay uninitialised and the caption height became ~5 million (boot 60) */
+    metric->tmHeight = -1;
+    metric->tmExternalLeading = 0;
     ret = get_char_dimensions( hdc, metric, NULL );
     if (psz) *psz = ret ? ret : 10;
     NtGdiSelectFont( hdc, hfontsav );

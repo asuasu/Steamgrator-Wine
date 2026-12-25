@@ -43,6 +43,7 @@
 #include "xinput.h"
 
 #include "wine/debug.h"
+#include "wine/unixlib.h"
 
 DEFINE_GUID(GUID_DEVINTERFACE_WINEXINPUT,0x6c53d5fd,0x6480,0x440f,0xb6,0x18,0x47,0x67,0x50,0xc5,0xe1,0xa6);
 
@@ -122,6 +123,9 @@ static HMODULE xinput_instance;
 static HANDLE start_event;
 static HANDLE update_event;
 static HANDLE steam_overlay_event;
+/* Horizon (Switch 2): no HID stack; this module's unix side (horizon/src/horizon_video.c) gives the
+ * console pad as player 1, call 0 filling an XINPUT_STATE. Elsewhere there is no unix side: HID as usual. */
+static BOOL unix_pad;
 
 static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)
 {
@@ -748,6 +752,12 @@ static BOOL WINAPI start_update_thread_once( INIT_ONCE *once, void *param, void 
 
     steam_overlay_event = CreateEventA(NULL, TRUE, FALSE, "__wine_steamclient_GameOverlayActivated");
 
+    if (!__wine_init_unix_call())
+    {
+        unix_pad = TRUE;
+        return TRUE;
+    }
+
     start_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (!start_event) ERR("failed to create start event, error %lu\n", GetLastError());
 
@@ -832,6 +842,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputSetState(DWORD index, XINPUT_VIBRATION *vib
     start_update_thread();
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+    if (unix_pad) return index ? ERROR_DEVICE_NOT_CONNECTED : ERROR_SUCCESS; /* shortcut: no rumble */
     if (!controller_lock(&controllers[index])) return ERROR_DEVICE_NOT_CONNECTED;
 
     if (WaitForSingleObject(steam_overlay_event, 0) == WAIT_OBJECT_0) ret = ERROR_SUCCESS;
@@ -851,6 +862,13 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
     start_update_thread();
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+    if (unix_pad)
+    {
+        XINPUT_STATE pad;
+        if (index || WINE_UNIX_CALL(0, &pad)) return ERROR_DEVICE_NOT_CONNECTED;
+        *state = pad;
+        return ERROR_SUCCESS;
+    }
     if (!controller_lock(&controllers[index])) return ERROR_DEVICE_NOT_CONNECTED;
 
     if (WaitForSingleObject(steam_overlay_event, 0) == WAIT_OBJECT_0) memset(state, 0, sizeof(*state));
@@ -1144,9 +1162,18 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
 
-    if (!controller_lock(&controllers[index])) return ERROR_DEVICE_NOT_CONNECTED;
+    if (unix_pad)
+    {
+        /* the console pad shows as a wired Xbox 360 pad */
+        XINPUT_STATE pad;
+        if (index || WINE_UNIX_CALL(0, &pad)) return ERROR_DEVICE_NOT_CONNECTED;
+        attr.VendorID = 0x045e;
+        attr.ProductID = 0x028e;
+        attr.VersionNumber = 0x0114;
+    }
+    else if (!controller_lock(&controllers[index])) return ERROR_DEVICE_NOT_CONNECTED;
 
-    if (!HidD_GetAttributes(controllers[index].device, &attr))
+    if (!unix_pad && !HidD_GetAttributes(controllers[index].device, &attr))
         ret = ERROR_DEVICE_NOT_CONNECTED;
     else
     {
@@ -1186,7 +1213,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
         }
     }
 
-    controller_unlock(&controllers[index]);
+    if (!unix_pad) controller_unlock(&controllers[index]);
 
     return ret;
 }

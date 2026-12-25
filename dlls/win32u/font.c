@@ -3756,15 +3756,22 @@ static UINT get_glyph_index( struct gdi_font *font, UINT glyph )
 
 static UINT get_glyph_index_linked( struct gdi_font **font, UINT glyph )
 {
-    struct gdi_font *child;
+    struct gdi_font *child, *next;
     UINT res;
 
     if ((res = get_glyph_index( *font, glyph ))) return res;
     if (glyph < 32) return 0;  /* don't check linked fonts for control characters */
 
-    LIST_FOR_EACH_ENTRY( child, &(*font)->child_fonts, struct gdi_font, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( child, next, &(*font)->child_fonts, struct gdi_font, entry )
     {
-        if (!child->private && !font_funcs->load_font( child )) continue;
+        if (!child->private && !font_funcs->load_font( child ))
+        {
+            /* it has a private already, without a face: the next character would use it (AKIBA'S TRIP's
+             * launcher, 2168-0002). Go on without this font. */
+            list_remove( &child->entry );
+            free_gdi_font( child );
+            continue;
+        }
         if ((res = get_glyph_index( child, glyph )))
         {
             *font = child;

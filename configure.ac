@@ -393,6 +393,9 @@ saved_CC=$CC
 saved_CFLAGS=$CFLAGS
 saved_CPPFLAGS=$CPPFLAGS
 saved_LDFLAGS=$LDFLAGS
+dnl the host LIBS (Horizon: -lounce) must not reach the PE compilers' link tests
+saved_LIBS=$LIBS
+LIBS=""
 
 AS_UNSET(extra_arch)
 for arch in $cross_archs
@@ -642,10 +645,15 @@ CC=$saved_CC
 CFLAGS=$saved_CFLAGS
 CPPFLAGS=$saved_CPPFLAGS
 LDFLAGS=$saved_LDFLAGS
+LIBS=$saved_LIBS
 
 case $HOST_ARCH in
   arm|aarch64)
-    test "x$PE_ARCHS" != x || AC_MSG_ERROR([PE cross-compilation is required for $HOST_ARCH, please install clang/llvm-dlltool/lld, or llvm-mingw.])
+    dnl Horizon (Switch 2, host_os "elf"): the PE side comes prebuilt (Proton's aarch64/ARM64EC DLLs)
+    case $host_os in
+      elf*) ;;
+      *) test "x$PE_ARCHS" != x || AC_MSG_ERROR([PE cross-compilation is required for $HOST_ARCH, please install clang/llvm-dlltool/lld, or llvm-mingw.]) ;;
+    esac
     DLLEXT="" ;;
   *)
     AC_SUBST(DLLEXT,".so")
@@ -1000,6 +1008,24 @@ case $host_os in
 
     UNIXLDFLAGS="-dynamiclib -install_name @rpath/\$(UNIXLIB) -Wl,-rpath,@loader_path\/"
     AC_SUBST(WINELOADER_DEPENDS,"wine_info.plist")
+    ;;
+
+  elf*)
+    dnl Nintendo Switch 2 homebrew (Horizon OS): devkitA64 aarch64-none-elf + libounce (newlib) + hzposix.
+    dnl One static process: the unix libs are linked into the NRO, the wineserver runs as a thread,
+    dnl no preloader, no fork/exec. wine/build.sh passes -D__horizon__ and -include horizon.h.
+    AC_PREPROC_IFELSE([AC_LANG_SOURCE([[#if !defined(__horizon__) || !defined(WINE_HORIZON_H)
+#error the Horizon target needs -D__horizon__ -include horizon.h
+#endif]])],[],
+      [AC_MSG_ERROR([the Horizon target needs CPPFLAGS="-D__horizon__ -include horizon.h ..." (see wine/build.sh)])])
+    AC_DEFINE(_GNU_SOURCE,1,[Define to 1 to enable GNU extensions on Linux])
+    DLLFLAGS="$DLLFLAGS -fPIC"
+    LDDLLFLAGS="-fPIC"
+    enable_loader=${enable_loader:-no}
+    enable_wine=${enable_wine:-no}
+    dnl No Vulkan loader: OunceVK is linked statically and registered under this name in the
+    dnl hzposix dlopen table, so dlopen(SONAME_LIBVULKAN) finds its vkGetInstanceProcAddr.
+    ac_cv_lib_soname_vulkan=${ac_cv_lib_soname_vulkan:-libvulkan.so.1}
     ;;
 
   linux-android*)

@@ -1008,10 +1008,23 @@ static BOOL load_desktop_driver( HWND hwnd )
  * Each entry point simply loads the real driver and chains to it.
  */
 
+#ifdef __horizon__
+extern void horizon_drv_init(void);  /* horizon/drv/horizon_drv.c: calls __wine_set_user_driver */
+#endif
+
 static void load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
+
+#ifdef __horizon__
+    /* one process, no explorer to load a driver .drv: the Horizon driver is linked in */
+    if (!is_service_process())
+    {
+        horizon_drv_init();
+        if (user_driver != &lazy_load_driver) return;
+    }
+#endif
 
     if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
     {

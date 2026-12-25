@@ -135,6 +135,9 @@ struct context
     struct object          *sync;       /* sync object for wait/signal */
     unsigned int            status;     /* status of the context */
     int                     cooperative;/* waiting for the cooperative suspend */
+#ifdef __horizon__
+    int                     in_wait;    /* completed by the server: the thread was blocked in a wait */
+#endif
     struct context_data     regs[2];    /* context data */
 };
 #define CTX_NATIVE  0  /* context for native machine */
@@ -491,6 +494,9 @@ static struct context *create_thread_context( struct thread *thread )
     context->sync        = NULL;
     context->status      = STATUS_PENDING;
     context->cooperative = 0;
+#ifdef __horizon__
+    context->in_wait     = 0;
+#endif
     memset( &context->regs, 0, sizeof(context->regs) );
     context->regs[CTX_NATIVE].machine = native_machine;
 
@@ -984,6 +990,29 @@ void stop_thread( struct thread *thread )
 {
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
+#ifdef __horizon__
+    /* No signals between threads on Horizon, so SIGUSR1 never reaches the target and its context
+     * would stay pending: NtSuspendThread waits on it forever (FEX suspends every thread in
+     * NtTerminateProcess; boot 41: DXVK's workers). A thread blocked in a server wait is already
+     * stopped where it is, and check_wait keeps it blocked while it is suspended: complete the
+     * context now, without registers (a GetThreadContext on it gets none). A thread running user
+     * code still needs the cooperative path. */
+    if (thread != current && thread->wait)
+    {
+        thread->context->status  = STATUS_SUCCESS;
+        thread->context->in_wait = 1;
+        signal_sync( thread->context->sync );
+        return;
+    }
+    /* Anywhere else: an ntsync wait gets EINTR now (or the thread's next one), and the thread asks
+     * for its pending suspend (ntdll linux_wait_objs); NtSuspendThread rings the FEX doorbell for
+     * one running x86 code (horizon_ring_suspend). */
+    if (thread != current && thread->unix_tid != -1 && is_process_init_done( thread->process ))
+    {
+        hz_ntsync_interrupt( (unsigned int)thread->unix_tid );
+        return;
+    }
+#endif
     /* can't stop a thread while initialisation is in progress */
     if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
 }
@@ -1008,6 +1037,14 @@ int resume_thread( struct thread *thread )
     if (thread->suspend > 0)
     {
         if (!(--thread->suspend)) resume_delayed_debug_events( thread );
+#ifdef __horizon__
+        /* the context stop_thread completed for a waiting thread: nothing to hand back */
+        if (!is_thread_suspended( thread ) && thread->context && thread->context->in_wait)
+        {
+            release_object( thread->context );
+            thread->context = NULL;
+        }
+#endif
         if (!is_thread_suspended( thread )) wake_thread( thread );
     }
     return old_count;
@@ -1498,7 +1535,18 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         /* send signal for system APCs if needed */
         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
         {
+#ifdef __horizon__
+            /* No signals between threads on Horizon: send_thread_signal always failed here, so a
+             * system APC for a thread outside a server wait was dropped (its async finished with the
+             * IOSB never written). With ntsync the threads wait in hzposix's ntsync, not in the
+             * server, so that became every Winsock wait (game steamclient: "CM directory
+             * unreachable"). Interrupt the ntsync wait instead (EINTR, as SIGUSR1 does on Linux);
+             * ntdll then fetches the APC with a server select (linux_wait_objs). */
+            if (thread->unix_tid == -1) return 0;
+            hz_ntsync_interrupt( (unsigned int)thread->unix_tid );
+#else
             if (!send_thread_signal( thread, SIGUSR1 )) return 0;
+#endif
         }
         /* cancel a possible previous APC with the same owner */
         if (apc->owner) thread_cancel_apc( thread, apc->owner, apc->call.type );

@@ -339,6 +339,13 @@ int grow_file( int unix_fd, file_pos_t new_size )
         set_error( STATUS_INVALID_PARAMETER );
         return 0;
     }
+#ifdef __horizon__
+    /* the shim memfd has no pwrite-extend; ftruncate sets its (one-time) size directly (horizon_ftruncate) */
+    (void)zero;
+    if (ftruncate( unix_fd, size ) != -1) return 1;
+    file_set_error();
+    return 0;
+#else
     /* extend the file one byte beyond the requested size and then truncate it */
     /* this should work around ftruncate implementations that can't extend files */
     if (pwrite( unix_fd, &zero, 1, size ) != -1)
@@ -348,6 +355,7 @@ int grow_file( int unix_fd, file_pos_t new_size )
     }
     file_set_error();
     return 0;
+#endif
 }
 
 /* simplified version of mkstemps() */
@@ -1532,8 +1540,18 @@ struct object *create_user_data_mapping( struct object *root, const struct unico
 
     if (!(mapping = create_mapping( root, name, attr, sizeof(KUSER_SHARED_DATA),
                                     SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
+#ifdef __horizon__
+    /* one process: write the page the clients read at 0x7ffe0000 (fixed region shared with
+     * ntdll's virtual_alloc_first_teb), not a second mapping of the section's fd */
+    {
+        extern void *horizon_user_shared_data(void);
+        (void)ptr;
+        user_shared_data = horizon_user_shared_data();
+    }
+#else
     ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
     if (ptr != MAP_FAILED) user_shared_data = ptr;
+#endif
     return &mapping->obj;
 }
 

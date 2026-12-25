@@ -26,11 +26,151 @@
 #include "netiodef.h"
 #include "wine/nsi.h"
 #include "wine/debug.h"
+#include "wine/unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
 
 static HANDLE nsi_device = INVALID_HANDLE_VALUE;
 static HANDLE nsi_device_async = INVALID_HANDLE_VALUE;
+
+/* Without the \\.\Nsi device (Horizon: one process, so no winedevice.exe to load nsiproxy.sys), call
+ * nsiproxy.sys's unixlib from here, emulating the driver's three table ioctls (nsiproxy.sys/device.c)
+ * on the same buffers. A 32-bit nsi.dll gets the unixlib's wow64 table. */
+#define NSI_STATUS_SUCCESS           ((NTSTATUS)0x00000000)
+#define NSI_STATUS_BUFFER_OVERFLOW   ((NTSTATUS)0x80000005)
+#define NSI_STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
+#define NSI_STATUS_NOT_SUPPORTED     ((NTSTATUS)0xc00000bb)
+
+static INIT_ONCE nsiproxy_once = INIT_ONCE_STATIC_INIT;
+static unixlib_handle_t nsiproxy_unixlib;
+
+enum nsiproxy_unix_calls  /* nsiproxy.sys/device.c's enum unix_calls */
+{
+    nsiproxy_unix_nsi_enumerate_all_ex = 3,
+    nsiproxy_unix_nsi_get_all_parameters_ex = 4,
+    nsiproxy_unix_nsi_get_parameter_ex = 5,
+};
+
+static BOOL WINAPI init_nsiproxy_unixlib( INIT_ONCE *once, void *param, void **context )
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"nsiproxy.so" );
+    unixlib_handle_t handle = 0;
+
+    if (__wine_load_unix_lib( &name, NULL, &handle ) || !handle) return FALSE;
+    nsiproxy_unixlib = handle;
+    TRACE( "no nsiproxy device, using its unixlib directly\n" );
+    return TRUE;
+}
+
+/* fails (and is tried again next time) when the unixlib cannot be loaded either */
+static BOOL load_nsiproxy_unixlib( void )
+{
+    return InitOnceExecuteOnce( &nsiproxy_once, init_nsiproxy_unixlib, NULL, NULL );
+}
+
+static NTSTATUS nsiproxy_direct( DWORD code, void *in_buf, DWORD in_len, void *out_buf, DWORD out_len )
+{
+    switch (code)
+    {
+    case IOCTL_NSIPROXY_WINE_ENUMERATE_ALL:
+    {
+        struct nsiproxy_enumerate_all *in = in_buf;
+        struct nsi_enumerate_all_ex enum_all;
+        NTSTATUS status;
+
+        if (in_len != sizeof(*in)) return NSI_STATUS_INVALID_PARAMETER;
+        if (out_len < sizeof(UINT) + (in->key_size + in->rw_size + in->dynamic_size + in->static_size) * in->count)
+            return NSI_STATUS_INVALID_PARAMETER;
+        enum_all.unknown[0] = 0;
+        enum_all.unknown[1] = 0;
+        enum_all.first_arg = in->first_arg;
+        enum_all.second_arg = in->second_arg;
+        enum_all.module = &in->module;
+        enum_all.table = in->table;
+        enum_all.key_data = (BYTE *)out_buf + sizeof(UINT);
+        enum_all.key_size = in->key_size;
+        enum_all.rw_data = (BYTE *)enum_all.key_data + in->key_size * in->count;
+        enum_all.rw_size = in->rw_size;
+        enum_all.dynamic_data = (BYTE *)enum_all.rw_data + in->rw_size * in->count;
+        enum_all.dynamic_size = in->dynamic_size;
+        enum_all.static_data = (BYTE *)enum_all.dynamic_data + in->dynamic_size * in->count;
+        enum_all.static_size = in->static_size;
+        enum_all.count = in->count;
+        status = __wine_unix_call( nsiproxy_unixlib, nsiproxy_unix_nsi_enumerate_all_ex, &enum_all );
+        if (status == NSI_STATUS_SUCCESS || status == NSI_STATUS_BUFFER_OVERFLOW) *(UINT *)out_buf = enum_all.count;
+        return status;
+    }
+    case IOCTL_NSIPROXY_WINE_GET_ALL_PARAMETERS:
+    {
+        struct nsiproxy_get_all_parameters *in = in_buf;
+        struct nsi_get_all_parameters_ex get_all;
+
+        if (in_len < offsetof(struct nsiproxy_get_all_parameters, key[0]) ||
+            in_len < offsetof(struct nsiproxy_get_all_parameters, key[in->key_size]))
+            return NSI_STATUS_INVALID_PARAMETER;
+        if (out_len < in->rw_size + in->dynamic_size + in->static_size) return NSI_STATUS_INVALID_PARAMETER;
+        get_all.unknown[0] = 0;
+        get_all.unknown[1] = 0;
+        get_all.first_arg = in->first_arg;
+        get_all.unknown2 = 0;
+        get_all.module = &in->module;
+        get_all.table = in->table;
+        get_all.key = in->key;
+        get_all.key_size = in->key_size;
+        get_all.rw_data = out_buf;
+        get_all.rw_size = in->rw_size;
+        get_all.dynamic_data = (BYTE *)out_buf + in->rw_size;
+        get_all.dynamic_size = in->dynamic_size;
+        get_all.static_data = (BYTE *)out_buf + in->rw_size + in->dynamic_size;
+        get_all.static_size = in->static_size;
+        return __wine_unix_call( nsiproxy_unixlib, nsiproxy_unix_nsi_get_all_parameters_ex, &get_all );
+    }
+    case IOCTL_NSIPROXY_WINE_GET_PARAMETER:
+    {
+        struct nsiproxy_get_parameter *in = in_buf;
+        struct nsi_get_parameter_ex get_param;
+
+        if (in_len < offsetof(struct nsiproxy_get_parameter, key[0]) ||
+            in_len < offsetof(struct nsiproxy_get_parameter, key[in->key_size]))
+            return NSI_STATUS_INVALID_PARAMETER;
+        get_param.unknown[0] = 0;
+        get_param.unknown[1] = 0;
+        get_param.first_arg = in->first_arg;
+        get_param.unknown2 = 0;
+        get_param.module = &in->module;
+        get_param.table = in->table;
+        get_param.key = in->key;
+        get_param.key_size = in->key_size;
+        get_param.param_type = in->param_type;
+        get_param.data = out_buf;
+        get_param.data_size = out_len;
+        get_param.data_offset = in->data_offset;
+        return __wine_unix_call( nsiproxy_unixlib, nsiproxy_unix_nsi_get_parameter_ex, &get_param );
+    }
+    }
+    return NSI_STATUS_NOT_SUPPORTED;
+}
+
+/* DeviceIoControl on the device, or the unixlib when there is none (device is INVALID_HANDLE_VALUE
+ * only after load_nsiproxy_unixlib succeeded); same results, same last error */
+static BOOL nsi_ioctl( HANDLE device, DWORD code, void *in_buf, DWORD in_len, void *out_buf, DWORD out_len,
+                       DWORD *received )
+{
+    NTSTATUS status;
+
+    if (device != INVALID_HANDLE_VALUE)
+        return DeviceIoControl( device, code, in_buf, in_len, out_buf, out_len, received, NULL );
+
+    status = nsiproxy_direct( code, in_buf, in_len, out_buf, out_len );
+    *received = (status == NSI_STATUS_SUCCESS || status == NSI_STATUS_BUFFER_OVERFLOW) ? out_len : 0;
+    if (status)
+    {
+        SetLastError( RtlNtStatusToDosError( status ) );
+        return FALSE;
+    }
+    return TRUE;
+}
+
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, void *reserved)
 {
@@ -61,6 +201,17 @@ static inline HANDLE get_nsi_device( BOOL async )
             CloseHandle( device );
     }
     return *cached_device;
+}
+
+static BOOL get_nsi_transport( HANDLE *device )
+{
+    DWORD err;
+
+    if ((*device = get_nsi_device( FALSE )) != INVALID_HANDLE_VALUE) return TRUE;
+    err = GetLastError();
+    if (load_nsiproxy_unixlib()) return TRUE;
+    SetLastError( err );
+    return FALSE;
 }
 
 DWORD WINAPI NsiAllocateAndGetTable( DWORD unk, const NPI_MODULEID *module, DWORD table, void **key_data, DWORD key_size,
@@ -164,11 +315,11 @@ DWORD WINAPI NsiEnumerateObjectsAllParameters( DWORD unk, DWORD unk2, const NPI_
 DWORD WINAPI NsiEnumerateObjectsAllParametersEx( struct nsi_enumerate_all_ex *params )
 {
     DWORD out_size, received, err = ERROR_SUCCESS;
-    HANDLE device = get_nsi_device( FALSE );
+    HANDLE device;
     struct nsiproxy_enumerate_all in;
     BYTE *out, *ptr;
 
-    if (device == INVALID_HANDLE_VALUE) return GetLastError();
+    if (!get_nsi_transport( &device )) return GetLastError();
 
     out_size = sizeof(DWORD) +
         (params->key_size + params->rw_size + params->dynamic_size + params->static_size) * params->count;
@@ -186,7 +337,7 @@ DWORD WINAPI NsiEnumerateObjectsAllParametersEx( struct nsi_enumerate_all_ex *pa
     in.static_size = params->static_size;
     in.count = params->count;
 
-    if (!DeviceIoControl( device, IOCTL_NSIPROXY_WINE_ENUMERATE_ALL, &in, sizeof(in), out, out_size, &received, NULL ))
+    if (!nsi_ioctl( device, IOCTL_NSIPROXY_WINE_ENUMERATE_ALL, &in, sizeof(in), out, out_size, &received ))
         err = GetLastError();
     if (err == ERROR_SUCCESS || err == ERROR_MORE_DATA)
     {
@@ -244,14 +395,14 @@ DWORD WINAPI NsiGetAllParameters( DWORD unk, const NPI_MODULEID *module, DWORD t
 
 DWORD WINAPI NsiGetAllParametersEx( struct nsi_get_all_parameters_ex *params )
 {
-    HANDLE device = get_nsi_device( FALSE );
+    HANDLE device;
     struct nsiproxy_get_all_parameters *in;
     ULONG in_size = FIELD_OFFSET( struct nsiproxy_get_all_parameters, key[params->key_size] ), received;
     ULONG out_size = params->rw_size + params->dynamic_size + params->static_size;
     DWORD err = ERROR_SUCCESS;
     BYTE *out, *ptr;
 
-    if (device == INVALID_HANDLE_VALUE) return GetLastError();
+    if (!get_nsi_transport( &device )) return GetLastError();
 
     in = malloc( in_size );
     out = malloc( out_size );
@@ -270,7 +421,7 @@ DWORD WINAPI NsiGetAllParametersEx( struct nsi_get_all_parameters_ex *params )
     in->static_size = params->static_size;
     memcpy( in->key, params->key, params->key_size );
 
-    if (!DeviceIoControl( device, IOCTL_NSIPROXY_WINE_GET_ALL_PARAMETERS, in, in_size, out, out_size, &received, NULL ))
+    if (!nsi_ioctl( device, IOCTL_NSIPROXY_WINE_GET_ALL_PARAMETERS, in, in_size, out, out_size, &received ))
         err = GetLastError();
     if (err == ERROR_SUCCESS)
     {
@@ -313,12 +464,12 @@ DWORD WINAPI NsiGetParameter( DWORD unk, const NPI_MODULEID *module, DWORD table
 
 DWORD WINAPI NsiGetParameterEx( struct nsi_get_parameter_ex *params )
 {
-    HANDLE device = get_nsi_device( FALSE );
+    HANDLE device;
     struct nsiproxy_get_parameter *in;
     ULONG in_size = FIELD_OFFSET( struct nsiproxy_get_parameter, key[params->key_size] ), received;
     DWORD err = ERROR_SUCCESS;
 
-    if (device == INVALID_HANDLE_VALUE) return GetLastError();
+    if (!get_nsi_transport( &device )) return GetLastError();
 
     in = malloc( in_size );
     if (!in) return ERROR_OUTOFMEMORY;
@@ -330,7 +481,7 @@ DWORD WINAPI NsiGetParameterEx( struct nsi_get_parameter_ex *params )
     in->data_offset = params->data_offset;
     memcpy( in->key, params->key, params->key_size );
 
-    if (!DeviceIoControl( device, IOCTL_NSIPROXY_WINE_GET_PARAMETER, in, in_size, params->data, params->data_size, &received, NULL ))
+    if (!nsi_ioctl( device, IOCTL_NSIPROXY_WINE_GET_PARAMETER, in, in_size, params->data, params->data_size, &received ))
         err = GetLastError();
 
     free( in );

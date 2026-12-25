@@ -1638,6 +1638,32 @@ static int calc_ppem_for_height(FT_Face ft_face, int height)
     return ppem;
 }
 
+#ifdef __horizon__
+extern void *hz_lazy_alloc( size_t size, size_t align );  /* hzposix.h: NULL without the lazy region */
+extern void hz_lazy_release( void *p );
+extern int hz_lazy_owns( const void *p );
+
+/* A file mapping is a copy here, and mmap(NULL) has 128 MB for all of Wine (HZ_LOW_ARENA_MB): the fallback
+ * fonts of one Korean string (MS Gothic, SimSun, Yu Gothic, JhengHei, YaHei, Malgun: 96 MB) did not fit.
+ * Fonts of 1 MB and up are read into the lazy region, where the gigabytes are. NULL: use mmap. */
+static void *read_large_font( int fd, SIZE_T size )
+{
+    SIZE_T done = 0;
+    ssize_t ret;
+    char *data;
+
+    if (size < 0x100000 || !(data = hz_lazy_alloc( size, 0 ))) return NULL;
+    if (lseek( fd, 0, SEEK_SET ) == 0)
+    {
+        while (done < size && (ret = read( fd, data + done, size - done )) > 0) done += ret;
+        if (done == size) return data;
+    }
+    hz_lazy_release( data );
+    lseek( fd, 0, SEEK_SET );
+    return NULL;
+}
+#endif
+
 static struct font_mapping *map_font_file( const char *name )
 {
     struct font_mapping *mapping;
@@ -1659,7 +1685,14 @@ static struct font_mapping *map_font_file( const char *name )
     if (!(mapping = malloc( sizeof(*mapping) )))
         goto error;
 
+#ifdef __horizon__
+    if (!(mapping->data = read_large_font( fd, st.st_size )))
+#endif
     mapping->data = mmap( NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0 );
+#ifdef __horizon__
+    if (mapping->data == MAP_FAILED)
+        ERR( "horizon: no memory for %s (%ld KB)\n", debugstr_a(name), (long)(st.st_size / 1024) );
+#endif
     close( fd );
 
     if (mapping->data == MAP_FAILED)
@@ -1684,6 +1717,10 @@ static void unmap_font_file( struct font_mapping *mapping )
     if (!--mapping->refcount)
     {
         list_remove( &mapping->entry );
+#ifdef __horizon__
+        if (hz_lazy_owns( mapping->data )) hz_lazy_release( mapping->data );
+        else
+#endif
         munmap( mapping->data, mapping->size );
         free( mapping );
     }

@@ -2255,6 +2255,35 @@ static CRITICAL_SECTION_DEBUG component_info_cache_cs_dbg =
 };
 static CRITICAL_SECTION component_info_cache_cs = { &component_info_cache_cs_dbg, -1, 0, 0, 0, 0 };
 
+/* steamgrator-switch2: Wine registers WIC's components (decoders, encoders, converters, pixel formats)
+ * while wineboot installs wine.inf, which the one-process Switch 2 build never runs. The prefix had none,
+ * so every CreateDecoder failed and LeyLine's menu background (an image loaded through WIC) stayed black
+ * (boot 100). Before the first lookup, if the decoder category is missing, run this DLL's own
+ * DllRegisterServer, writing the data wineboot would have written; the server saves it with the prefix. */
+HRESULT WINAPI DllRegisterServer(void);  /* regsvr.c */
+
+static BOOL WINAPI register_components_once( INIT_ONCE *once, void *param, void **context )
+{
+    HKEY key;
+    HRESULT hr;
+
+    if (!RegOpenKeyExW( HKEY_CLASSES_ROOT, L"CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance", 0,
+                        KEY_READ, &key ))
+    {
+        RegCloseKey( key );
+        return TRUE;
+    }
+    hr = DllRegisterServer();
+    ERR( "WIC components were not registered; DllRegisterServer: %#lx\n", hr );
+    return TRUE;
+}
+
+static void register_components(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce( &once, register_components_once, NULL, NULL );
+}
+
 HRESULT CreateComponentInfo(REFCLSID clsid, IWICComponentInfo **ppIInfo)
 {
     struct wine_rb_entry *cache_entry;
@@ -2269,6 +2298,7 @@ HRESULT CreateComponentInfo(REFCLSID clsid, IWICComponentInfo **ppIInfo)
     BOOL found = FALSE;
     HRESULT hr;
 
+    register_components();
     EnterCriticalSection(&component_info_cache_cs);
 
     cache_entry = wine_rb_get(&component_info_cache, clsid);
@@ -2578,6 +2608,7 @@ HRESULT CreateComponentEnumerator(DWORD componentTypes, DWORD options, IEnumUnkn
 
     if (options) FIXME("ignoring flags %lx\n", options);
 
+    register_components();
     res = RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID", 0, KEY_READ, &clsidkey);
     if (res != ERROR_SUCCESS)
         return HRESULT_FROM_WIN32(res);

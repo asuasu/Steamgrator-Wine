@@ -95,6 +95,7 @@ static const struct object_creation_info object_creation[] =
     { &CLSID_AviSplitter, avi_splitter_create },
     { &CLSID_CMpegAudioCodec, mpeg_audio_codec_create },
     { &CLSID_CMpegVideoCodec, mpeg_video_codec_create },
+    { &CLSID_Colour, colour_create },
     { &CLSID_DSoundRender, dsound_render_create },
     { &CLSID_FilterGraph, filter_graph_create },
     { &CLSID_FilterGraphNoThread, filter_graph_no_thread_create },

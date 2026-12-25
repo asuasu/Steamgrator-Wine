@@ -87,10 +87,43 @@ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 }
 
 
+#ifdef __horizon__
+/* Horizon: libnx's clock_gettime is the boot time plus the system tick (cntpct_el0, 31.25 MHz, 32 ns
+ * a tick) since boot, so in 100 ns units it is floor((8 * cntpct + K) / 25) for one constant K. The PE
+ * side's RtlQueryPerformanceCounter computes the same from KUSER_SHARED_DATA.QpcBias (virtual.c) without
+ * a syscall: Dark Souls III's main thread spent ~17% of its time in QueryPerformanceCounter's syscall
+ * (__wine_syscall_dispatcher + monotonic_counter + clock_gettime, ~300 of 1770 samples per report). */
+static LONGLONG horizon_qpc_k;
+
+static inline ULONGLONG horizon_cntpct(void)
+{
+    ULONGLONG t;
+    __asm__ __volatile__( "isb; mrs %0, cntpct_el0" : "=r" (t) :: "memory" );
+    return t;
+}
+
+LONGLONG horizon_qpc_bias(void)
+{
+    if (!horizon_qpc_k)
+    {
+        struct timespec ts;
+        ULONGLONG t = horizon_cntpct();
+        clock_gettime( CLOCK_MONOTONIC, &ts );
+        /* within one 100 ns unit of clock_gettime's value: the two reads are a few ns apart */
+        horizon_qpc_k = 25 * (LONGLONG)(ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100) - 8 * (LONGLONG)t;
+    }
+    return horizon_qpc_k;
+}
+#endif
+
 /* return a monotonic time counter, in Win32 ticks */
 static inline ULONGLONG monotonic_counter(void)
 {
     struct timeval now;
+#ifdef __horizon__
+    LONGLONG k = horizon_qpc_k ? horizon_qpc_k : horizon_qpc_bias();
+    return (8 * horizon_cntpct() + k) / 25;
+#endif
 #ifdef __APPLE__
     static mach_timebase_info_data_t timebase;
 
@@ -430,8 +463,24 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     if (type != WaitAll || count == 1) request = NTSYNC_IOC_WAIT_ANY;
     else request = NTSYNC_IOC_WAIT_ALL;
 
+#ifdef __horizon__
+    /* Horizon: no signals, so no SIGUSR1 handler fetches system APCs (async I/O completions) or
+     * suspends. The server interrupts the wait instead (hz_ntsync_interrupt, server/thread.c
+     * queue_apc): do here what usr1_handler's server select does on Linux, then wait again. */
+    for (;;)
+    {
+        static LONG logged;
+        ret = ioctl( device, request, &args );
+        if (ret >= 0 || errno != EINTR) break;
+        if (!InterlockedExchange( &logged, 1 ))
+            fprintf( stderr, "ntsync: interrupted for system APCs (first time): fetching them from the server\n" );
+        /* also a suspend: the server interrupts the wait for it too (stop_thread) */
+        horizon_suspend_in_syscall( FALSE );
+    }
+#else
     do { ret = ioctl( device, request, &args ); }
     while (ret < 0 && errno == EINTR);
+#endif
 
     if (!ret)
     {
@@ -2329,6 +2378,38 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
 }
 
 
+#ifdef __horizon__
+extern int horizon_chain_pending(void);  /* horizon_chain.c */
+extern int horizon_chain_due(void);
+extern unsigned int horizon_chain_wait_ms( const long long *timeout );
+extern BOOL horizon_chain_is_handle( HANDLE handle );  /* process.c */
+
+/* as ExitProcess does, without the DLLs' detach */
+static void horizon_chain_end(void)
+{
+    NtTerminateProcess( 0, 0 );
+    NtTerminateProcess( GetCurrentProcess(), 0 );
+}
+
+/* The program started another one, which only runs once this one ends (horizon_chain.c). One that waits for the
+ * other's end would wait for ever (Unreal's launcher): its wait is cut short, and then the program ends. Returns
+ * whether the wait was cut short: *timeout is then the new one, and STATUS_TIMEOUT means the end. */
+static BOOL horizon_chain_cut_wait( DWORD count, const HANDLE *handles, const LARGE_INTEGER **timeout,
+                                    LARGE_INTEGER *cut )
+{
+    long long limit = *timeout ? (*timeout)->QuadPart : 0;  /* LONGLONG is a long here */
+    unsigned int ms;
+    DWORD i;
+
+    if (horizon_chain_due()) horizon_chain_end();
+    for (i = 0; i < count; i++) if (horizon_chain_is_handle( handles[i] )) break;
+    if (i == count || !(ms = horizon_chain_wait_ms( *timeout ? &limit : NULL ))) return FALSE;
+    cut->QuadPart = ms * (LONGLONG)-10000;
+    *timeout = cut;
+    return TRUE;
+}
+#endif
+
 /******************************************************************
  *		NtWaitForMultipleObjects (NTDLL.@)
  */
@@ -2338,8 +2419,15 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     union select_op select_op;
     UINT i, flags = SELECT_INTERRUPTIBLE;
     unsigned int ret;
+#ifdef __horizon__
+    LARGE_INTEGER cut;
+    BOOL chain_wait;
+#endif
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
+#ifdef __horizon__
+    chain_wait = horizon_chain_pending() && horizon_chain_cut_wait( count, handles, &timeout, &cut );
+#endif
     if (type != WaitAll && type != WaitAny) FIXME( "Unsupported wait type %u\n", type );
 
     if (TRACE_ON(sync))
@@ -2357,6 +2445,9 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
 
     if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
+#ifdef __horizon__
+        if (chain_wait && ret == STATUS_TIMEOUT) horizon_chain_end();
+#endif
         TRACE( "-> %#x\n", ret );
         return ret;
     }
@@ -2365,6 +2456,9 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
     for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
+#ifdef __horizon__
+    if (chain_wait && ret == STATUS_TIMEOUT) horizon_chain_end();
+#endif
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2378,11 +2472,18 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
     unsigned int ret;
+#ifdef __horizon__
+    LARGE_INTEGER cut;
+    BOOL chain_wait = horizon_chain_pending() && horizon_chain_cut_wait( 1, &handle, &timeout, &cut );
+#endif
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
 
     if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
+#ifdef __horizon__
+        if (chain_wait && ret == STATUS_TIMEOUT) horizon_chain_end();
+#endif
         TRACE( "-> %#x\n", ret );
         return ret;
     }
@@ -2391,6 +2492,9 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     select_op.wait.op = SELECT_WAIT;
     select_op.wait.handles[0] = wine_server_obj_handle( handle );
     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+#ifdef __horizon__
+    if (chain_wait && ret == STATUS_TIMEOUT) horizon_chain_end();
+#endif
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2426,6 +2530,10 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
  */
 NTSTATUS WINAPI NtYieldExecution(void)
 {
+#ifdef __horizon__
+    /* FEX leaving simulation with the suspend doorbell rung comes here (ExitFunctionCooperativeSuspend) */
+    horizon_suspend_in_syscall( TRUE );
+#endif
 #ifdef HAVE_SCHED_YIELD
 #ifdef RUSAGE_THREAD
     struct rusage u1, u2;
@@ -2452,6 +2560,9 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 {
     unsigned int status = STATUS_SUCCESS;
 
+#ifdef __horizon__
+    if (horizon_chain_pending() && horizon_chain_due()) horizon_chain_end();
+#endif
     /* if alertable, we need to query the server */
     if (alertable)
     {

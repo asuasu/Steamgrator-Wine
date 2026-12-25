@@ -468,11 +468,25 @@ static LRESULT dispatch_win_proc_params( struct win_proc_params *params, size_t 
     ULONG ret_len;
     NTSTATUS status;
 
-    if (thread_info->recursion_count > MAX_WINPROC_RECURSION) return 0;
+    if (thread_info->recursion_count > MAX_WINPROC_RECURSION)
+    {
+#ifdef __horizon__
+        ERR( "horizon: winproc for %p msg %#x skipped: recursion %u\n", params->hwnd, params->msg,
+             (unsigned)thread_info->recursion_count );
+#endif
+        return 0;
+    }
     thread_info->recursion_count++;
     status = KeUserModeCallback( NtUserCallWinProc, params, size, &ret_ptr, &ret_len );
     thread_info->recursion_count--;
 
+#ifdef __horizon__
+    /* steamgrator-switch2: NieR's DirectInput window ("DIEmWin") was sometimes aborted by WM_NCCREATE
+     * with no message reaching its procedure (logs_nier6, also nier1/nier4): say where it stops */
+    if (status) ERR( "horizon: winproc for %p msg %#x: callback failed %#x\n", params->hwnd, params->msg, (unsigned)status );
+    else if (params->msg == WM_NCCREATE && ret_len < sizeof(result))
+        ERR( "horizon: winproc for %p WM_NCCREATE: callback gave %u bytes\n", params->hwnd, (unsigned)ret_len );
+#endif
     if (status) return result;
 
     if (ret_len >= sizeof(result))
@@ -2371,7 +2385,14 @@ static LRESULT call_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     if (msg & 0x80000000)
         return handle_internal_message( hwnd, msg, wparam, lparam );
 
-    if (!is_current_thread_window( hwnd )) return 0;
+    if (!is_current_thread_window( hwnd ))
+    {
+#ifdef __horizon__
+        if (msg == WM_NCCREATE || msg == WM_GETMINMAXINFO)
+            ERR( "horizon: winproc for %p msg %#x skipped: not this thread's window\n", hwnd, msg );
+#endif
+        return 0;
+    }
 
     packed_size = user_message_size( hwnd, msg, wparam, lparam, type == MSG_OTHER_PROCESS, ansi, &reply_size );
 
@@ -2391,6 +2412,10 @@ static LRESULT call_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     if (!init_window_call_params( params, hwnd, msg, wparam, lparam, ansi_dst, mapping ))
     {
+#ifdef __horizon__
+        if (msg == WM_NCCREATE || msg == WM_GETMINMAXINFO)
+            ERR( "horizon: winproc for %p msg %#x skipped: no window data\n", hwnd, msg );
+#endif
         if (params != &p) free( params );
         return 0;
     }
@@ -3379,7 +3404,12 @@ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT change
 {
     BOOL drained = FALSE;
 
+#ifdef __horizon__
+    /* no driver fd for the server to watch (touch/pad are polled): always ask the driver */
+    drained = user_driver->pProcessEvents( events_mask );
+#else
     if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
+#endif
 
     if (drained || !check_queue_masks( wake_mask, changed_mask ))
     {
@@ -3463,8 +3493,40 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
     process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
 
+#ifdef __horizon__
+    /* input is polled, nothing signals the queue for it: wait in 16 ms slices and poll the driver */
+    for (;;)
+    {
+        LARGE_INTEGER slice;
+        BOOL last = FALSE;
+
+        slice.QuadPart = -16 * 10000;
+        if (abs)
+        {
+            NtQuerySystemTime( &now );
+            if (abs->QuadPart - now.QuadPart <= 16 * 10000)
+            {
+                slice = *abs;
+                last = TRUE;
+            }
+        }
+        ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), &slice );
+        if (ret == WAIT_TIMEOUT && !last)
+        {
+            if (process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ))
+            {
+                ret = count - 1;
+                break;
+            }
+            continue;
+        }
+        if (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask )) continue;
+        break;
+    }
+#else
     do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
     while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
+#endif
 
     if (HIWORD(ret)) /* is it an error code? */
     {

@@ -2214,7 +2214,35 @@ static int save_branch( struct key *key, const char *filename )
     if (tmp[0])
     {
         /* if successfully written, rename to final name */
+#ifdef __horizon__
+        /* Horizon's FS refuses to rename over an existing file: move the old one aside first and
+         * put it back if the rename fails, so a failed save never loses the registry file */
+        if (ret)
+        {
+            char bak[64];
+            snprintf( bak, sizeof(bak), "%s.bak", filename );
+            unlink( bak );
+            if (rename( filename, bak ) && errno != ENOENT) ret = 0;
+            else if (rename( tmp, filename )) { rename( bak, filename ); ret = 0; }
+            else unlink( bak );
+        }
+#else
+#ifdef __horizon__
+        /* Horizon's FS refuses to rename over an existing file: move the old one aside first and
+         * put it back if the rename fails, so a failed save never loses the registry file */
+        if (ret)
+        {
+            char bak[64];
+            snprintf( bak, sizeof(bak), "%s.bak", filename );
+            unlink( bak );
+            if (rename( filename, bak ) && errno != ENOENT) ret = 0;
+            else if (rename( tmp, filename )) { rename( bak, filename ); ret = 0; }
+            else unlink( bak );
+        }
+#else
         if (ret) ret = !rename( tmp, filename );
+#endif
+#endif
         if (!ret) unlink( tmp );
     }
 

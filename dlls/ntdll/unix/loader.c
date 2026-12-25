@@ -493,6 +493,17 @@ static void init_paths(void)
 {
     Dl_info info;
 
+#ifdef __horizon__
+    /* One static NRO: no dladdr, no file for ntdll.so. Fixed install tree on the SD,
+     * <WINEDLLDIR>/{aarch64-windows,aarch64-unix}, the unixlibs found by basename (hz_dl_register). */
+    if (!(dll_dir = getenv( "WINEDLLDIR" ))) dll_dir = LIBDIR "/wine";  /* configure --prefix: the SD tree */
+    dll_dir = strdup( dll_dir );
+    ntdll_dir = build_path( dll_dir, get_so_dir(current_machine) + 1 );
+    bin_dir = BINDIR;
+    data_dir = DATADIR "/wine";  /* the same nls/ the wineserver reads (server/unicode.c) */
+    wineloader = build_path( ntdll_dir, "wine" );
+    (void)info;
+#else
     if (!dladdr( init_paths, &info ) || !(ntdll_dir = realpath_dirname( info.dli_fname )))
         fatal_error( "cannot get path to ntdll.so\n" );
 
@@ -508,6 +519,7 @@ static void init_paths(void)
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
         wineloader = build_path( ntdll_dir, "wine" );
     }
+#endif
 
     set_dll_path();
     set_system_dll_path();
@@ -1605,10 +1617,16 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
 
     *module = NULL;
     status = open_dll_file( name, attr, &mapping );
+#ifdef __horizon__
+    MESSAGE( "wine: horizon: open_dll_file %s: %x\n", name, status );  /* bring-up milestone */
+#endif
     if (!status)
     {
         status = virtual_map_builtin_module( mapping, module, size, image_info,
                                              limit_low, limit_high, machine, prefer_native, offset );
+#ifdef __horizon__
+        MESSAGE( "wine: horizon: mapped %s: %x\n", name, status );  /* bring-up milestone */
+#endif
         NtClose( mapping );
     }
     return status;
@@ -1967,6 +1985,16 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine, void **mod
     USHORT search_machine;
 
     status = open_main_image( nt_name, module, &main_image_info, loadorder, load_machine );
+#ifdef __horizon__
+    /* nothing maps below 0x8000000 here, so an i386 .exe (0x400000) never gets its base: it is a
+     * success (the server's map_image_view says so), not a reason to go through start.exe. The PE
+     * loader relocates it, or the .sgreloc sidecar already did (virtual.c) */
+    if (status == STATUS_IMAGE_NOT_AT_BASE)
+    {
+        MESSAGE( "wine: horizon: main exe mapped at %p, not at its base\n", *module );
+        status = STATUS_SUCCESS;
+    }
+#endif
     if (status != STATUS_DLL_NOT_FOUND) return status;
 
     /* if path is in system dir, we can load the builtin even if the file itself doesn't exist */
@@ -2536,13 +2564,28 @@ static void start_main_thread(void)
 
     mallopt( M_PERTURB, 0xff );
     init_startup_info();
+#ifdef __horizon__
+    MESSAGE( "wine: horizon: startup info done\n" );  /* bring-up milestone */
+#endif
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
     set_load_order_app_name( main_wargv[0] );
     init_thread_stack( teb, 0, 0, 0 );
+#ifdef __horizon__
+    MESSAGE( "wine: horizon: thread stack done\n" );  /* bring-up milestone */
+#endif
     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
+#ifdef __horizon__
+    MESSAGE( "wine: horizon: keyed event done\n" );  /* bring-up milestone */
+#endif
     load_ntdll();
+#ifdef __horizon__
+    MESSAGE( "wine: horizon: ntdll.dll mapped\n" );  /* bring-up milestone */
+#endif
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
+#ifdef __horizon__
+    MESSAGE( "wine: horizon: apiset loaded, entering PE code\n" );  /* bring-up milestone */
+#endif
     mallopt( M_PERTURB, 0 );
     server_init_process_done();
 }

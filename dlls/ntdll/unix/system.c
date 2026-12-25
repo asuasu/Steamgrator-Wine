@@ -1889,12 +1889,61 @@ end:
     return nt_status;
 }
 
+#elif defined(__horizon__)
+
+/* Fixed topology for the Switch 2 (Tegra T239: 8x Cortex-A78C, no SMT, one cluster). Horizon has no
+ * topology query; peb->NumberOfProcessors (sysconf in the glue) is the logical CPU count. */
+static NTSTATUS create_logical_proc_info(void)
+{
+    CACHE_DESCRIPTOR l1i = { .Level = 1, .Associativity = 4,  .LineSize = 0x40, .Type = CacheInstruction, .Size = 64 * 1024 };
+    CACHE_DESCRIPTOR l1d = { .Level = 1, .Associativity = 4,  .LineSize = 0x40, .Type = CacheData,        .Size = 64 * 1024 };
+    CACHE_DESCRIPTOR l2  = { .Level = 2, .Associativity = 8,  .LineSize = 0x40, .Type = CacheUnified,     .Size = 256 * 1024 };
+    CACHE_DESCRIPTOR l3  = { .Level = 3, .Associativity = 16, .LineSize = 0x40, .Type = CacheUnified,     .Size = 4 * 1024 * 1024 };
+    unsigned int lcpu_no = peb->NumberOfProcessors, i;
+    ULONG_PTR all_cpus_mask;
+
+    if (!lcpu_no || lcpu_no > MAXIMUM_PROCESSORS) lcpu_no = 8;
+    all_cpus_mask = lcpu_no >= sizeof(ULONG_PTR) * 8 ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << lcpu_no) - 1;
+
+    for (i = 0; i < lcpu_no; ++i)
+    {
+        ULONG_PTR mask = (ULONG_PTR)1 << i;
+
+        if (!logical_proc_info_add_by_id( RelationProcessorPackage, 0, mask ) ||
+            !logical_proc_info_add_by_id( RelationProcessorCore, i, mask ) ||
+            !logical_proc_info_add_cache( mask, &l1i ) ||
+            !logical_proc_info_add_cache( mask, &l1d ) ||
+            !logical_proc_info_add_cache( mask, &l2 ))
+            return STATUS_NO_MEMORY;
+    }
+
+    if (!logical_proc_info_add_cache( all_cpus_mask, &l3 ) ||
+        !logical_proc_info_add_numa_node( all_cpus_mask, 0 ))
+        return STATUS_NO_MEMORY;
+
+    logical_proc_info_add_group( lcpu_no, all_cpus_mask );
+    return STATUS_SUCCESS;
+}
+
 #else
 
 static NTSTATUS create_logical_proc_info(void)
 {
     FIXME("stub\n");
     return STATUS_NOT_IMPLEMENTED;
+}
+#endif
+
+#ifndef linux
+/* Declared for every OS above but only defined in the sysfs (#ifdef linux) code: without sysfs
+ * there is no performance/efficiency core split and no topology bitmap to read. */
+static void fill_performance_core_info(void)
+{
+}
+
+static BOOL sysfs_parse_bitmap( const char *filename, ULONG_PTR *mask )
+{
+    return FALSE;
 }
 #endif
 
@@ -1993,8 +2042,20 @@ static void read_dev_urandom( void *buf, ULONG len )
     else WARN( "can't open /dev/urandom\n" );
 }
 
+#ifdef __horizon__
+extern void randomGet( void *buf, size_t len );  /* libnx: ChaCha20 seeded from the kernel's entropy */
+#endif
+
 static void get_random( void *buf, ULONG len )
 {
+#ifdef __horizon__
+    /* steamgrator-switch2: Horizon has no /dev/urandom and no getrandom: read_dev_urandom failed and left
+     * the buffer as it was, so RtlGenRandom, CoCreateGuid, BCryptGenRandom and CryptGenRandom returned
+     * stack leftovers. logs_t11: NieR:Automata's Enlighten objects got equal GUIDs from CoCreateGuid,
+     * CreateDynamicObject refused the second one (NULL) and the game crashed at the opening scene */
+    randomGet( buf, len );
+    return;
+#endif
 #ifdef HAVE_GETRANDOM
     int ret;
     do
@@ -3007,6 +3068,16 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
             }
         }
 #endif
+    }
+#endif
+
+#ifdef __horizon__
+    {
+        /* no branch above: totalram and freeram stayed 0, so GlobalMemoryStatusEx said 0 bytes free.
+         * Free is what the lazy region can still commit, capped at the reported RAM (HZ_RAM_MB). */
+        extern size_t hz_mmap_lazy_free(void);
+        totalram = (unsigned long long)sysconf( _SC_PHYS_PAGES ) * page_size;
+        freeram = min( totalram, hz_mmap_lazy_free() );
     }
 #endif
 

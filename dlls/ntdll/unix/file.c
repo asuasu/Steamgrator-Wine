@@ -2441,7 +2441,7 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
  *
  * Return a directory entry from the cached data.
  */
-static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, IO_STATUS_BLOCK *io,
+static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, const char *dir_path, void *info_ptr, IO_STATUS_BLOCK *io,
                                     ULONG max_length, FILE_INFORMATION_CLASS class,
                                     union file_directory_info **last_info )
 {
@@ -2449,8 +2449,30 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     union file_directory_info *info;
     struct stat st;
     ULONG name_len, start, dir_size, attributes, reparse_tag;
+    const char *stat_name = names->unix_name;
+    int gfi;
+#ifdef __horizon__
+    char *abs_name = NULL;  /* stat by absolute path: no process-wide fchdir into the dir (horizon/README.md) */
+    if (dir_path && names->unix_name)
+    {
+        size_t dl = strlen( dir_path ), nl = strlen( names->unix_name );
+        if ((abs_name = malloc( dl + nl + 2 )))
+        {
+            memcpy( abs_name, dir_path, dl );
+            abs_name[dl] = '/';
+            memcpy( abs_name + dl + 1, names->unix_name, nl + 1 );
+            stat_name = abs_name;
+        }
+    }
+#else
+    (void)dir_path;
+#endif
 
-    if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+    gfi = get_file_info( stat_name, &st, &attributes, &reparse_tag );
+#ifdef __horizon__
+    free( abs_name );
+#endif
+    if (gfi == -1)
     {
         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
         return STATUS_SUCCESS;
@@ -2668,11 +2690,19 @@ static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *uni
  *
  * Read a directory using the POSIX readdir interface; helper for NtQueryDirectoryFile.
  */
-static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICODE_STRING *mask )
+static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICODE_STRING *mask, int fd )
 {
     struct dirent *de;
     NTSTATUS status = STATUS_NO_MEMORY;
-    DIR *dir = opendir( "." );
+    DIR *dir;
+#ifdef __horizon__
+    char *dir_path = horizon_dirfd_path( fd );  /* open by absolute path: no process-wide fchdir (horizon/README.md) */
+    dir = opendir( dir_path ? dir_path : "." );
+    free( dir_path );
+#else
+    (void)fd;
+    dir = opendir( "." );
+#endif
 
     if (!dir) return STATUS_NO_SUCH_FILE;
 
@@ -2720,7 +2750,7 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
         }
     }
 
-    return read_directory_data_readdir( data, mask );
+    return read_directory_data_readdir( data, mask, fd );
 }
 
 
@@ -2935,6 +2965,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
                                       UNICODE_STRING *mask, BOOLEAN restart_scan )
 {
     int cwd, fd, needs_close;
+    char *dir_path = NULL;
     enum server_fd_type type;
     struct dir_data *data;
     unsigned int status;
@@ -2993,8 +3024,16 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     mutex_lock( &dir_mutex );
 
+#ifdef __horizon__
+    /* No fchdir into the directory: the cwd is process-wide and the wineserver runs in a thread here
+     * (horizon/README.md). Read and stat the entries by absolute path instead. */
+    cwd = -1;
+    dir_path = horizon_dirfd_path( fd );
+    if (1)
+#else
     cwd = open( ".", O_RDONLY );
     if (fchdir( fd ) != -1)
+#endif
     {
         if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
         {
@@ -3002,7 +3041,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
             while (!status && data->pos < data->count)
             {
-                status = get_dir_data_entry( data, buffer, io, length, info_class, &last_info );
+                status = get_dir_data_entry( data, dir_path, buffer, io, length, info_class, &last_info );
                 if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
                 if (single_entry && last_info) break;
             }
@@ -3010,9 +3049,15 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
             if (!last_info) status = STATUS_NO_MORE_FILES;
             else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
         }
+#ifdef __horizon__
+        free( dir_path );
+#else
         if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
+#endif
     }
+#ifndef __horizon__
     else status = errno_to_status( errno );
+#endif
 
     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
 
@@ -4902,6 +4947,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
     if (alloc_size) FIXME( "alloc_size not supported\n" );
 
+    /* Horizon: the console pad's HID device (hidpad.c) */
+    if ((status = hidpad_create_file( handle, access, attr, io, options )) != STATUS_NOT_FOUND) return status;
+
     new_attr = *attr;
     if (options & FILE_OPEN_BY_FILE_ID)
     {
@@ -6221,6 +6269,12 @@ static void add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULO
     SERVER_END_REQ;
 }
 
+/* Horizon: the console pad's HID device (hidpad.c) */
+void hidpad_add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULONG info, BOOL async )
+{
+    add_completion( handle, value, status, info, async );
+}
+
 /* notify direct completion of async and close the wait handle if it is no longer needed */
 void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
                               NTSTATUS status, ULONG_PTR information, BOOL mark_pending )
@@ -6537,6 +6591,9 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
            handle, event, apc, apc_user, io, buffer, length, offset, key );
 
     if (!io) return STATUS_ACCESS_VIOLATION;
+
+    /* Horizon: the console pad's HID device (hidpad.c) */
+    if ((status = hidpad_read( handle, event, apc, cvalue, io, buffer, length )) != STATUS_NOT_FOUND) return status;
 
     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
@@ -7125,6 +7182,13 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
     if (HandleToLong( handle ) == ~0)
         return STATUS_INVALID_HANDLE;
 
+    /* Horizon: the console pad's HID device (hidpad.c) */
+    if (device == FILE_DEVICE_KEYBOARD)
+    {
+        NTSTATUS hidpad_status = hidpad_ioctl( handle, event, io, code, in_buffer, in_size, out_buffer, out_size );
+        if (hidpad_status != STATUS_NOT_FOUND) return hidpad_status;
+    }
+
     switch (device)
     {
     case FILE_DEVICE_BEEP:
@@ -7411,6 +7475,12 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
 {
     TRACE( "%p %p\n", handle, io_status );
 
+    if (!hidpad_cancel( handle, NULL ))  /* Horizon: the console pad's HID device (hidpad.c) */
+    {
+        io_status->Information = 0;
+        return (io_status->Status = STATUS_SUCCESS);
+    }
+
     return cancel_io( handle, NULL, io_status, TRUE );
 }
 
@@ -7421,6 +7491,12 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
 NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
 {
     TRACE( "%p %p %p\n", handle, io, io_status );
+
+    if (!hidpad_cancel( handle, io ))  /* Horizon: the console pad's HID device (hidpad.c) */
+    {
+        io_status->Information = 0;
+        return (io_status->Status = STATUS_SUCCESS);
+    }
 
     if (ac_odyssey && !cancel_async_file_read( handle, io ))
         return (io_status->Status = STATUS_SUCCESS);

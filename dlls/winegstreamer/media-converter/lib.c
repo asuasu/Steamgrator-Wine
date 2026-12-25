@@ -457,6 +457,14 @@ bool media_converter_init(void)
     GST_DEBUG_CATEGORY_INIT(media_converter_debug,
             "protonmediaconverter", GST_DEBUG_FG_YELLOW, "Proton media converter");
 
+#ifdef __horizon__
+    /* Proton's converters stand in for asf/avi/mpeg/quicktime demuxing and WMA decoding with
+     * Steam's transcoded copies (fozdb), and play a blank stream when there is none. The console
+     * never has that cache, but GStreamer here decodes the originals itself (asfdemux, mpegpsdemux,
+     * libav): leave the elements unregistered so decodebin picks those. */
+    return true;
+#endif
+
     if (!GST_ELEMENT_REGISTER(protonvideoconverter, NULL))
     {
         GST_ERROR("Failed to register protonvideoconverter.");

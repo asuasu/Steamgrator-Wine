@@ -35,3 +35,13 @@ HRESULT wave_parser_create(IUnknown *outer, IUnknown **out)
     static const GUID CLSID_wg_wave_parser = {0x3f839ec7,0x5ea6,0x49e1,{0x80,0xc2,0x1e,0xa3,0x00,0xf8,0xb0,0xe0}};
     return CoCreateInstance(&CLSID_wg_wave_parser, outer, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)out);
 }
+
+/* Color Space Converter (CLSID_Colour). Wine has no such quartz filter; games insert it themselves
+ * between a video decoder and the renderer (LeyLine's Pal.dll does, for every movie, and drops the movie
+ * without it). Boot 84: the DMO Wrapper around colorcnv's DMO had no pins (its IMediaObject is stubbed),
+ * so this is winegstreamer's transform filter around videoconvert, like the MPEG decoders above. */
+HRESULT colour_create(IUnknown *outer, IUnknown **out)
+{
+    static const GUID CLSID_wg_quartz_color_converter = {0x1d81a5a2,0x7f3e,0x4c2b,{0x9a,0x51,0x6c,0x0a,0x5d,0x3e,0x8b,0x17}};
+    return CoCreateInstance(&CLSID_wg_quartz_color_converter, outer, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)out);
+}

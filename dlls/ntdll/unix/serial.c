@@ -26,6 +26,29 @@
 
 #include "config.h"
 
+#ifdef __horizon__
+/* Horizon: no serial ports (and no termios in newlib). */
+#include <stdarg.h>
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "windef.h"
+#include "winternl.h"
+#include "unix_private.h"
+
+NTSTATUS serial_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                 IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
+                                 UINT in_size, void *out_buffer, UINT out_size )
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS serial_FlushBuffersFile( int fd )
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+#else  /* __horizon__ */
+
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1485,3 +1508,5 @@ NTSTATUS serial_FlushBuffersFile( int fd )
     return STATUS_NOT_IMPLEMENTED;
 #endif
 }
+
+#endif  /* __horizon__ */

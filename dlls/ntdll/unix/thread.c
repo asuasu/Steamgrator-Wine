@@ -1123,6 +1123,9 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
     close( ntdll_get_thread_data()->wait_fd[1] );
     close( ntdll_get_thread_data()->reply_fd );
     close( ntdll_get_thread_data()->request_fd );
+#ifdef __horizon__
+    hz_thread_detach();
+#endif
     pthread_exit( UIntToPtr(status) );
 }
 
@@ -1141,6 +1144,11 @@ static void start_thread( TEB *teb )
     thread_data->syscall_trace = TRACE_ON(syscall);
     thread_data->pthread_id = pthread_self();
     pthread_setspecific( teb_key, teb );
+#ifdef __horizon__
+    /* known to hzposix: at process exit nro_main pauses every other thread before it takes the
+     * memory back (hz_thread_pause_others), so none runs on unmapped code */
+    hz_thread_attach();
+#endif
     server_init_thread( thread_data->start, &suspend );
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
 }
@@ -1457,7 +1465,16 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
     thread_data->param = param;
 
     pthread_attr_init( &pthread_attr );
+#ifdef __horizon__
+    /* libnx's threadCreate maps a caller's stack with svcMapMemory, which only takes heap pages;
+     * the kernel stack lives in the arena (memory RO mapped), so the thread was never created
+     * (wintest, boot 21: CreateThread x4 -> 0). The pthread gets its own small stack instead:
+     * start_thread only runs on it until signal_start_thread moves to the syscall frame at the top
+     * of the kernel stack, where all later unix code runs. */
+    pthread_attr_setstacksize( &pthread_attr, 0x10000 );
+#else
     pthread_attr_setstack( &pthread_attr, thread_data->kernel_stack, kernel_stack_size );
+#endif
     pthread_attr_setguardsize( &pthread_attr, 0 );
     pthread_attr_setscope( &pthread_attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
     InterlockedIncrement( &nb_threads );
@@ -1498,6 +1515,12 @@ void abort_thread( int status )
  */
 void abort_process( int status )
 {
+#ifdef __horizon__
+    /* TerminateProcess on itself (Unity's quit). _exit here is libnx's exit without the atexit handlers:
+     * the SD went away with the server and every other thread still running (2168-0002 in _write_r), and
+     * the next program (horizon_chain.c) was never asked for. */
+    process_exit_wrapper( get_unix_exit_code( status ));
+#endif
     _exit( get_unix_exit_code( status ));
 }
 
@@ -1699,7 +1722,30 @@ NTSTATUS WINAPI NtSuspendThread( HANDLE handle, ULONG *ret_count )
 
     if (ret == STATUS_PENDING && wait_handle)
     {
+#ifdef __horizon__
+        /* steamgrator-switch2: Horizon has no signals, so a thread that is neither in a server wait nor
+         * reaching a suspend point (one blocked in a unix call, like winegstreamer's waits on GStreamer)
+         * never completes its suspend, and this waited forever. FEX suspends every thread before
+         * NtTerminateProcess, so "End game" hung after RtlExitUserProcess (boots 88-100). Wait a while,
+         * then report the thread suspended: it is, as far as the server goes (its suspend count is
+         * taken), and it stops at its next suspend point. The wait handle stays open. */
+        LARGE_INTEGER timeout = { .QuadPart = -500 * 10000 };
+        THREAD_BASIC_INFORMATION info;
+
+        /* a thread running x86 code stops at FEX's next block boundary (signal_arm64.c) */
+        if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ) &&
+            info.TebBaseAddress && info.TebBaseAddress != NtCurrentTeb())
+            horizon_ring_suspend( info.TebBaseAddress );
+        if (NtWaitForSingleObject( wait_handle, FALSE, &timeout ) == STATUS_TIMEOUT)
+        {
+            ERR( "thread %p did not reach a suspend point in 500 ms; going on\n", handle );
+            close_inproc_sync( wait_handle );
+            if (ret_count) *ret_count = count;
+            return STATUS_SUCCESS;
+        }
+#else
         NtWaitForSingleObject( wait_handle, FALSE, NULL );
+#endif
         /* remove the handle from the cache, get_thread_context will close it for us */
         close_inproc_sync( wait_handle );
 
@@ -1897,7 +1943,23 @@ NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, USHORT ma
     {
         sigset_t sigset;
 
+#ifdef __horizon__
+        {
+            /* the thread gives its context when it stops (horizon_suspend_in_syscall): say so when
+             * that takes long instead of waiting in silence (a suspend it never served froze Unity's
+             * garbage collector, logs_new1) */
+            LARGE_INTEGER timeout = { .QuadPart = -2000 * 10000 };
+            unsigned int waited = 0;
+            while (NtWaitForSingleObject( context_handle, FALSE, &timeout ) == STATUS_TIMEOUT)
+            {
+                waited += 2;
+                if (waited == 2 || !(waited % 60))
+                    ERR( "still waiting for the context of thread %p after %u s\n", handle, waited );
+            }
+        }
+#else
         NtWaitForSingleObject( context_handle, FALSE, NULL );
+#endif
 
         server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
 

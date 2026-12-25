@@ -790,6 +790,42 @@ static UINT get_nt_file_options( DWORD attributes, DWORD creation )
     return options;
 }
 
+/***********************************************************************
+ *	steamgrator_open_redirect
+ *
+ * Steamgrator's drop-in steamclient inline-hooks CreateFileW on Windows so that the SteamStub
+ * check of a game reads Valve's signed DLL when it opens steamclient*.dll. Here CreateFileW is
+ * ARM64EC code, which that x86 hook cannot patch, so the client publishes its redirect function
+ * in STEAMGRATOR_OPEN_REDIRECT (a hex address) while the check runs, and only opens of a file
+ * named steamclient*.dll ask it. It returns the path to open instead, or NULL.
+ */
+typedef const WCHAR * (WINAPI *steamgrator_redirect_fn)( const WCHAR *name );
+
+static const WCHAR *steamgrator_open_redirect( const WCHAR *filename )
+{
+    const WCHAR *base = filename, *p, *to;
+    WCHAR value[32];
+    ULONG_PTR fn = 0;
+    DWORD len;
+    size_t n;
+
+    for (p = filename; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    n = wcslen( base );
+    if (n < 15 || wcsnicmp( base, L"steamclient", 11 ) || wcsicmp( base + n - 4, L".dll" )) return filename;
+    len = GetEnvironmentVariableW( L"STEAMGRATOR_OPEN_REDIRECT", value, ARRAY_SIZE(value) );
+    if (!len || len >= ARRAY_SIZE(value)) return filename;
+    for (p = value; *p; p++)
+    {
+        int d = (*p >= '0' && *p <= '9') ? *p - '0' : (*p >= 'a' && *p <= 'f') ? *p - 'a' + 10 :
+                (*p >= 'A' && *p <= 'F') ? *p - 'A' + 10 : -1;
+        if (d < 0) return filename;
+        fn = (fn << 4) | d;
+    }
+    if (!fn) return filename;
+    to = ((steamgrator_redirect_fn)fn)( filename );
+    return (to && to[0]) ? to : filename;
+}
+
 /*************************************************************************
  *	CreateFileW   (kernelbase.@)
  */
@@ -822,6 +858,8 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileW( LPCWSTR filename, DWORD access, DWO
         SetLastError( ERROR_PATH_NOT_FOUND );
         return INVALID_HANDLE_VALUE;
     }
+
+    filename = steamgrator_open_redirect( filename );
 
     TRACE( "%s %s%s%s%s%s%s%s creation %ld attributes 0x%lx\n", debugstr_w(filename),
            (access & GENERIC_READ) ? "GENERIC_READ " : "",

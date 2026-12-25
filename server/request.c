@@ -560,8 +560,22 @@ static void master_socket_poll_event( struct fd *fd, int event )
         socklen_t len = sizeof(dummy);
         struct thread *thread = NULL;
 
+#ifdef __horizon__
+        /* the "master socket" is a pipe: horizon_server_connect writes the server end of a new
+         * socketpair (fd numbers are process-wide, one process) */
+        extern volatile int horizon_server_stopping;  /* fd.c */
+        int client;
+        if (read( get_unix_fd( master_socket->fd ), &client, sizeof(client) ) != sizeof(client)) return;
+        (void)dummy; (void)len;
+        if (client < 0)  /* horizon_server_stop: the process is exiting, leave main_loop */
+        {
+            horizon_server_stopping = 1;
+            return;
+        }
+#else
         int client = accept( get_unix_fd( master_socket->fd ), (struct sockaddr *) &dummy, &len );
         if (client == -1) return;
+#endif
         fcntl( client, F_SETFL, O_NONBLOCK );
 #ifdef SO_PEERCRED
         {
@@ -866,6 +880,36 @@ static void acquire_lock(void)
     make_object_permanent( &master_socket->obj );
 }
 
+#ifdef __horizon__
+/* Horizon: the server is a thread of the game's process (horizon/README.md, "wineserver"). No
+ * socket in the filesystem, no lock, no fork: new clients arrive on the read end of a pipe made
+ * by the glue (horizon/src/horizon_server.c). */
+extern int horizon_server_master_fd(void);
+
+void open_master_socket(void)
+{
+    int fd = horizon_server_master_fd();
+
+    assert( sizeof(union generic_request) == sizeof(struct request_max_size) );
+    assert( sizeof(union generic_reply) == sizeof(struct request_max_size) );
+
+    if (fd == -1) fatal_error( "no connection pipe\n" );
+    /* no server dir in the filesystem: the registry (config_dir_fd) and temporary files
+     * (server_dir_fd) both use the prefix, which ntdll's setup_config_dir made before connecting */
+    {
+        const char *prefix = getenv( "WINEPREFIX" );
+        if (!prefix || (config_dir_fd = open( prefix, O_RDONLY | O_DIRECTORY )) == -1)
+            fatal_error( "open prefix %s: %s\n", prefix ? prefix : "(no WINEPREFIX)", strerror( errno ));
+        server_dir_fd = config_dir_fd;
+    }
+    if (!(master_socket = alloc_object( &master_socket_ops )) ||
+        !(master_socket->fd = create_anonymous_fd( &master_socket_fd_ops, fd, &master_socket->obj, 0 )))
+        fatal_error( "out of memory\n" );
+    set_fd_events( master_socket->fd, POLLIN );
+    make_object_permanent( &master_socket->obj );
+    init_tracing_mechanism();
+}
+#else
 /* open the master server socket and start waiting for new clients */
 void open_master_socket(void)
 {
@@ -929,6 +973,7 @@ void open_master_socket(void)
     init_tracing_mechanism();
     close( fd );
 }
+#endif  /* __horizon__ */
 
 /* master socket timer expiration handler */
 static void close_socket_timeout( void *arg )

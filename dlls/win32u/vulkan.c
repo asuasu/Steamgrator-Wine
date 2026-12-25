@@ -27,6 +27,7 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #include <assert.h>
 
@@ -133,7 +134,36 @@ struct device_memory
     D3DKMT_HANDLE mutex;
     VkSemaphore semaphore;
     UINT64 semaphore_value;
+#ifdef __horizon__
+    struct list hz_entry;             /* in hz_host_memory while hz_device is set */
+    struct vulkan_device *hz_device;  /* memory imported from a 32-bit host pointer in the arena */
+#endif
 };
+
+#ifdef __horizon__
+/* Memory the driver imported from host pointers in the WoW64 arena (VK_EXT_external_memory_host, DXVK on
+ * wow64). Nothing destroys the device at process exit, so NVK kept those pages mapped on the GPU, RO could
+ * not unmap the arena (UnmapJitCode rc 0xd401) and hbloader came back to a black screen (boot 115).
+ * horizon_vulkan_release_host_memory frees them at exit, before the arena goes. */
+static struct list hz_host_memory = LIST_INIT( hz_host_memory );
+static pthread_mutex_t hz_host_memory_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Live devices, for the exit (boot 118: "Native GPU device still in use: in flight 1, devices 1" when
+ * libounce retired the GPU, and hbmenu came back without a picture). */
+static struct vulkan_device *hz_devices[16];
+static unsigned int hz_device_count;
+/* and live instances and surfaces (boot 119: with the device gone, "pdevs 2" still kept the GPU in use) */
+static struct instance *hz_instances[16];
+static unsigned int hz_instance_count;
+static struct surface *hz_surfaces[32];
+static unsigned int hz_surface_count;
+
+#define HZ_TRACK( array, count, obj ) do { pthread_mutex_lock( &hz_host_memory_lock ); \
+    if ((count) < ARRAY_SIZE(array)) (array)[(count)++] = (obj); pthread_mutex_unlock( &hz_host_memory_lock ); } while (0)
+#define HZ_UNTRACK( array, count, obj ) do { unsigned int hz_i_; pthread_mutex_lock( &hz_host_memory_lock ); \
+    for (hz_i_ = 0; hz_i_ < (count); hz_i_++) if ((array)[hz_i_] == (obj)) { (array)[hz_i_] = (array)[--(count)]; break; } \
+    pthread_mutex_unlock( &hz_host_memory_lock ); } while (0)
+#endif
 
 static inline struct device_memory *device_memory_from_handle( VkDeviceMemory handle )
 {
@@ -202,13 +232,141 @@ struct swapchain
     VkDescriptorSetLayout descriptor_set_layout;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
+#ifdef __horizon__
+    struct vulkan_device *device;
+    struct list hz_entry;
+    ULONGLONG last_present;
+    BOOL stolen;  /* host swapchain destroyed: another one took the native window */
+    BOOL cursor_usable;  /* created with VK_IMAGE_USAGE_TRANSFER_DST_BIT: the pointer can be drawn */
+    struct hz_cursor *cursor;
+    struct vulkan_queue *notice_queue;  /* it presented last here: hz_remote_notice may use this swapchain */
+    VkFormat notice_format;
+#endif
 };
+
+#ifdef __horizon__
+static void hz_cursor_destroy( struct vulkan_device *device, struct hz_cursor *cursor );
+#endif
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
 {
     struct vulkan_swapchain *obj = vulkan_swapchain_from_handle( handle );
     return CONTAINING_RECORD( obj, struct swapchain, obj );
 }
+
+#ifdef __horizon__
+/* steamgrator-switch2: Horizon has one native window and the GPU takes one producer on it, so a second
+ * swapchain (any window, any device) fails with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR. LeyLine plays its
+ * movies through the VMR9 default presenter, which presents with its own D3D9 device on the game window
+ * (boots 87-88: every frame failed, the movie was black). The game stops presenting while its movie plays
+ * (boot 99: idle 3.7 s when the movie's swapchain came). A new swapchain takes the window from one that
+ * has not presented for HZ_STEAL_IDLE_MS: its host
+ * swapchain is destroyed and its acquire/present return VK_ERROR_OUT_OF_DATE_KHR, so its owner recreates
+ * it, and gets the window back once the other one goes idle or away. All host uses of a swapchain on
+ * Horizon (create, acquire, present, destroy, steal) run under hz_swapchain_lock. */
+#define HZ_STEAL_IDLE_MS 250
+static pthread_mutex_t hz_swapchain_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct list hz_swapchains = LIST_INIT( hz_swapchains );
+
+/* horizon/src/horizon_remote.c, a game whose files are on the PC: while the PC is away nobody gives work to the
+ * GPU (enter waits) and its thread shows a notice over the game's last picture (hz_remote_notice) */
+extern int horizon_remote_active(void);
+extern int horizon_remote_gpu_enter(void);
+extern void horizon_remote_gpu_leave( int entered );
+extern void horizon_remote_set_notice( int (*draw)( const uint32_t *px, int w, int h ) );
+static int hz_remote_notice( const uint32_t *px, int w, int h );
+
+static ULONGLONG hz_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000;
+}
+
+/* hz_swapchain_lock held */
+static BOOL hz_steal_window(void)
+{
+    ULONGLONG now = hz_now_ms();
+    struct swapchain *holder;
+    BOOL stolen = FALSE;
+
+    LIST_FOR_EACH_ENTRY( holder, &hz_swapchains, struct swapchain, hz_entry )
+    {
+        if (holder->stolen) continue;
+        if (holder->fshack_dpi || now - holder->last_present < HZ_STEAL_IDLE_MS)
+        {
+            static ULONGLONG last_told;
+            if (now - last_told > 2000)
+            {
+                last_told = now;
+                ERR( "native window kept by swapchain %p (idle %llu ms, fshack %u)\n", holder,
+                     (unsigned long long)(now - holder->last_present), holder->fshack_dpi );
+            }
+            return FALSE;
+        }
+    }
+    LIST_FOR_EACH_ENTRY( holder, &hz_swapchains, struct swapchain, hz_entry )
+    {
+        if (holder->stolen) continue;
+        ERR( "swapchain %p (hwnd %p) idle %llu ms: native window taken from it\n", holder,
+             holder->surface->hwnd, (unsigned long long)(now - holder->last_present) );
+        holder->device->p_vkDestroySwapchainKHR( holder->device->host.device, holder->obj.host.swapchain, NULL );
+        holder->stolen = TRUE;
+        stolen = TRUE;
+    }
+    return stolen;
+}
+
+/* At exit, before the arena goes and before libounce retires the GPU: let every device finish its work
+ * (boot 118: one submission still in flight), then the swapchains (boot 116: the game's last one still had
+ * the native window), the host-pointer imports, and the devices themselves. Child objects the game never
+ * destroyed go with the device. */
+void horizon_vulkan_release_host_memory(void)
+{
+    struct device_memory *memory, *next;
+    struct swapchain *swapchain;
+    unsigned int n = 0, chains = 0, i;
+
+    for (i = 0; i < hz_device_count; i++)
+    {
+        VkResult res = hz_devices[i]->p_vkDeviceWaitIdle( hz_devices[i]->host.device );
+        ERR( "exit: device %p idle: %d\n", hz_devices[i], res );
+    }
+
+    if (pthread_mutex_trylock( &hz_swapchain_lock )) ERR( "swapchain lock held; going on without it\n" );
+    else pthread_mutex_unlock( &hz_swapchain_lock ); /* nobody else runs Vulkan any more */
+    LIST_FOR_EACH_ENTRY( swapchain, &hz_swapchains, struct swapchain, hz_entry )
+    {
+        if (swapchain->stolen) continue;
+        swapchain->device->p_vkDestroySwapchainKHR( swapchain->device->host.device, swapchain->obj.host.swapchain, NULL );
+        swapchain->stolen = TRUE;
+        chains++;
+    }
+    if (pthread_mutex_trylock( &hz_host_memory_lock )) ERR( "list lock held; going on without it\n" );
+    else pthread_mutex_unlock( &hz_host_memory_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( memory, next, &hz_host_memory, struct device_memory, hz_entry )
+    {
+        struct vulkan_device *device = memory->hz_device;
+        device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
+        list_remove( &memory->hz_entry );
+        memory->hz_device = NULL;
+        n++;
+    }
+    for (i = 0; i < hz_device_count; i++)
+        hz_devices[i]->p_vkDestroyDevice( hz_devices[i]->host.device, NULL );
+    for (i = 0; i < hz_surface_count; i++)
+    {
+        struct vulkan_instance *instance = hz_surfaces[i]->obj.instance;
+        instance->p_vkDestroySurfaceKHR( instance->host.instance, hz_surfaces[i]->obj.host.surface, NULL );
+    }
+    for (i = 0; i < hz_instance_count; i++)
+        hz_instances[i]->obj.p_vkDestroyInstance( hz_instances[i]->obj.host.instance, NULL );
+    ERR( "exit: destroyed %u swapchains, freed %u host-pointer allocations, destroyed %u devices, %u surfaces, "
+         "%u instances\n", chains, n, hz_device_count, hz_surface_count, hz_instance_count );
+    hz_device_count = hz_surface_count = hz_instance_count = 0;
+}
+#endif
 
 struct d3d12_fence_timeline
 {
@@ -340,6 +498,33 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
             alloc_info->memoryTypeIndex = i;
             break;
         }
+#ifdef __horizon__
+        /* OunceVK's host-pointer types don't carry every flag DXVK asks for (boot 69: none matched and the
+         * mapping landed above 4 GiB). Boot 70: the only host-pointer type is DEVICE_LOCAL|HOST_VISIBLE|
+         * HOST_CACHED (0xb), not COHERENT, while DXVK wants VISIBLE|COHERENT. Without a 32-bit mapping
+         * DXVK can't start at all, so take host-visible and see whether the GPU reads what the CPU wrote. */
+        if (i == physical_device->memory_properties.memoryTypeCount)
+        {
+            static int told;
+            mask = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            if (!told++) FIXME( "host pointer memory: accepting a type without all of %#x\n", mem_flags );
+            for (i = 0; i < physical_device->memory_properties.memoryTypeCount; i++)
+            {
+                if (!(props.memoryTypeBits & (1u << i))) continue;
+                if ((physical_device->memory_properties.memoryTypes[i].propertyFlags & mask) != mask) continue;
+                alloc_info->memoryTypeIndex = i;
+                break;
+            }
+        }
+        if (i == physical_device->memory_properties.memoryTypeCount)
+        {
+            UINT j;
+            for (j = 0; j < physical_device->memory_properties.memoryTypeCount; j++)
+                FIXME( "type %u flags %#x%s\n", j, physical_device->memory_properties.memoryTypes[j].propertyFlags,
+                       (props.memoryTypeBits & (1u << j)) ? " (host pointer ok)" : "" );
+            FIXME( "wanted flags %#x (type %u)\n", mem_flags, alloc_info->memoryTypeIndex );
+        }
+#endif
         if (i == physical_device->memory_properties.memoryTypeCount)
         {
             FIXME( "Not found compatible memory type\n" );
@@ -1013,6 +1198,11 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
 #define USE_VK_EXT(x) if (instance->obj.extensions.has_ ## x) extensions[count++] = #x;
     ALL_VK_INSTANCE_EXTS
 #undef USE_VK_EXT
+#ifdef __horizon__
+    /* the Horizon display driver makes VK_NN_vi_surface surfaces (horizon/drv/horizon_drv.c), an
+     * extension Wine's list does not have: it maps win32_surface to KHR_surface, this adds the rest */
+    if (instance->obj.extensions.has_VK_KHR_surface) extensions[count++] = "VK_NN_vi_surface";
+#endif
 
     TRACE( "Enabling %u host instance extensions\n", count );
     for (const char **extension = extensions, **end = extension + count; extension < end; extension++)
@@ -1075,7 +1265,16 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
             physical_device->map_placed_align = map_placed_props.minPlacedMemoryMapAlignment;
             TRACE( "Using placed map with alignment %u\n", physical_device->map_placed_align );
         }
+#ifdef __horizon__
+        else WARN( "map_memory_placed listed but memoryMapPlaced %u memoryUnmapReserve %u\n",
+                   map_placed_feature.memoryMapPlaced, map_placed_feature.memoryUnmapReserve );
+#endif
     }
+#ifdef __horizon__
+    else if (zero_bits)
+        WARN( "no placed map: VK_EXT_map_memory_placed %u VK_KHR_map_memory2 %u\n",
+              physical_device->extensions.has_VK_EXT_map_memory_placed, physical_device->extensions.has_VK_KHR_map_memory2 );
+#endif
 
     if (zero_bits && physical_device->extensions.has_VK_EXT_external_memory_host && !physical_device->map_placed_align)
     {
@@ -1235,6 +1434,9 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
         vulkan_instance_insert_object( &instance->obj, &physical_device->obj );
     }
     vulkan_instance_insert_object( &instance->obj, &instance->obj.obj );
+#ifdef __horizon__
+    HZ_TRACK( hz_instances, hz_instance_count, instance );
+#endif
 
 failed:
     if (res)
@@ -1254,6 +1456,9 @@ static void win32u_vkDestroyInstance( VkInstance client_instance, const VkAlloca
     struct instance *instance = instance_from_handle( client_instance );
 
     if (!instance) return;
+#ifdef __horizon__
+    HZ_UNTRACK( hz_instances, hz_instance_count, instance );
+#endif
 
     instance->obj.p_vkDestroyInstance( instance->obj.host.instance, NULL /* allocator */ );
     for (int i = 0; i < instance->obj.physical_device_count; i++)
@@ -1340,7 +1545,9 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
     }
     else if (physical_device->external_memory_align)
     {
-        device->extensions.has_VK_KHR_external_memory = 1;
+        /* core since 1.1: a driver may not list the KHR name (OunceVK doesn't), and asking for an
+         * unlisted name fails vkCreateDevice with VK_ERROR_EXTENSION_NOT_PRESENT (32-bit DXVK, boot 66) */
+        device->extensions.has_VK_KHR_external_memory = physical_device->extensions.has_VK_KHR_external_memory;
         device->extensions.has_VK_EXT_external_memory_host = 1;
     }
 
@@ -1487,6 +1694,12 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device, &props_count, device->queue_props );
 
     TRACE( "Created device %p, host_device %p.\n", device, device->host.device );
+#ifdef __horizon__
+    pthread_mutex_lock( &hz_host_memory_lock );
+    if (hz_device_count < ARRAY_SIZE(hz_devices)) hz_devices[hz_device_count++] = device;
+    horizon_remote_set_notice( hz_remote_notice );
+    pthread_mutex_unlock( &hz_host_memory_lock );
+#endif
     for (struct vulkan_queue *queue = device->queues; queue < device->queues + device->queue_count; queue++)
         instance->p_insert_object( instance, &queue->obj );
     instance->p_insert_object( instance, &device->obj );
@@ -1509,6 +1722,12 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
     unsigned int i;
 
     if (!device) return;
+#ifdef __horizon__
+    pthread_mutex_lock( &hz_host_memory_lock );
+    for (i = 0; i < hz_device_count; i++)
+        if (hz_devices[i] == device) { hz_devices[i] = hz_devices[--hz_device_count]; break; }
+    pthread_mutex_unlock( &hz_host_memory_lock );
+#endif
 
     if (device->signaller_thread)
     {
@@ -1595,6 +1814,9 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     uint32_t mem_flags;
     void *mapping = NULL;
     VkResult res;
+#ifdef __horizon__
+    BOOL hz_import;
+#endif
 
     for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
     {
@@ -1637,6 +1859,14 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
         (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info )))
         return res;
+#ifdef __horizon__
+    {
+        const VkBaseInStructure *in;
+        hz_import = !!pointer_info;
+        for (in = alloc_info->pNext; in; in = in->pNext)
+            if (in == (const VkBaseInStructure *)&host_pointer_info) hz_import = TRUE;
+    }
+#endif
 
     if (!(memory = calloc( 1, sizeof(*memory) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -1729,6 +1959,15 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     memory->size = alloc_info->allocationSize;
     memory->vm_map = mapping;
     instance->p_insert_object( instance, &memory->obj.obj );
+#ifdef __horizon__
+    if (hz_import)
+    {
+        pthread_mutex_lock( &hz_host_memory_lock );
+        memory->hz_device = device;
+        list_add_tail( &hz_host_memory, &memory->hz_entry );
+        pthread_mutex_unlock( &hz_host_memory_lock );
+    }
+#endif
 
     *ret = memory->obj.client.device_memory;
     return VK_SUCCESS;
@@ -1753,6 +1992,15 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
 
     if (!client_memory) return;
     memory = device_memory_from_handle( client_memory );
+#ifdef __horizon__
+    if (memory->hz_device)
+    {
+        pthread_mutex_lock( &hz_host_memory_lock );
+        list_remove( &memory->hz_entry );
+        memory->hz_device = NULL;
+        pthread_mutex_unlock( &hz_host_memory_lock );
+    }
+#endif
 
     if (memory->vm_map && !physical_device->external_memory_align)
     {
@@ -2263,6 +2511,9 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
     vulkan_object_init( &surface->obj.obj, host_surface );
     surface->obj.instance = instance;
     instance->p_insert_object( instance, &surface->obj.obj );
+#ifdef __horizon__
+    HZ_TRACK( hz_surfaces, hz_surface_count, surface );
+#endif
 
     if (dummy) NtUserDestroyWindow( dummy );
 
@@ -2277,6 +2528,9 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
     struct surface *surface = surface_from_handle( client_surface );
 
     if (!surface) return;
+#ifdef __horizon__
+    HZ_UNTRACK( hz_surfaces, hz_surface_count, surface );
+#endif
 
     TRACE( "instance %p, handle 0x%s, allocator %p\n", instance, wine_dbgstr_longlong( client_surface ), allocator );
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
@@ -3128,7 +3382,37 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
                    create_info_host.imageFormat );
     }
 
+#ifdef __horizon__
+    /* the pointer is copied into the images (hz_draw_cursor) */
+    if (!swapchain->fshack_dpi && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+    {
+        create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        swapchain->cursor_usable = TRUE;
+    }
+    if (horizon_remote_active() && swapchain->fshack_dpi && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    pthread_mutex_lock( &hz_swapchain_lock );
+    if (old_swapchain && old_swapchain->stolen) create_info_host.oldSwapchain = VK_NULL_HANDLE;
+    res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
+    if (res == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && !swapchain->fshack_dpi && hz_steal_window())
+    {
+        if (old_swapchain && old_swapchain->stolen) create_info_host.oldSwapchain = VK_NULL_HANDLE;
+        res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
+        ERR( "hwnd %p: swapchain after taking the native window: %d\n", surface->hwnd, res );
+    }
+    if (!res)
+    {
+        swapchain->device = device;
+        swapchain->last_present = hz_now_ms();
+        if (create_info_host.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) swapchain->notice_format = create_info_host.imageFormat;
+        if (!swapchain->fshack_dpi) swapchain->host_extents = create_info_host.imageExtent;
+        list_add_tail( &hz_swapchains, &swapchain->hz_entry );
+    }
+    pthread_mutex_unlock( &hz_swapchain_lock );
+    if (res)
+#else
     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
+#endif
     {
         free( swapchain );
         return res;
@@ -3197,11 +3481,37 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
         free( swapchain->fs_hack_images );
     }
 
+#ifdef __horizon__
+    pthread_mutex_lock( &hz_swapchain_lock );
+    hz_cursor_destroy( device, swapchain->cursor );
+    swapchain->cursor = NULL;
+    if (swapchain->device) list_remove( &swapchain->hz_entry );
+    if (!swapchain->stolen)
+        device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+    pthread_mutex_unlock( &hz_swapchain_lock );
+#else
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+#endif
     instance->p_remove_object( instance, &swapchain->obj.obj );
 
     free( swapchain );
 }
+
+#ifdef __horizon__
+/* The host swapchain is the whole screen, so the driver reports any other extent as suboptimal, from
+ * acquire as well as present: with a 1280x705 client area DXVK recreated its swapchain every frame and
+ * the screen flickered (LeyLine boots 76-77). Matching the client rect is the best a swapchain can do. */
+static VkResult horizon_mask_suboptimal( VkResult res, struct swapchain *swapchain, struct surface *surface )
+{
+    RECT client_rect;
+
+    if (res == VK_SUBOPTIMAL_KHR &&
+        get_surface_rect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) ) &&
+        extents_equals( &swapchain->extents, &client_rect ))
+        return VK_SUCCESS;
+    return res;
+}
+#endif
 
 static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
                                                uint32_t *image_index )
@@ -3214,11 +3524,24 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
     struct surface *surface = swapchain->surface;
     RECT client_rect;
     VkResult res;
+#ifdef __horizon__
+    int entered;
+#endif
 
     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
     acquire_info_host.fence = fence ? fence->host.fence : 0;
+#ifdef __horizon__
+    entered = horizon_remote_gpu_enter();
+    pthread_mutex_lock( &hz_swapchain_lock );
+    if (swapchain->stolen) res = VK_ERROR_OUT_OF_DATE_KHR;
+    else res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
+    pthread_mutex_unlock( &hz_swapchain_lock );
+    horizon_remote_gpu_leave( entered );
+    res = horizon_mask_suboptimal( res, swapchain, surface );
+#else
     res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
+#endif
 
     if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
     {
@@ -3248,9 +3571,20 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     RECT client_rect;
     VkResult res;
 
+#ifdef __horizon__
+    int entered = horizon_remote_gpu_enter();
+    pthread_mutex_lock( &hz_swapchain_lock );
+    if (swapchain->stolen) res = VK_ERROR_OUT_OF_DATE_KHR;
+    else
+#endif
     res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
                                               semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
                                               image_index );
+#ifdef __horizon__
+    pthread_mutex_unlock( &hz_swapchain_lock );
+    horizon_remote_gpu_leave( entered );
+    res = horizon_mask_suboptimal( res, swapchain, surface );
+#endif
 
     if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
     {
@@ -3283,6 +3617,9 @@ static VkResult win32u_vkGetSwapchainImagesKHR( VkDevice client_device, VkSwapch
         return *count == swapchain->n_images ? VK_SUCCESS : VK_INCOMPLETE;
     }
 
+#ifdef __horizon__
+    if (swapchain->stolen) return VK_ERROR_OUT_OF_DATE_KHR;
+#endif
     return device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, count, images );
 }
 
@@ -3436,7 +3773,385 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
     return VK_SUCCESS;
 }
 
-static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+#ifdef __horizon__
+/* steamgrator-switch2: the pointer over a Vulkan game. Wine leaves the cursor to the window system; on
+ * Horizon the screen has one layer, the game's (a second one is refused, boot 70), so the software
+ * arrow of horizon_video.c showed only over GDI windows and a Vulkan game had no visible pointer (boot
+ * 105, the Joy-Con mouse moved an invisible cursor). Like a hardware cursor plane, the arrow's opaque
+ * pixels are copied into the swapchain image after the game's rendering and before the present: one
+ * transfer submit that waits on the present's semaphores and signals its own, which the present waits. */
+extern int horizon_video_cursor( int *x, int *y, int *w, int *h, const uint32_t **pixels );
+
+#define HZ_CURSOR_IMAGES 16
+struct hz_cursor
+{
+    uint32_t family;
+    VkCommandPool pool;
+    uint32_t image_count;
+    VkImage images[HZ_CURSOR_IMAGES];
+    VkCommandBuffer cmds[HZ_CURSOR_IMAGES];
+    VkFence fences[HZ_CURSOR_IMAGES];
+    VkSemaphore sems[HZ_CURSOR_IMAGES];
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+};
+
+/* a host-visible, coherent transfer source of size bytes */
+static BOOL hz_host_buffer( struct vulkan_device *device, VkDeviceSize size, VkBuffer *buffer, VkDeviceMemory *memory )
+{
+    const VkPhysicalDeviceMemoryProperties *props = &device->physical_device->memory_properties;
+    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkMemoryAllocateInfo mem_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkDevice dev = device->host.device;
+    VkMemoryRequirements reqs;
+    uint32_t type;
+
+    buffer_info.size = size;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (device->p_vkCreateBuffer( dev, &buffer_info, NULL, buffer )) return FALSE;
+    device->p_vkGetBufferMemoryRequirements( dev, *buffer, &reqs );
+    for (type = 0; type < props->memoryTypeCount; type++)
+        if ((reqs.memoryTypeBits & (1u << type)) &&
+            (props->memoryTypes[type].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            break;
+    if (type == props->memoryTypeCount) return FALSE;
+    mem_info.allocationSize = reqs.size;
+    mem_info.memoryTypeIndex = type;
+    if (device->p_vkAllocateMemory( dev, &mem_info, NULL, memory )) return FALSE;
+    return !device->p_vkBindBufferMemory( dev, *buffer, *memory, 0 );
+}
+
+static void hz_cursor_destroy( struct vulkan_device *device, struct hz_cursor *cursor )
+{
+    VkDevice dev = device->host.device;
+
+    if (!cursor) return;
+    for (uint32_t i = 0; i < HZ_CURSOR_IMAGES; i++)
+    {
+        if (cursor->fences[i])
+        {
+            device->p_vkWaitForFences( dev, 1, &cursor->fences[i], VK_TRUE, 1000000000ull );
+            device->p_vkDestroyFence( dev, cursor->fences[i], NULL );
+        }
+        if (cursor->sems[i]) device->p_vkDestroySemaphore( dev, cursor->sems[i], NULL );
+    }
+    if (cursor->pool) device->p_vkDestroyCommandPool( dev, cursor->pool, NULL );
+    if (cursor->buffer) device->p_vkDestroyBuffer( dev, cursor->buffer, NULL );
+    if (cursor->memory) device->p_vkFreeMemory( dev, cursor->memory, NULL );
+    free( cursor );
+}
+
+static struct hz_cursor *hz_cursor_create( struct vulkan_device *device, struct swapchain *swapchain, uint32_t family,
+                                           const uint32_t *pixels, int w, int h )
+{
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandBufferAllocateInfo alloc_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+    VkSemaphoreCreateInfo sem_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkDevice dev = device->host.device;
+    struct hz_cursor *cursor;
+    uint32_t i;
+    void *map;
+
+    if (!(cursor = calloc( 1, sizeof(*cursor) ))) return NULL;
+    cursor->family = family;
+    cursor->image_count = HZ_CURSOR_IMAGES;
+    if (device->p_vkGetSwapchainImagesKHR( dev, swapchain->obj.host.swapchain, &cursor->image_count, cursor->images ) < 0)
+        goto failed;
+
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_info.queueFamilyIndex = family;
+    if (device->p_vkCreateCommandPool( dev, &pool_info, NULL, &cursor->pool )) goto failed;
+    alloc_info.commandPool = cursor->pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = cursor->image_count;
+    if (device->p_vkAllocateCommandBuffers( dev, &alloc_info, cursor->cmds )) goto failed;
+    for (i = 0; i < cursor->image_count; i++)
+    {
+        if (device->p_vkCreateFence( dev, &fence_info, NULL, &cursor->fences[i] )) goto failed;
+        if (device->p_vkCreateSemaphore( dev, &sem_info, NULL, &cursor->sems[i] )) goto failed;
+    }
+
+    if (!hz_host_buffer( device, (VkDeviceSize)w * h * 4, &cursor->buffer, &cursor->memory )) goto failed;
+    if (device->p_vkMapMemory( dev, cursor->memory, 0, VK_WHOLE_SIZE, 0, &map )) goto failed;
+    memcpy( map, pixels, (size_t)w * h * 4 );
+    device->p_vkUnmapMemory( dev, cursor->memory );
+    ERR( "swapchain %p: pointer drawn into its %u images\n", swapchain, cursor->image_count );
+    return cursor;
+
+failed:
+    ERR( "swapchain %p: can't draw the pointer into it\n", swapchain );
+    hz_cursor_destroy( device, cursor );
+    return NULL;
+}
+
+/* before the present (semaphores already host ones); takes hz_swapchain_lock */
+static void hz_draw_cursor( struct vulkan_queue *queue, struct swapchain *swapchain, VkPresentInfoKHR *present_info,
+                            struct mempool *pool )
+{
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    struct vulkan_device *device = queue->device;
+    VkBufferImageCopy regions[64];
+    uint32_t index = present_info->pImageIndices[0], count = 0;
+    int x, y, w, h, row, col, width, height;
+    VkPipelineStageFlags *stages;
+    const uint32_t *pixels;
+    struct hz_cursor *cursor;
+    VkCommandBuffer cmd;
+
+    if (!swapchain->cursor_usable) return;
+    if (!horizon_video_cursor( &x, &y, &w, &h, &pixels )) return;
+    width = swapchain->extents.width;
+    height = swapchain->extents.height;
+    /* the pointer is in screen pixels (1280x720); the swapchain may be another size */
+    x = x * width / 1280;
+    y = y * height / 720;
+
+    pthread_mutex_lock( &hz_swapchain_lock );
+    if (swapchain->stolen) goto done;
+    if (swapchain->cursor && swapchain->cursor->family != queue->info.queueFamilyIndex)
+    {
+        hz_cursor_destroy( device, swapchain->cursor );
+        swapchain->cursor = NULL;
+    }
+    if (!swapchain->cursor &&
+        !(swapchain->cursor = hz_cursor_create( device, swapchain, queue->info.queueFamilyIndex, pixels, w, h )))
+    {
+        swapchain->cursor_usable = FALSE;
+        goto done;
+    }
+    cursor = swapchain->cursor;
+    if (index >= cursor->image_count) goto done;
+
+    for (row = 0; row < h && y + row < height; row++)
+    {
+        for (col = 0; col < w && x + col < width; col++)
+        {
+            int start = col;
+            if (!(pixels[row * w + col] >> 24)) continue;
+            while (col + 1 < w && x + col + 1 < width && (pixels[row * w + col + 1] >> 24)) col++;
+            if (count == ARRAY_SIZE(regions)) break;
+            memset( &regions[count], 0, sizeof(regions[count]) );
+            regions[count].bufferOffset = (VkDeviceSize)(row * w + start) * 4;
+            regions[count].bufferRowLength = w;
+            regions[count].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            regions[count].imageSubresource.layerCount = 1;
+            regions[count].imageOffset.x = x + start;
+            regions[count].imageOffset.y = y + row;
+            regions[count].imageExtent.width = col - start + 1;
+            regions[count].imageExtent.height = 1;
+            regions[count].imageExtent.depth = 1;
+            count++;
+        }
+    }
+    if (!count) goto done;
+
+    /* the image's previous use of this command buffer is done (normally long ago) */
+    if (device->p_vkWaitForFences( device->host.device, 1, &cursor->fences[index], VK_TRUE, 100000000ull )) goto done;
+    device->p_vkResetFences( device->host.device, 1, &cursor->fences[index] );
+
+    cmd = cursor->cmds[index];
+    device->p_vkResetCommandBuffer( cmd, 0 );
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    device->p_vkBeginCommandBuffer( cmd, &begin );
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = cursor->images[index];
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.layerCount = 1;
+    device->p_vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                    0, NULL, 0, NULL, 1, &barrier );
+    device->p_vkCmdCopyBufferToImage( cmd, cursor->buffer, cursor->images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      count, regions );
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = 0;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    device->p_vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                    0, NULL, 0, NULL, 1, &barrier );
+    device->p_vkEndCommandBuffer( cmd );
+
+    if (!(stages = mem_alloc( pool, sizeof(*stages) * max( 1, present_info->waitSemaphoreCount ) ))) goto done;
+    for (uint32_t i = 0; i < present_info->waitSemaphoreCount; i++) stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
+    submit.pWaitSemaphores = present_info->pWaitSemaphores;
+    submit.pWaitDstStageMask = stages;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &cursor->sems[index];
+    if (device->p_vkQueueSubmit( queue->host.queue, 1, &submit, cursor->fences[index] ))
+    {
+        /* nothing was submitted: leave the fence signaled for the next use */
+        VkSubmitInfo empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        device->p_vkQueueSubmit( queue->host.queue, 1, &empty, cursor->fences[index] );
+        goto done;
+    }
+    present_info->waitSemaphoreCount = 1;
+    present_info->pWaitSemaphores = &cursor->sems[index];
+
+done:
+    pthread_mutex_unlock( &hz_swapchain_lock );
+}
+
+/* a pixel of the notice (bytes R,G,B,A) in a swapchain's format */
+static BOOL hz_notice_pixel( VkFormat format, uint32_t in, uint32_t *out )
+{
+    uint32_t r = in & 0xff, g = in >> 8 & 0xff, b = in >> 16 & 0xff;
+
+    switch (format)
+    {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        *out = in;
+        return TRUE;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        *out = 0xff000000u | r << 16 | g << 8 | b;
+        return TRUE;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        *out = 0xc0000000u | (b << 2 | b >> 6) << 20 | (g << 2 | g >> 6) << 10 | (r << 2 | r >> 6);
+        return TRUE;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        *out = 0xc0000000u | (r << 2 | r >> 6) << 20 | (g << 2 | g >> 6) << 10 | (b << 2 | b >> 6);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/* px (w x h) on the screen in the place of the game's picture, through the swapchain that presented last. Called by
+ * horizon_remote.c's thread (not a Wine one: no ERR here) while horizon_remote_gpu_enter holds everybody else. Every
+ * step is waited for, so nothing of it is left when the game goes on. 1: shown */
+static int hz_remote_notice( const uint32_t *px, int w, int h )
+{
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandBufferAllocateInfo alloc_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    uint32_t index = 0, count = HZ_CURSOR_IMAGES, x, y, sw, sh, *map;
+    VkFence acquired = VK_NULL_HANDLE, drawn = VK_NULL_HANDLE;
+    struct swapchain *swapchain = NULL, *it;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImage images[HZ_CURSOR_IMAGES];
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkBufferImageCopy region = {0};
+    struct vulkan_device *device;
+    const char *step = "buffer";
+    VkCommandBuffer cmd;
+    VkResult res = 0;
+    VkDevice dev;
+    int ret = 0;
+
+    pthread_mutex_lock( &hz_swapchain_lock );
+    LIST_FOR_EACH_ENTRY( it, &hz_swapchains, struct swapchain, hz_entry )
+        if (!it->stolen && it->notice_queue && hz_notice_pixel( it->notice_format, 0, &index ) &&
+            (!swapchain || it->last_present > swapchain->last_present)) swapchain = it;
+    if (!swapchain)
+    {
+        pthread_mutex_unlock( &hz_swapchain_lock );
+        return 0;
+    }
+    device = swapchain->device;
+    dev = device->host.device;
+    sw = swapchain->host_extents.width;
+    sh = swapchain->host_extents.height;
+
+    if (!hz_host_buffer( device, (VkDeviceSize)sw * sh * 4, &buffer, &memory )) goto done;
+    if ((res = device->p_vkMapMemory( dev, memory, 0, VK_WHOLE_SIZE, 0, (void **)&map ))) goto done;
+    for (y = 0; y < sh; y++)
+        for (x = 0; x < sw; x++)
+            hz_notice_pixel( swapchain->notice_format, px[y * h / sh * w + x * w / sw], &map[y * sw + x] );
+    device->p_vkUnmapMemory( dev, memory );
+
+    step = "commands";
+    pool_info.queueFamilyIndex = swapchain->notice_queue->info.queueFamilyIndex;
+    if ((res = device->p_vkCreateCommandPool( dev, &pool_info, NULL, &pool ))) goto done;
+    alloc_info.commandPool = pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = 1;
+    if ((res = device->p_vkAllocateCommandBuffers( dev, &alloc_info, &cmd ))) goto done;
+    if ((res = device->p_vkCreateFence( dev, &fence_info, NULL, &acquired ))) goto done;
+    if ((res = device->p_vkCreateFence( dev, &fence_info, NULL, &drawn ))) goto done;
+    if ((res = device->p_vkGetSwapchainImagesKHR( dev, swapchain->obj.host.swapchain, &count, images )) < 0) goto done;
+
+    step = "acquire";
+    res = device->p_vkAcquireNextImageKHR( dev, swapchain->obj.host.swapchain, 500000000ull, VK_NULL_HANDLE, acquired, &index );
+    if (res && res != VK_SUBOPTIMAL_KHR) goto done;
+    if ((res = device->p_vkWaitForFences( dev, 1, &acquired, VK_TRUE, 1000000000ull ))) goto done;
+    if (index >= count) goto done;
+
+    step = "draw";
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    device->p_vkBeginCommandBuffer( cmd, &begin );
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = images[index];
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.layerCount = 1;
+    device->p_vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                    0, NULL, 0, NULL, 1, &barrier );
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = sw;
+    region.imageExtent.height = sh;
+    region.imageExtent.depth = 1;
+    device->p_vkCmdCopyBufferToImage( cmd, buffer, images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = 0;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    device->p_vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                    0, NULL, 0, NULL, 1, &barrier );
+    device->p_vkEndCommandBuffer( cmd );
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    if ((res = device->p_vkQueueSubmit( swapchain->notice_queue->host.queue, 1, &submit, drawn ))) goto done;
+    if ((res = device->p_vkWaitForFences( dev, 1, &drawn, VK_TRUE, 2000000000ull )))
+    {
+        fprintf( stderr, "vulkan notice: the GPU does not answer: %d\n", res );
+        pthread_mutex_unlock( &hz_swapchain_lock );
+        return 1;  /* still in use: nothing can be freed, and no second try */
+    }
+
+    step = "present";
+    present.swapchainCount = 1;
+    present.pSwapchains = &swapchain->obj.host.swapchain;
+    present.pImageIndices = &index;
+    res = device->p_vkQueuePresentKHR( swapchain->notice_queue->host.queue, &present );
+    ret = !res || res == VK_SUBOPTIMAL_KHR;
+
+done:
+    if (ret) fprintf( stderr, "vulkan notice: shown, %ux%u format %d\n", sw, sh, swapchain->notice_format );
+    else fprintf( stderr, "vulkan notice: %s failed: %d\n", step, res );
+    if (acquired) device->p_vkDestroyFence( dev, acquired, NULL );
+    if (drawn) device->p_vkDestroyFence( dev, drawn, NULL );
+    if (pool) device->p_vkDestroyCommandPool( dev, pool, NULL );
+    if (buffer) device->p_vkDestroyBuffer( dev, buffer, NULL );
+    if (memory) device->p_vkFreeMemory( dev, memory, NULL );
+    pthread_mutex_unlock( &hz_swapchain_lock );
+    return ret;
+}
+#endif
+
+static VkResult queue_present( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -3527,8 +4242,40 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         present_info->pWaitSemaphores = &blit_sema;
     }
 
+#ifdef __horizon__
+    if (!blit_count && present_info->swapchainCount == 1)
+        hz_draw_cursor( queue, swapchain_from_handle( client_swapchains[0] ), present_info, &pool );
+#endif
     pthread_mutex_lock( &lock );
+#ifdef __horizon__
+    pthread_mutex_lock( &hz_swapchain_lock );
+    res = VK_SUCCESS;
+    for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+        if (swapchain_from_handle( client_swapchains[i] )->stolen) res = VK_ERROR_OUT_OF_DATE_KHR;
+    if (res)
+    {
+        /* its window was taken: nothing to present to, the owner recreates the swapchain */
+        if (present_info->pResults)
+            for (uint32_t i = 0; i < present_info->swapchainCount; i++) present_info->pResults[i] = res;
+        pthread_mutex_unlock( &hz_swapchain_lock );
+        pthread_mutex_unlock( &lock );
+        present_info->pSwapchains = client_swapchains;
+        goto failed;
+    }
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+    {
+        ULONGLONG now = hz_now_ms();
+        for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+        {
+            struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+            swapchain->last_present = now;
+            swapchain->notice_queue = queue;
+        }
+    }
+    pthread_mutex_unlock( &hz_swapchain_lock );
+#else
+    res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+#endif
     pthread_mutex_unlock( &lock );
 
     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
@@ -3547,6 +4294,21 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
             if (present_info->pResults) present_info->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
             if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
         }
+#ifdef __horizon__
+        /* The host swapchain presents to the whole screen (one native window), so the driver calls
+         * any extent other than the screen's suboptimal: a 1280x705 client area (a window with a
+         * caption) made DXVK recreate its swapchain on every frame and the screen flicker black
+         * (LeyLine boot 76). When the swapchain matches the client rect there is nothing better to
+         * recreate it with; a size change is still caught below. */
+        else if (swapchain_res == VK_SUBOPTIMAL_KHR && extents_equals( &swapchain->extents, &client_rect ))
+        {
+            static int once;
+            if (!once++) WARN( "host suboptimal for a %ux%u client area: ignored\n",
+                               swapchain->extents.width, swapchain->extents.height );
+            if (present_info->pResults) present_info->pResults[i] = VK_SUCCESS;
+            if (res == VK_SUBOPTIMAL_KHR) res = VK_SUCCESS;
+        }
+#endif
         else if (swapchain_res)
             WARN( "Present returned status %d for swapchain %p\n", swapchain_res, swapchain );
         else if (!extents_equals( &swapchain->extents, &client_rect ))
@@ -3582,6 +4344,18 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
 failed:
     mem_free( &pool );
     return res;
+}
+
+static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+{
+#ifdef __horizon__
+    int entered = horizon_remote_gpu_enter();
+    VkResult res = queue_present( client_queue, client_present_info );
+    horizon_remote_gpu_leave( entered );
+    return res;
+#else
+    return queue_present( client_queue, client_present_info );
+#endif
 }
 
 static LARGE_INTEGER *get_nt_timeout( LARGE_INTEGER *time, DWORD timeout )
@@ -3690,7 +4464,7 @@ failed:
     return VK_ERROR_UNKNOWN;
 }
 
-static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, const VkSubmitInfo *submits, VkFence client_fence )
+static VkResult queue_submit1( VkQueue client_queue, uint32_t count, const VkSubmitInfo *submits, VkFence client_fence )
 {
     struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
     struct vulkan_queue *queue = vulkan_queue_from_handle( client_queue );
@@ -3883,6 +4657,18 @@ failed:
     return res;
 }
 
+static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, const VkSubmitInfo *submits, VkFence client_fence )
+{
+#ifdef __horizon__
+    int entered = horizon_remote_gpu_enter();
+    VkResult res = queue_submit1( client_queue, count, submits, client_fence );
+    horizon_remote_gpu_leave( entered );
+    return res;
+#else
+    return queue_submit1( client_queue, count, submits, client_fence );
+#endif
+}
+
 static VkResult queue_submit( struct vulkan_queue *queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence client_fence, PFN_vkQueueSubmit2 p_vkQueueSubmit2 )
 {
     struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
@@ -3948,7 +4734,15 @@ static VkResult queue_submit( struct vulkan_queue *queue, uint32_t count, const 
         }
     }
 
+#ifdef __horizon__
+    {
+        int entered = horizon_remote_gpu_enter();
+        res = p_vkQueueSubmit2( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
+        horizon_remote_gpu_leave( entered );
+    }
+#else
     res = p_vkQueueSubmit2( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
+#endif
 
 failed:
     mem_free( &pool );

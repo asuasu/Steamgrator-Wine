@@ -56,7 +56,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, PVOID pvReserved)
             init_empty_store();
             crypt_oid_init();
             if (__wine_init_unix_call())
-                return FALSE;
+                WARN( "no unix side: no system root store, no PFX import\n" );
             CRYPT32_CALL( process_attach, NULL );
             break;
         case DLL_PROCESS_DETACH:

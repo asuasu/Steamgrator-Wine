@@ -30,6 +30,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __horizon__
+#include <malloc.h>
+#endif
 #include <stdlib.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -332,6 +335,41 @@ static BOOL increase_try_map_step = TRUE;
 ULONG_PTR user_space_wow_limit = 0;
 struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
 
+#ifdef __horizon__
+/* Horizon address space (horizon/README.md, "virtual.c"). One process, no preloader, no fault ever
+ * delivered. The Windows address space is:
+ *  - the hzposix arena (hz_mmap_arena: a fixed mapping at HZ_ARENA_LOW_BASE, 0x200000000), minus
+ *    a slice at its bottom left to plain hz_mmap(NULL) users (Wine's own tables, the wineserver
+ *    thread, the unix libs). Wine reserves the rest PROT_NONE so nobody else can take it;
+ *  - a "low" area below 2 GiB (hz_map_fixed) for allocations limited to 2/4 GiB (TEBs);
+ *  - fixed regions made on demand by hzposix for explicit addresses outside both (MAP_FIXED
+ *    outside the arena = hz_map_fixed): KUSER_SHARED_DATA at 0x7ffe0000, an .exe at its
+ *    preferred base (0x140000000). hzposix allows HZ_FIXED_MAX of these, so relocatable DLLs
+ *    are not given one (see map_image_view).
+ * Everything stays below HZ_GUEST_VA_LIMIT (2^36), which FEX's tables assume, except:
+ *  - the hzposix lazy region (hz_mmap_lazy), when there is one: 32 GB of the kernel's alias region whose
+ *    pages have memory only while committed (svcMapPhysicalMemory). Windows allocations go there first,
+ *    so what a game only reserves costs nothing and the arena does not fragment (DS3, boot 1217n: out of
+ *    memory with 660 MiB free in gaps of 4 MiB). Above 2^36: FEX's lookup cache masks guest addresses
+ *    (aliases only miss, fex/patches/0008). */
+#define HORIZON_HOST_MMAP_MAX  ((size_t)256 << 20)  /* arena slice left to hz_mmap(NULL) */
+#define HORIZON_LOW_AREA_SIZE  ((size_t)128 << 20)  /* low area (below 2 GiB) */
+#define HORIZON_USD_SIZE       0x10000              /* 0x7ffe0000-0x7fff0000 */
+#define HORIZON_EC_MAP_LIMIT   ((UINT_PTR)1 << 39)  /* the ASLR region ends at 2^39: FEX's JIT
+                                                       aliases (kaiHEN) may be anywhere in it */
+extern void *horizon_user_shared_data(void);        /* horizon/src/horizon_server.c */
+extern UINT_PTR horizon_skip_kernel_regions( UINT_PTR addr, size_t size );  /* nro_main.c */
+static void *horizon_arena_start;                   /* start of Wine's part of the arena */
+static void *horizon_arena_end;                     /* its end */
+static void *horizon_lazy_start, *horizon_lazy_end; /* the lazy region, NULL if none */
+/* WoW64: area above 4 GiB for the 64-bit side. Boot 86: 1 GiB filled up before the menu (FEX's per-thread
+ * lookup caches, call-return stacks and rpmalloc spans, all backed), the rest spilled into the 32-bit arena
+ * and fragmented it, while the heap still had 5.4 GiB free. The larger sizes first. */
+static const size_t horizon_wow64_high_sizes[] = { (size_t)3 << 30, (size_t)2 << 30, (size_t)1 << 30 };
+static UINT_PTR horizon_wow64_high_start, horizon_wow64_high_end;  /* it, 0 if none */
+static BOOL horizon_wow64_arena;  /* the arena is below 4 GiB: the 32-bit program's (WoW64) */
+#endif
+
 /* TEB allocation blocks */
 static void *teb_block;
 static void **next_free_teb;
@@ -545,6 +583,35 @@ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, UL
         if (!(size -= next_addr - addr)) break;
         addr = next_addr;
     }
+}
+#elif defined(__horizon__)
+/* Zero-fault: pages are never write-protected to watch them (a write would kill the process).
+ * The "kernel" write-watch path keeps the host protection writable; every committed page of a
+ * write-watched range is reported dirty and a reset does nothing. Correct, only slower for the
+ * GC that asks (it rescans more). */
+static BYTE get_page_vprot( const void *addr );
+
+static void kernel_writewatch_init(void)
+{
+    use_kernel_writewatch = 1;
+}
+
+static void kernel_writewatch_reset( void *start, SIZE_T len )
+{
+}
+
+static void kernel_writewatch_register_range( struct file_view *view, void *base, size_t size )
+{
+}
+
+static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
+{
+    SIZE_T buffer_len = *count;
+    char *addr = base, *end = (char *)base + size;
+
+    *count = 0;
+    for (; addr < end && *count < buffer_len; addr += page_size)
+        if (get_page_vprot( addr ) & VPROT_COMMITTED) buffer[(*count)++] = addr;
 }
 #else
 static void kernel_writewatch_init(void)
@@ -832,6 +899,84 @@ static void reserve_area( void *addr, void *end )
 }
 
 
+#ifdef __horizon__
+/* see "Horizon address space" at the top */
+static void mmap_init( const struct preload_info *preload_info )
+{
+    static const UINT_PTR low_candidates[] = { 0x10000000, 0x20000000, 0x30000000, 0x40000000,
+                                               0x50000000, 0x60000000 };
+    void *arena;
+    size_t arena_size, arena_size_lazy, host;
+    unsigned int i;
+
+    hz_mmap_arena( &arena, &arena_size );
+    /* a WoW64 process (i386 main exe) gets its whole arena below 2 GiB from nro_main.c: everything
+     * limited to 2/4 GiB is served from it, no separate low area */
+    if ((UINT_PTR)arena + arena_size <= 0x80000000) i = 0;
+    /* below 2 GiB: the stack region sometimes lands there, so try several places */
+    else for (i = 0; i < ARRAY_SIZE(low_candidates); i++)
+    {
+        void *low = (void *)low_candidates[i];
+        if (hz_map_fixed( low, HORIZON_LOW_AREA_SIZE, PROT_NONE ) != low) continue;
+        mmap_add_reserved_area( low, HORIZON_LOW_AREA_SIZE );
+        TRACE( "low area %p-%p\n", low, (char *)low + HORIZON_LOW_AREA_SIZE );
+        break;
+    }
+    if (i == ARRAY_SIZE(low_candidates))
+        ERR( "no low area below 2 GiB (errno %d): allocations limited to 2/4 GiB will fail\n", errno );
+    if (!hz_mmap_arena_fixed() || (UINT_PTR)arena + arena_size > HZ_GUEST_VA_LIMIT)
+        ERR( "guest arena %p-%p is not below %p: FEX cannot run x64 code here\n",
+             arena, (char *)arena + arena_size, (void *)HZ_GUEST_VA_LIMIT );
+    /* WoW64: the arena is below 2 GiB, but the 64-bit side wants memory above 4 GiB (kernel and
+     * 64-bit thread stacks, init_thread_stack: limit_low = 4 GiB; boot 46 crashed on a NULL kernel
+     * stack). Reserve an area there, past the kernel's alias/heap/stack regions. */
+    horizon_wow64_arena = (UINT_PTR)arena + arena_size <= limit_4g;
+    /* with a lazy region (above 4 GiB) the 64-bit side takes its memory from there: no area to reserve */
+    if (horizon_wow64_arena && hz_mmap_lazy( &horizon_lazy_start, &arena_size_lazy ))
+    {
+        const UINT_PTR step = (UINT_PTR)256 << 20;
+        unsigned int k;
+
+        for (k = 0; k < ARRAY_SIZE(horizon_wow64_high_sizes) && !horizon_wow64_high_end; k++)
+        {
+            const size_t high_size = horizon_wow64_high_sizes[k];
+            UINT_PTR a = horizon_skip_kernel_regions( limit_4g, high_size );
+            unsigned int tries = 0;
+
+            /* a size RO or the heap refuses fails at every address: give up on it after a few */
+            for (; a + high_size <= HORIZON_EC_MAP_LIMIT && tries < 16;
+                 a = horizon_skip_kernel_regions( a + step, high_size ), tries++)
+            {
+                if (hz_map_fixed( (void *)a, high_size, PROT_NONE ) != (void *)a) continue;
+                mmap_add_reserved_area( (void *)a, high_size );
+                horizon_wow64_high_start = a;
+                horizon_wow64_high_end = a + high_size;
+                MESSAGE( "wine: horizon: WoW64 64-bit area %p-%p (%lu MiB)\n", (void *)a,
+                         (void *)horizon_wow64_high_end, (unsigned long)(high_size >> 20) );
+                break;
+            }
+        }
+        if (!horizon_wow64_high_end) ERR( "no area above 4 GiB for the WoW64 64-bit side (errno %d)\n", errno );
+    }
+    /* with a lazy region the arena is small (1 GB) and mostly the hz_mmap(NULL) users' */
+    if (!hz_mmap_lazy( &horizon_lazy_start, &arena_size_lazy ))
+    {
+        horizon_lazy_end = (char *)horizon_lazy_start + (arena_size_lazy & ~granularity_mask);
+        reserve_area( horizon_lazy_start, horizon_lazy_end );
+        MESSAGE( "wine: horizon: lazy region %p-%p, %lu MiB of memory to commit\n", horizon_lazy_start,
+                 horizon_lazy_end, (unsigned long)(hz_mmap_lazy_free() >> 20) );
+        /* WoW64: the arena is the 32-bit program's; hz_mmap(NULL) users keep the eighth */
+        host = min( arena_size / (horizon_wow64_arena ? 8 : 2), HORIZON_HOST_MMAP_MAX ) & ~granularity_mask;
+    }
+    else host = min( arena_size / 8, HORIZON_HOST_MMAP_MAX ) & ~granularity_mask;
+    horizon_arena_start = (char *)arena + host;
+    horizon_arena_end = (char *)arena + (arena_size & ~granularity_mask);
+    reserve_area( horizon_arena_start, (char *)arena + (arena_size & ~granularity_mask) );
+    TRACE( "arena %p-%p, Windows part from %p\n", arena, (char *)arena + arena_size, (char *)arena + host );
+}
+
+#else  /* __horizon__ */
+
 static void mmap_init( const struct preload_info *preload_info )
 {
 #ifndef _WIN64
@@ -887,6 +1032,7 @@ static void mmap_init( const struct preload_info *preload_info )
 
 #endif
 }
+#endif  /* __horizon__ */
 
 
 /***********************************************************************
@@ -1522,6 +1668,45 @@ static const char *get_prot_str( BYTE prot )
  *
  * Convert page protections to protection for mmap/mprotect.
  */
+#ifdef __horizon__
+/* Zero-fault policy: a page inside a view is never PROT_NONE on the host. Reserved-only,
+ * PAGE_NOACCESS and PAGE_GUARD pages are read/write, so everything that relies on a fault to
+ * commit on demand or to catch an overflow keeps working (minus the detection): FEX's CallRetStack
+ * guard pages, its lookup cache (reserved, committed by OvercommitTracker on access violation),
+ * the guard page at the end of its JIT temp buffer, thread stack guard pages and stack growth.
+ * The arena memory is backed from the start, so this costs nothing but the zeroing that hzposix
+ * does when a page first becomes accessible. Windows-visible state (MEM_RESERVE, PAGE_GUARD, ...)
+ * stays in the vprot bytes. Write watches never remove write access (see kernel_writewatch_*),
+ * and PROT_EXEC never reaches hzposix: guest x86 code is data for FEX, native ARM code goes
+ * through kaiHEN's JIT. Only read-only pages keep a real protection.
+ * Except reserved-only pages reserved with an access (MEM_RESERVE + PAGE_READWRITE...): those are PROT_NONE,
+ * so in the hzposix lazy region they have no memory until committed (boot 1217t: FEX's rpmalloc reserves
+ * 8 MiB a thread and commits as it goes; ~690 MiB were paid for). Windows code must commit those before
+ * touching them anyway; FEX's lookup cache, which did not, is committed (fex LookupCache.cpp). Reserved
+ * PAGE_NOACCESS pages (guard pages: CallRetStack, the stack's first page) stay read/write. */
+#define HORIZON_BARE_RESERVE_MIN ((SIZE_T)64 << 20)  /* allocate_virtual_memory, decommit_pages */
+/* WINE_HORIZON_LAZY_RESERVE=0 (a per-game setting of the app) keeps the old behaviour */
+static BOOL horizon_bare_reserve(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *v = getenv( "WINE_HORIZON_LAZY_RESERVE" );
+        on = !(v && !strcmp( v, "0" ));
+        MESSAGE( "wine: horizon: big reserves without memory until committed: %s\n", on ? "on" : "off" );
+    }
+    return on;
+}
+static int get_unix_prot( BYTE vprot )
+{
+    if (!(vprot & VPROT_COMMITTED) && (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC)))
+        return PROT_NONE;
+    if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD) &&
+        (vprot & (VPROT_READ | VPROT_EXEC)) && !(vprot & (VPROT_WRITE | VPROT_WRITECOPY)))
+        return PROT_READ;
+    return PROT_READ | PROT_WRITE;
+}
+#else
 static int get_unix_prot( BYTE vprot )
 {
     int prot = 0;
@@ -1536,6 +1721,7 @@ static int get_unix_prot( BYTE vprot )
     if (!prot) prot = PROT_NONE;
     return prot;
 }
+#endif  /* __horizon__ */
 
 
 /***********************************************************************
@@ -1577,6 +1763,99 @@ static void dump_view( struct file_view *view )
         TRACE( "      %p - %p %s\n",
                  addr, addr + (count << page_shift) - 1, get_prot_str(prot) );
 }
+
+#ifdef __horizon__
+/* An allocation found no room (the arena is backed memory: room is memory). Who holds it: totals in the
+ * arena and the WoW64 high area, the biggest free gap in the arena, every view of 8 MiB or more.
+ * virtual_mutex held. */
+/* Committed bytes of a view: the memory it holds (lent pages included: hzposix logs those). */
+static SIZE_T horizon_view_committed( const struct file_view *view )
+{
+    SIZE_T i, n = 0;
+    for (i = 0; i < view->size; i += page_size)
+        if (get_page_vprot( (const char *)view->base + i ) & VPROT_COMMITTED) n += page_size;
+    return n;
+}
+
+static void horizon_dump_views( SIZE_T want )
+{
+    struct file_view *view;
+    UINT_PTR arena_used = 0, high_used = 0, lazy_used = 0, other = 0, gap = 0, prev = (UINT_PTR)horizon_arena_start;
+    UINT_PTR as = (UINT_PTR)horizon_arena_start, ae = (UINT_PTR)horizon_arena_end;
+    unsigned int small = 0, i, nsizes = 0;
+    SIZE_T committed, committed_all = 0;
+    static struct { SIZE_T size, committed; unsigned int prot, count; } sizes[64];  /* virtual_mutex held */
+
+    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+    {
+        UINT_PTR b = (UINT_PTR)view->base, e = b + view->size;
+
+        if (b >= as && e <= ae)
+        {
+            arena_used += view->size;
+            if (b > prev && b - prev > gap) gap = b - prev;
+            prev = e;
+        }
+        else if (horizon_wow64_high_end && b >= horizon_wow64_high_start && e <= horizon_wow64_high_end)
+            high_used += view->size;
+        else if (horizon_lazy_end && (void *)b >= horizon_lazy_start && (void *)e <= horizon_lazy_end)
+            lazy_used += view->size;
+        else other += view->size;
+        committed = horizon_view_committed( view );
+        committed_all += committed;
+        if (view->size >= ((SIZE_T)8 << 20))
+            ERR( "  view %p-%p %4lu MiB (%lu committed) prot %x%s%s\n", view->base, (char *)view->base + view->size,
+                 (unsigned long)(view->size >> 20), (unsigned long)(committed >> 20), view->protect,
+                 (view->protect & SEC_IMAGE) ? " image" : "", (view->protect & VPROT_SYSTEM) ? " builtin" : "" );
+        else
+        {
+            /* the small ones grouped by size and protection (boot 1217v: 758 of them held ~1.5 GiB) */
+            for (i = 0; i < nsizes && (sizes[i].size != view->size || sizes[i].prot != view->protect); i++) ;
+            if (i == nsizes && nsizes < ARRAY_SIZE(sizes)) { sizes[nsizes].size = view->size; sizes[nsizes].prot = view->protect; sizes[nsizes].count = 0; sizes[nsizes].committed = 0; nsizes++; }
+            if (i < nsizes) { sizes[i].count++; sizes[i].committed += committed; }
+            small++;
+        }
+    }
+    for (i = 0; i < nsizes; i++)
+        if ((SIZE_T)sizes[i].count * sizes[i].size >= ((SIZE_T)4 << 20))
+            ERR( "  %4u views of %6lu KiB prot %x: %lu MiB, %lu committed\n", sizes[i].count, (unsigned long)(sizes[i].size >> 10),
+                 sizes[i].prot, (unsigned long)(((SIZE_T)sizes[i].count * sizes[i].size) >> 20),
+                 (unsigned long)(sizes[i].committed >> 20) );
+    ERR( "horizon: %lu MiB committed in all views\n", (unsigned long)(committed_all >> 20) );
+    if (ae > prev && ae - prev > gap) gap = ae - prev;
+    {
+        /* what is left outside the fixed areas: the heap not yet given out, and malloc's own pool
+         * (GStreamer, Mesa, the JIT staging buffers, the WoW64 high area itself) */
+        extern unsigned long heapGetFreeSize(void);
+        extern unsigned long horizon_heap_low_water;  /* nro_main.c heap_sampler */
+        struct mallinfo mi = mallinfo();
+        ERR( "horizon: heap still free %lu MiB (lowest %lu MiB); malloc in use %lu MiB, free in its pool %lu MiB\n",
+             (unsigned long)(heapGetFreeSize() >> 20), horizon_heap_low_water >> 20,
+             (unsigned long)((size_t)mi.uordblks >> 20), (unsigned long)((size_t)mi.fordblks >> 20) );
+        if (horizon_lazy_end)
+        {
+            size_t mapped, total, used, heap;
+            size_t arena_used, arena_rw;
+            void *arena_base;
+            size_t arena_size;
+            hz_mmap_lazy_stats( &mapped, &total, &used, &heap );
+            hz_mmap_arena( &arena_base, &arena_size );
+            hz_mmap_arena_usage( &arena_used, &arena_rw );
+            ERR( "horizon: low arena %p: %lu MiB backed, %lu MiB in use, %lu MiB of it accessible; GPU blocks in the lazy region %lu MiB\n",
+                 arena_base, (unsigned long)(arena_size >> 20), (unsigned long)(arena_used >> 20),
+                 (unsigned long)(arena_rw >> 20), (unsigned long)(hz_lazy_dev_used() >> 20) );
+            ERR( "horizon: lazy region %p-%p: %lu MiB of views (reserved or committed), %lu MiB mapped; pool %lu of %lu MiB "
+                 "used, heap %lu MiB, other %ld MiB\n", horizon_lazy_start, horizon_lazy_end, (unsigned long)(lazy_used >> 20),
+                 (unsigned long)(mapped >> 20), (unsigned long)(used >> 20), (unsigned long)(total >> 20),
+                 (unsigned long)(heap >> 20), ((long)used - (long)mapped - (long)heap) >> 20 );
+        }
+    }
+    ERR( "horizon: wanted %lu KiB; arena %p-%p: %lu MiB in views, biggest gap %lu MiB; WoW64 high %lu MiB; "
+         "elsewhere %lu MiB; %u views under 8 MiB\n", (unsigned long)(want >> 10), (void *)as, (void *)ae,
+         (unsigned long)(arena_used >> 20), (unsigned long)(gap >> 20), (unsigned long)(high_used >> 20),
+         (unsigned long)(other >> 20), small );
+}
+#endif
 
 
 /***********************************************************************
@@ -1734,6 +2013,11 @@ static void* try_map_free_area( struct alloc_area *area, void *base, void *end, 
     size_t size = area->size;
     int unix_prot = area->unix_prot;
 
+#ifdef __horizon__
+    /* Outside the reserved areas (arena, low area) every successful try would become one of
+     * hzposix's few fixed regions (HZ_FIXED_MAX): allocate from the reserved areas only. */
+    return NULL;
+#endif
     while (start && base <= start && (char*)start + size <= (char*)end)
     {
         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
@@ -2029,6 +2313,9 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
+#ifdef __horizon__
+    return mprotect( base, size, unix_prot & ~PROT_EXEC );  /* hzposix refuses PROT_EXEC */
+#endif
     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
@@ -2114,6 +2401,30 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
     }
 
+#ifdef __horizon__
+    /* in the lazy region a commit takes memory and can fail: the pages must not stay marked committed
+     * (touching one would end the process: no faults here). Old protections back, as on Windows. */
+    if (horizon_lazy_end && (char *)base >= (char *)horizon_lazy_start && (char *)base < (char *)horizon_lazy_end)
+    {
+        size_t i, pages = ROUND_SIZE( base, size, page_mask ) >> page_shift;
+        char *start = ROUND_ADDR( base, page_mask );
+        BYTE *old = malloc( pages );
+
+        if (!old) return STATUS_NO_MEMORY;
+        for (i = 0; i < pages; i++) old[i] = get_page_vprot( start + (i << page_shift) );
+        if (set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
+        {
+            free( old );
+            return STATUS_SUCCESS;
+        }
+        for (i = 0; i < pages; i++) set_page_vprot( start + (i << page_shift), page_size, old[i] );
+        free( old );
+        mprotect_range( start, pages << page_shift, 0, 0 );
+        ERR( "out of memory committing %p-%p (%lu MiB left)\n", start, start + (pages << page_shift),
+             (unsigned long)(hz_mmap_lazy_free() >> 20) );
+        return STATUS_NO_MEMORY;
+    }
+#endif
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;
 }
@@ -2203,6 +2514,23 @@ static void *try_map_free_area_range( struct alloc_area *area, char *start, char
     return try_map_free_area( area, start, end, alloc_start );
 }
 
+/* Called with the virtual lock held. Horizon: when the lazy region runs out (the pool full and
+ * nothing left to lend), the game retries its allocations in a loop, and every failure wrote this
+ * line to wine.log on the SD under the lock: 5165 lines in one run (Dark Souls III, on the map),
+ * ~2400 per 20 s while the other threads sat on the lock (~4700 samples on it per report against
+ * ~350 running). The first 20 are logged, then one in 1000. */
+static void reserved_map_failed( void *start, size_t size )
+{
+#ifdef __horizon__
+    static unsigned int count;
+    if (++count > 20 && count % 1000) return;
+    ERR( "Could not map in reserved area, alloc_start %p, size %p (%u times)%s.\n", start, (void *)size,
+         count, count == 20 ? ", logging one in 1000 from now" : "" );
+#else
+    ERR( "Could not map in reserved area, alloc_start %p, size %p.\n", start, (void *)size );
+#endif
+}
+
 static void *alloc_free_area_in_range( struct alloc_area *area, char *base, char *end )
 {
     UINT_PTR align_mask = area->align_mask;
@@ -2239,9 +2567,8 @@ static void *alloc_free_area_in_range( struct alloc_area *area, char *base, char
                 if (alloc_start >= intersect_start)
                 {
                     if ((result = anon_mmap_fixed( alloc_start, area->size, area->unix_prot, 0 )) != alloc_start)
-                        ERR("Could not map in reserved area, alloc_start %p, size %p.\n",
-                                alloc_start, (void *)area->size);
-                    return result;
+                        reserved_map_failed( alloc_start, area->size );
+                    return result == alloc_start ? result : NULL;  /* Horizon: the lazy region ran out */
                 }
             }
 
@@ -2275,8 +2602,8 @@ static void *alloc_free_area_in_range( struct alloc_area *area, char *base, char
             if (alloc_start + area->size <= intersect_end)
             {
                 if ((result = anon_mmap_fixed( alloc_start, area->size, area->unix_prot, 0 )) != alloc_start)
-                    ERR("Could not map in reserved area, alloc_start %p, size %p.\n", alloc_start, (void *)area->size);
-                return result;
+                    reserved_map_failed( alloc_start, area->size );
+                return result == alloc_start ? result : NULL;
             }
         }
         base = intersect_end;
@@ -2563,6 +2890,45 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 
+#ifdef __horizon__
+        /* the lazy region first (memory only for what is committed), then the arena: keep the small
+         * low area for allocations that must be below 2/4 GiB */
+        ptr = NULL;
+        /* WoW64: not images, an i386 module must stay where the 32-bit side can see it (boot 52) */
+        if (horizon_lazy_end && end > horizon_lazy_start && start < horizon_lazy_end &&
+            !(horizon_wow64_arena && (vprot & SEC_IMAGE)))
+            ptr = alloc_free_area( max( start, horizon_lazy_start ), min( end, horizon_lazy_end ),
+                                   host_size, top_down, unix_prot, align_mask );
+        /* WoW64: the arena is the 32-bit program's memory. 64-bit allocations with no limit (FEX's
+         * per-thread caches, wow64's own data) go above 4 GiB first; boot 51 ran out of arena when
+         * a thread's FEX caches were taken from it. Not images: an i386 module (the main exe has no
+         * limit) must stay where the 32-bit side can see it (boot 52) */
+        if (horizon_wow64_high_end && !(vprot & SEC_IMAGE) && (UINT_PTR)end > horizon_wow64_high_start &&
+            (UINT_PTR)start < horizon_wow64_high_end && (UINT_PTR)end > limit_4g)
+            ptr = alloc_free_area( (void *)max( (UINT_PTR)start, horizon_wow64_high_start ),
+                                   (void *)min( (UINT_PTR)end, horizon_wow64_high_end ),
+                                   host_size, top_down, unix_prot, align_mask );
+        if (!ptr && start < horizon_arena_start && end > horizon_arena_start)
+            ptr = alloc_free_area( horizon_arena_start, end, host_size, top_down, unix_prot, align_mask );
+        /* WoW64: a 64-bit allocation kept above 4 GiB (limit_low ~4 GiB) when the high area is full:
+         * FEX gives every x86 thread ~150 MiB (lookup cache 44, code buffers, stacks), and 6+ threads
+         * filled the 1 GiB area while the arena had 970 MiB free (boot 68). Above 4 GiB only keeps
+         * the 32-bit side's room; here both share one backed arena, so take it from there, top-down
+         * to stay clear of the 32-bit program's bottom-up heaps. */
+        if (!ptr && horizon_wow64_high_end && !(vprot & SEC_IMAGE) && (UINT_PTR)start >= (UINT_PTR)horizon_arena_end &&
+            (UINT_PTR)end > limit_4g)
+        {
+            ptr = alloc_free_area( horizon_arena_start, horizon_arena_end, host_size, TRUE, unix_prot, align_mask );
+            if (ptr)
+            {
+                static LONG told;
+                if (!InterlockedExchange( &told, 1 ))
+                    ERR( "WoW64 64-bit area full: 64-bit allocations now also from the arena (%p, %lu KiB)\n",
+                         ptr, (unsigned long)(size >> 10) );
+            }
+        }
+        if (!ptr)
+#endif
         if (!(ptr = alloc_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             WARN("Allocation failed, clearing native views.\n");
@@ -2721,7 +3087,21 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
     }
     else host_end = ROUND_ADDR( base + size, host_page_mask );
 
+#ifdef __horizon__
+    /* fresh zeroed pages, still accessible: reserved pages are never PROT_NONE (get_unix_prot). In a big
+     * view they lose their memory instead, like a big reserve (allocate_virtual_memory): Unity decommits
+     * in its 512 MiB blocks. The access bits left in the page bytes keep them PROT_NONE until committed. */
+    if (view->size >= HORIZON_BARE_RESERVE_MIN && horizon_bare_reserve() && !(view->protect & (SEC_FILE | SEC_IMAGE | VPROT_SYSTEM)))
+    {
+        if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+        set_page_vprot_bits( base, size, VPROT_READ | VPROT_WRITE, VPROT_COMMITTED | VPROT_WRITECOPY | VPROT_EXEC | VPROT_GUARD );
+        if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+        return STATUS_SUCCESS;
+    }
+    if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, get_unix_prot( 0 ), 0 );
+#else
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+#endif
     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
     return STATUS_SUCCESS;
@@ -3006,6 +3386,28 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
 /***********************************************************************
  *           get_host_addr_space_limit
  */
+#ifdef __horizon__
+/* No probing: a MAP_FIXED_NOREPLACE probe outside the arena would ask kaiHEN's RO for a fixed
+ * region. The Windows address space ends at FEX's guest limit (or at the arena's end if hzposix
+ * had to fall back to a heap arena, which mmap_init reports). */
+static void *get_host_addr_space_limit(void)
+{
+    void *arena;
+    size_t size;
+    UINT_PTR end;
+
+    void *lazy;
+    size_t lazy_size;
+
+    hz_mmap_arena( &arena, &size );
+    end = max( (UINT_PTR)arena + size, (UINT_PTR)HZ_GUEST_VA_LIMIT );
+    if (!hz_mmap_lazy( &lazy, &lazy_size )) end = max( end, (UINT_PTR)lazy + lazy_size );
+    /* WoW64 (arena below 4 GiB, nro_main.c): the guest is 32-bit, FEX's 64-bit guest limit does not
+     * apply, and the kernel's alias region may cover all of 4-64 GiB (boot 44): the whole ASLR region */
+    if ((UINT_PTR)arena + size <= limit_4g) end = HORIZON_EC_MAP_LIMIT;
+    return (void *)(ROUND_SIZE( 0, end, granularity_mask ) - (granularity_mask + 1));
+}
+#else
 static void *get_host_addr_space_limit(void)
 {
     unsigned int flags = MAP_PRIVATE | MAP_ANON;
@@ -3028,6 +3430,7 @@ static void *get_host_addr_space_limit(void)
     }
     return (void *)((addr << 1) - (granularity_mask + 1));
 }
+#endif  /* __horizon__ */
 
 #endif /* _WIN64 */
 
@@ -3051,7 +3454,13 @@ BOOL is_emulated_code( ULONG_PTR ptr )
 static void alloc_arm64ec_map(void)
 {
     unsigned int status;
+#ifdef __horizon__
+    /* RtlIsEcCode (PE side) reads the map without a bounds check, and FEX's JIT aliases can be
+     * anywhere in the ASLR region: cover all of it (16 MiB). */
+    SIZE_T size = (HORIZON_EC_MAP_LIMIT + page_size) >> (page_shift + 3);
+#else
     SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
+#endif
 
     size = ROUND_SIZE( 0, size, host_page_mask );
     status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
@@ -3062,6 +3471,39 @@ static void alloc_arm64ec_map(void)
     }
     peb->EcCodeBitMap = arm64ec_view->base;
 }
+
+
+#ifdef __horizon__
+/***********************************************************************
+ *           fex_horizon_mark_ec_code
+ *
+ * Called by FEX's Horizon JIT unixlib (fex/src/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp)
+ * when it maps or frees an RX alias from kaiHEN jitCreate. The JIT memory is not a Wine view, so
+ * commit the code map pages here explicitly: on Horizon touching an uncommitted page is fatal.
+ */
+void fex_horizon_mark_ec_code( void *base, UINT64 size, BOOLEAN is_code )
+{
+    sigset_t sigset;
+    size_t start, end;
+    void *map_base;
+
+    if (!arm64ec_view || !size) return;
+    if ((UINT_PTR)base >= HORIZON_EC_MAP_LIMIT || size > HORIZON_EC_MAP_LIMIT - (UINT_PTR)base)
+    {
+        ERR( "JIT range %p+%#llx beyond the ARM64EC map\n", base, (unsigned long long)size );
+        return;
+    }
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    start = ((size_t)base >> page_shift) / 8;
+    end = (((size_t)base + size) >> page_shift) / 8;
+    map_base = ROUND_ADDR( (char *)arm64ec_view->base + start, page_mask );
+    set_vprot( arm64ec_view, map_base, ROUND_SIZE( start, end + 1 - start, page_mask ),
+               VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+    if (is_code) set_arm64ec_range( base, size );
+    else clear_arm64ec_range( base, size );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+#endif
 
 
 /***********************************************************************
@@ -3280,6 +3722,80 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
  * Map an executable (PE format) image into an existing view.
  * virtual_mutex must be held by caller.
  */
+#ifdef __horizon__
+/***********************************************************************
+ *           horizon_sidecar_relocs
+ *
+ * Nothing maps below 0x8000000 on Horizon, so an i386 .exe linked without relocations at 0x400000
+ * (IMAGE_FILE_RELOCS_STRIPPED, most old games) can never sit at its base. tools/reloc-rebuild
+ * reconstructs its relocations into a sidecar, /steamgrator/relocs/<TimeDateStamp>-<SizeOfImage>.sgreloc,
+ * so the game's files stay as Steam installed them:
+ *   "SGRL", UINT32 TimeDateStamp, SizeOfImage, ImageBase, size of the blocks; then .reloc blocks.
+ * Applied here, where the image is still writable; ImageBase then names the real base and the
+ * stripped flag is cleared, so the PE loader sees nothing left to do (as for a dynamic base).
+ */
+static void horizon_sidecar_relocs( char *ptr, IMAGE_NT_HEADERS32 *nt, SIZE_T total_size )
+{
+    struct { char magic[4]; UINT32 timestamp, image_size, image_base, size; } hdr;
+    IMAGE_BASE_RELOCATION *rel, *end;
+    char path[64], *blocks;
+    INT_PTR delta = (INT_PTR)((ULONG_PTR)ptr - nt->OptionalHeader.ImageBase);
+    unsigned int count = 0;
+    int fd;
+
+    snprintf( path, sizeof(path), "/steamgrator/relocs/%08x-%08x.sgreloc",
+              (unsigned int)nt->FileHeader.TimeDateStamp, (unsigned int)nt->OptionalHeader.SizeOfImage );
+    if ((fd = open( path, O_RDONLY )) == -1)
+    {
+        ERR( "i386 image %p wants base %#x but relocations are stripped and %s is missing (errno %d)\n",
+             ptr, (unsigned int)nt->OptionalHeader.ImageBase, path, errno );
+        return;
+    }
+    if (read( fd, &hdr, sizeof(hdr) ) != sizeof(hdr) || memcmp( hdr.magic, "SGRL", 4 ) ||
+        hdr.timestamp != nt->FileHeader.TimeDateStamp || hdr.image_size != nt->OptionalHeader.SizeOfImage ||
+        hdr.image_base != nt->OptionalHeader.ImageBase || !hdr.size || hdr.size > (64 << 20) ||
+        !(blocks = malloc( hdr.size )))
+    {
+        ERR( "%s does not match the image or is damaged\n", path );
+        close( fd );
+        return;
+    }
+    if (read( fd, blocks, hdr.size ) != hdr.size)
+    {
+        ERR( "%s: short read\n", path );
+        free( blocks );
+        close( fd );
+        return;
+    }
+    close( fd );
+
+    /* validate every block before touching the image: a bad sidecar must not leave it half done */
+    rel = (IMAGE_BASE_RELOCATION *)blocks;
+    end = (IMAGE_BASE_RELOCATION *)(blocks + hdr.size);
+    while (rel < end)
+    {
+        if ((char *)end - (char *)rel < sizeof(*rel) || rel->SizeOfBlock < sizeof(*rel) ||
+            rel->SizeOfBlock > (char *)end - (char *)rel || (rel->SizeOfBlock & 1) ||
+            rel->VirtualAddress >= total_size || total_size - rel->VirtualAddress < 0x1000)
+        {
+            ERR( "%s: bad block at offset %#lx\n", path, (unsigned long)((char *)rel - blocks) );
+            free( blocks );
+            return;
+        }
+        rel = (IMAGE_BASE_RELOCATION *)((char *)rel + rel->SizeOfBlock);
+        count++;
+    }
+    rel = (IMAGE_BASE_RELOCATION *)blocks;
+    while (rel && rel < end)
+        rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
+    free( blocks );
+
+    nt->OptionalHeader.ImageBase = (ULONG_PTR)ptr;
+    nt->FileHeader.Characteristics &= ~IMAGE_FILE_RELOCS_STRIPPED;
+    MESSAGE( "wine: horizon: i386 image relocated by %+ld from %s (%u blocks)\n", (long)delta, path, count );
+}
+#endif
+
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
                                      struct pe_image_info *image_info, USHORT machine,
                                      int shared_fd, BOOL removable )
@@ -3486,6 +4002,12 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
         }
     }
+#ifdef __horizon__
+    else if ((nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) &&
+             nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+             (ULONG_PTR)ptr != ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase)
+        horizon_sidecar_relocs( ptr, (IMAGE_NT_HEADERS32 *)nt, total_size );
+#endif
 
     /* set the image protections */
 
@@ -3574,6 +4096,131 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
 }
 
 
+#ifdef __horizon__
+/***********************************************************************
+ *             horizon_native_image_view
+ *
+ * Native ARM64 code can only run from pages kaiHEN's RO maps as an image (hz_seal_image), which
+ * needs the image alone in one hzposix fixed region: never in the arena. The preferred base if it
+ * is outside the reserved areas, else the next free slot above the arena, below FEX's guest limit.
+ */
+static NTSTATUS horizon_native_image_view( struct file_view **view_ret, void *base, SIZE_T size,
+                                           ULONG alloc_type, unsigned int vprot,
+                                           ULONG_PTR limit_low, ULONG_PTR limit_high )
+{
+    static UINT_PTR next;  /* virtual_mutex held */
+    static BOOL wow64_layout;
+    UINT_PTR end;
+    SIZE_T span = ROUND_SIZE( 0, size, granularity_mask );
+    NTSTATUS status = STATUS_NO_MEMORY;
+
+    if (base && !mmap_is_in_reserved_area( base, size ) &&
+        !map_view( view_ret, base, size, alloc_type, vprot, limit_low, limit_high, 0 ))
+        return STATUS_SUCCESS;
+    if (!next)
+    {
+        void *arena;
+        size_t arena_size;
+        hz_mmap_arena( &arena, &arena_size );
+        next = ROUND_SIZE( 0, (UINT_PTR)arena + arena_size, granularity_mask );
+        /* WoW64 (arena below 2 GiB): keep the 64-bit images out of the 32-bit address space. The
+         * guest is 32-bit code then, so they need not stay below FEX's 64-bit guest limit either. */
+        if (next < limit_4g) { next = max( limit_4g, horizon_wow64_high_end ); wow64_layout = TRUE; }
+    }
+    end = min( wow64_layout ? HORIZON_EC_MAP_LIMIT : (UINT_PTR)HZ_GUEST_VA_LIMIT, limit_high );
+    /* shortcut: a bump cursor, slots of unloaded images are not reused; scan from the arena's end
+     * if long sessions load and unload many native DLLs */
+    for (UINT_PTR a = max( next, limit_low ); a + span > a && a + span <= end; a += granularity_mask + 1)
+    {
+        a = horizon_skip_kernel_regions( a, span );
+        if (a + span < a || a + span > end) break;
+        status = map_view( view_ret, (void *)a, size, alloc_type, vprot, limit_low, limit_high, 0 );
+        if (!status) { next = a + span; return status; }
+        if (status != STATUS_CONFLICTING_ADDRESSES) break;
+    }
+    /* The kernel's alias region (128 GiB, placed anew every launch) may cover everything from the arena up
+     * to FEX's limit: then below the default x64 .exe base, which stays free for the game. */
+    if (!wow64_layout)
+        for (UINT_PTR a = max( 0x10000000, limit_low ); a + span > a && a + span <= min( 0x140000000, end );
+             a += granularity_mask + 1)
+        {
+            a = horizon_skip_kernel_regions( a, span );
+            if (a + span < a || a + span > min( 0x140000000, end )) break;
+            status = map_view( view_ret, (void *)a, size, alloc_type, vprot, limit_low, limit_high, 0 );
+            if (!status) return status;
+            if (status != STATUS_CONFLICTING_ADDRESSES) break;
+        }
+    ERR( "no fixed region for a native image of %#lx bytes: %#x\n", (unsigned long)size, status );
+    return status;
+}
+
+/***********************************************************************
+ *             horizon_seal_native_image
+ *
+ * Make the executable sections of a mapped, relocated native image runnable (hz_seal_image):
+ * they become read+execute for good; the other pages keep their protection.
+ */
+static NTSTATUS horizon_seal_native_image( struct file_view *view )
+{
+    const IMAGE_DOS_HEADER *dos = view->base;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)view->base + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
+    INT_PTR delta = (char *)view->base - (char *)nt->OptionalHeader.ImageBase;
+    struct hz_exec_range ranges[96];
+    size_t n = 0;
+
+    /* Relocate now, while every page can still be written: the loader's own relocation (ntdll's
+     * unix side, the PE loader for the rest) runs after this and would write into RX pages. As the
+     * Windows kernel does, ImageBase then names the real base, so both see delta 0 and skip. */
+    if (delta)
+    {
+        IMAGE_DATA_DIRECTORY *relocs;
+        IMAGE_BASE_RELOCATION *rel, *end;
+
+        if (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) return STATUS_CONFLICTING_ADDRESSES;
+        if (mprotect( view->base, view->size, PROT_READ | PROT_WRITE )) return STATUS_NO_MEMORY;
+        if ((relocs = get_data_dir( nt, view->size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
+        {
+            rel = (IMAGE_BASE_RELOCATION *)((char *)view->base + relocs->VirtualAddress);
+            end = (IMAGE_BASE_RELOCATION *)((char *)rel + relocs->Size);
+            while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < view->size)
+                rel = process_relocation_block( (char *)view->base + rel->VirtualAddress, rel, delta );
+        }
+        nt->OptionalHeader.ImageBase = (ULONG_PTR)view->base;
+    }
+
+    for (unsigned int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        size_t start, stop;
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) || !sec[i].Misc.VirtualSize) continue;
+        start = sec[i].VirtualAddress & ~(size_t)host_page_mask;
+        stop = ROUND_SIZE( 0, (size_t)sec[i].VirtualAddress + sec[i].Misc.VirtualSize, host_page_mask );
+        if (stop > view->size) stop = view->size;
+        if (start >= stop) continue;
+        if (n && start <= ranges[n - 1].offset + ranges[n - 1].size)  /* touching or sharing a page */
+        {
+            if (stop > ranges[n - 1].offset + ranges[n - 1].size) ranges[n - 1].size = stop - ranges[n - 1].offset;
+            continue;
+        }
+        if (n == ARRAY_SIZE(ranges) || (n && start < ranges[n - 1].offset)) return STATUS_INVALID_IMAGE_FORMAT;
+        ranges[n].offset = start;
+        ranges[n].size = stop - start;
+        n++;
+    }
+    if (!n) return STATUS_SUCCESS;
+    if (hz_seal_image( view->base, view->size, ranges, n ))
+    {
+        ERR( "hz_seal_image %p-%p (%u exec ranges): %s\n", view->base, (char *)view->base + view->size,
+             (unsigned int)n, strerror( errno ) );
+        return STATUS_SECTION_PROTECTION;
+    }
+    if (delta) mprotect_range( view->base, view->size, 0, 0 );  /* Wine's own page protections back */
+    MESSAGE( "wine: horizon: native image %p-%p sealed, %u exec ranges, relocated by %+ld\n", view->base,
+             (char *)view->base + view->size, (unsigned int)n, (long)delta );  /* bring-up milestone */
+    return STATUS_SUCCESS;
+}
+#endif
+
 /***********************************************************************
  *             map_image_view
  *
@@ -3604,6 +4251,17 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
         base = wine_server_get_ptr( image_info->base );
         if ((ULONG_PTR)base != image_info->base) base = NULL;
     }
+#ifdef __horizon__
+    if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 || image_info->is_hybrid)  /* ARM64, ARM64X, ARM64EC */
+        return horizon_native_image_view( view_ret, base, size, alloc_type, vprot, limit_low, limit_high );
+    /* Outside the arena / low area a preferred base costs one of hzposix's HZ_FIXED_MAX fixed
+     * regions: honour it for the .exe (0x140000000) and for images that cannot be relocated;
+     * relocatable DLLs go into the arena. */
+    if (base && mmap_is_in_reserved_area( base, size ) != 1 &&
+        (image_info->image_charact & IMAGE_FILE_DLL) &&
+        !(image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED))
+        base = NULL;
+#endif
     if (base)
     {
         status = map_view( view_ret, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
@@ -3650,6 +4308,9 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     struct file_view *view;
     unsigned int status;
     sigset_t sigset;
+#ifdef __horizon__
+    BOOL native;
+#endif
 
     if (offset >= size)
         return STATUS_INVALID_PARAMETER;
@@ -3681,7 +4342,14 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type );
     if (status) goto done;
 
+#ifdef __horizon__
+    /* ARM64X turns AMD64 (ARM64EC view) below; pure ARM64EC (FEX) is AMD64 with CHPE metadata */
+    native = image_info->machine == IMAGE_FILE_MACHINE_ARM64 || image_info->is_hybrid;
+#endif
     status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd, needs_close );
+#ifdef __horizon__
+    if (status == STATUS_SUCCESS && native) status = horizon_seal_native_image( view );
+#endif
     if (status == STATUS_SUCCESS)
     {
         if (offset)
@@ -3719,6 +4387,37 @@ done:
     return status;
 }
 
+
+#ifdef __horizon__
+/***********************************************************************
+ *             horizon_memfd_view
+ *
+ * One process and no aliasing: hzposix gives every mmap(MAP_SHARED) of a memfd the same arena
+ * memory (hz_memfd_backing), so a view of a memfd-backed section is a view over that memory,
+ * shared with the wineserver and every other handle by construction. It stays RW whatever the
+ * view's protection (the server may write to it), munmap leaves it alone (freed when the memfd
+ * closes), and the section can have one view at a time in this process.
+ */
+static NTSTATUS horizon_memfd_view( struct file_view **view_ret, void *want, void *backing,
+                                    int64_t backing_size, size_t size, INT64 offset,
+                                    unsigned int vprot, ULONG_PTR limit_low, ULONG_PTR limit_high )
+{
+    char *base = (char *)backing + offset;
+
+    if (!backing || offset < 0 || offset > backing_size ||
+        size > ROUND_SIZE( 0, backing_size, page_mask ) - offset)
+        return STATUS_INVALID_VIEW_SIZE;
+    if ((want && want != base) || (limit_low && (ULONG_PTR)base < limit_low) ||
+        (limit_high && is_beyond_limit( base, size, (void *)limit_high )))
+        return STATUS_CONFLICTING_ADDRESSES;
+    if (find_view_range( base, size ))
+    {
+        ERR( "section backing %p already mapped: one view per memfd section in this process\n", base );
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+    return create_view( view_ret, base, size, vprot );
+}
+#endif
 
 /***********************************************************************
  *             virtual_map_section
@@ -3822,15 +4521,34 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
+#ifdef __horizon__
+    {
+        void *backing;
+        int64_t backing_size;
+
+        /* pagefile-backed (anonymous) sections: the view is the memfd's backing itself */
+        if (hz_memfd_backing( unix_handle, &backing, &backing_size ))
+        {
+            res = horizon_memfd_view( &view, base, backing, backing_size, size, offset.QuadPart, vprot,
+                                      limit_low, limit_high );
+            if (res) goto done;
+            goto mapped;
+        }
+    }
+#endif
     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
     if (res) goto done;
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
     if (res == STATUS_SUCCESS)
-    {
         /* file mappings must always be accessible */
         mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+#ifdef __horizon__
+mapped:
+#endif
+    if (res == STATUS_SUCCESS)
+    {
 
         SERVER_START_REQ( map_view )
         {
@@ -3925,6 +4643,9 @@ void virtual_init(void)
 #ifdef _WIN64
     host_addr_space_limit = get_host_addr_space_limit();
     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
+#ifdef __horizon__
+    address_space_limit = user_space_limit = working_set_limit = host_addr_space_limit;
+#endif
 #else
     host_addr_space_limit = address_space_limit;
 #endif
@@ -4312,9 +5033,29 @@ TEB *virtual_alloc_first_teb(void)
     SIZE_T block_size = signal_stack_mask + 1;
     SIZE_T total = 32 * block_size;
 
+#ifdef __horizon__
+    /* KUSER_SHARED_DATA is one fixed region at 0x7ffe0000 that the wineserver thread writes
+     * directly (same process: no section fd, no second mapping). Whoever comes first maps it
+     * (horizon_user_shared_data, RW on the host); here it only gets a view, read-only for
+     * Windows. No mprotect: the server keeps writing the time fields. */
+    {
+        struct file_view *view;
+        sigset_t sigset;
+
+        if (horizon_user_shared_data() != user_shared_data) status = STATUS_CONFLICTING_ADDRESSES;
+        else
+        {
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            status = create_view( &view, user_shared_data, HORIZON_USD_SIZE,
+                                  VPROT_SYSTEM | VPROT_READ | VPROT_COMMITTED );
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        }
+    }
+#else
     /* reserve space for shared user data */
     status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&user_shared_data, 0, &data_size,
                                       MEM_RESERVE | MEM_COMMIT, PAGE_READONLY );
+#endif
     if (status)
     {
         ERR( "wine: failed to map the shared user data: %08x\n", status );
@@ -4711,8 +5452,25 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
 
     size = max( reserve_size, commit_size );
+#ifdef __horizon__
+    /* No Xlib here, and every byte of a stack is committed memory (no faults to grow it): Wine's own stacks (the
+     * kernel stack, FEX's 256 KiB emulator stack) take kernel_stack_size as their floor, the setting "Pilha do
+     * kernel" (mem.kernel_stack_kb, WINE_KERNEL_STACK_SIZE; 1 MiB = as before). The game's stacks keep 1 MiB.
+     * NieR:Automata (logs_t16): 56 threads, 3 stacks of 1 MiB each. */
+    {
+        SIZE_T floor = guard_page ? 1024 * 1024 : kernel_stack_size;
+        if (size < floor) size = floor;
+    }
+#else
     if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+#endif
     size = ROUND_SIZE( 0, size, granularity_mask );
+#ifdef __horizon__
+    /* DS3, boot 1217h: 27 views of 41 MiB RW in the arena, from no big NtAllocateVirtualMemory: thread stacks? */
+    if (size >= ((SIZE_T)8 << 20))
+        ERR( "big thread stack %lu KiB (reserve %#lx commit %#lx guard %d)\n", (unsigned long)(size >> 10),
+             (unsigned long)reserve_size, (unsigned long)commit_size, guard_page );
+#endif
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
@@ -4766,6 +5524,9 @@ void virtual_map_user_shared_data(void)
     HANDLE section;
     int res, fd, needs_close;
 
+#ifdef __horizon__
+    return;  /* already the server's memory (virtual_alloc_first_teb) */
+#endif
     if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
     {
         ERR( "failed to open the USD section: %08x\n", status );
@@ -4797,6 +5558,10 @@ void virtual_init_user_shared_data(void)
     HANDLE section;
     int res, fd, needs_close;
 
+#ifdef __horizon__
+    data = user_shared_data;  /* host RW, shared with the server thread (virtual_alloc_first_teb) */
+    (void)attr; (void)section; (void)res; (void)fd; (void)needs_close; (void)status;
+#else
     if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
     {
         ERR( "failed to open the USD section: %08x\n", status );
@@ -4810,10 +5575,17 @@ void virtual_init_user_shared_data(void)
     }
     if (needs_close) close( fd );
     NtClose( section );
+#endif
 
     virtual_get_system_info( &info, FALSE );
 
     data->TickCountMultiplier   = 1 << 24;
+#ifdef __horizon__
+    /* RtlQueryPerformanceCounter reads cntpct_el0 itself: (8 * cntpct + QpcBias) / 25 (sync.c) */
+    data->QpcFrequency          = TICKSPERSEC;
+    data->QpcBias               = horizon_qpc_bias();
+    data->QpcBypassEnabled      = 0x81;
+#endif
     data->LargePageMinimum      = 2 * 1024 * 1024;
     data->SystemCall            = 1;
     data->NumberOfPhysicalPages = info.MmNumberOfPhysicalPages;
@@ -4830,7 +5602,9 @@ void virtual_init_user_shared_data(void)
     }
 
     init_shared_data_cpuinfo( data );
+#ifndef __horizon__
     munmap( data, sizeof(*data) );
+#endif
 }
 
 
@@ -5162,6 +5936,11 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
 }
 
 
+#ifdef __horizon__
+/* steamgrator-switch2: hzposix (mman.c): memory back for lent pages before a system call touches them */
+extern int hz_lend_reclaim( const void *addr, size_t len );
+#endif
+
 /***********************************************************************
  *           virtual_check_buffer_for_read
  *
@@ -5171,6 +5950,11 @@ BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size )
 {
     if (!size) return TRUE;
     if (!ptr) return FALSE;
+#ifdef __horizon__
+    /* the probe below would end the process on a lent page (no fault handling here): take them back,
+     * and fail the call if the pool cannot back them (logs_t14, NieR:Automata's NtReadFile) */
+    if (hz_lend_reclaim( ptr, size )) return FALSE;
+#endif
 
     __TRY
     {
@@ -5205,6 +5989,11 @@ BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size )
 {
     if (!size) return TRUE;
     if (!ptr) return FALSE;
+#ifdef __horizon__
+    /* the probe below would end the process on a lent page (no fault handling here): take them back,
+     * and fail the call if the pool cannot back them (logs_t14, NieR:Automata's NtReadFile) */
+    if (hz_lend_reclaim( ptr, size )) return FALSE;
+#endif
 
     __TRY
     {
@@ -5301,6 +6090,9 @@ void virtual_set_force_exec( BOOL enable )
     struct file_view *view;
     sigset_t sigset;
 
+#ifdef __horizon__
+    return;  /* there is no PROT_EXEC for guest memory (mprotect_exec) */
+#endif
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!force_exec_prot != !enable)  /* change all existing views */
     {
@@ -5331,6 +6123,9 @@ void virtual_enable_write_exceptions( BOOL enable )
     struct file_view *view;
     sigset_t sigset;
 
+#ifdef __horizon__
+    enable = FALSE;  /* would write-protect exec+write pages: a write would be fatal */
+#endif
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!enable_write_exceptions && enable)  /* change all existing views */
     {
@@ -5420,7 +6215,8 @@ void virtual_set_large_address_space(void)
         if (!is_wow64())
         {
             address_space_start = (void *)0x10000;
-#ifndef __APPLE__  /* don't free the zerofill section on macOS */
+#if !defined(__APPLE__) && !defined(__horizon__)  /* don't free the zerofill section on macOS;
+                                                    Horizon: the low area must stay reserved */
             if ((main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) &&
                 (main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
                 free_reserved_memory( 0, (char *)0x7ffe0000 );
@@ -5442,6 +6238,9 @@ void virtual_set_large_address_space(void)
  *
  * NtAllocateVirtualMemory[Ex] implementation.
  */
+#ifdef __horizon__
+static void quarantine_flush( const void *base, SIZE_T size );
+#endif
 static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
                                          ULONG_PTR limit_low, ULONG_PTR limit_high,
                                          ULONG_PTR align, ULONG attributes )
@@ -5498,6 +6297,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
+#ifdef __horizon__
+    if (base) quarantine_flush( base, size ); /* the process asks for addresses it freed */
+#endif
     if ((type & MEM_RESERVE) || !base)
     {
         if (!(status = get_vprot_flags( protect, &vprot, FALSE )))
@@ -5507,6 +6309,19 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (type & MEM_RESERVE_PLACEHOLDER) vprot |= VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
 
+#ifdef __horizon__
+            /* A big reserve-only PAGE_NOACCESS region gets no memory until committed, as a reserve with an
+             * access does (get_unix_prot): the zero-fault rule keeps reserved pages accessible, and in the
+             * lazy region an accessible page holds memory. Unity (IL2CPP) reserves 512 MiB blocks and
+             * commits a few MiB of each: 14 of them held 7.7 GB of the 9 GB pool, the commits after them
+             * failed or took lent pages the game wrote later (Sexy Saint Emily, logs_crash6/7). The access
+             * bits only live in the page bytes, where Windows never sees them for an uncommitted page;
+             * the view keeps the protection asked for (AllocationProtect). */
+            BOOL hz_bare = !is_dos_memory && size >= HORIZON_BARE_RESERVE_MIN && horizon_bare_reserve() &&
+                           !(vprot & (VPROT_COMMITTED | VPROT_PLACEHOLDER | VPROT_READ | VPROT_WRITE |
+                                      VPROT_WRITECOPY | VPROT_EXEC));
+            if (hz_bare) vprot |= VPROT_READ | VPROT_WRITE;
+#endif
             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
@@ -5514,6 +6329,17 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
             if (status == STATUS_SUCCESS)
             {
+#ifdef __horizon__
+                if (hz_bare)
+                {
+                    static LONG logged;
+                    view->protect &= ~(VPROT_READ | VPROT_WRITE);
+                    vprot &= ~(VPROT_READ | VPROT_WRITE);
+                    if (InterlockedIncrement( &logged ) <= 8)
+                        MESSAGE( "wine: horizon: reserve %p-%p (%lu MiB, no access) holds no memory until committed\n",
+                                 view->base, (char *)view->base + view->size, (unsigned long)(view->size >> 20) );
+                }
+#endif
                 base = view->base;
                 if (vprot & VPROT_EXEC || force_exec_prot) mprotect_range( base, size, 0, 0 );
             }
@@ -5553,6 +6379,28 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         VIRTUAL_DEBUG_DUMP_VIEW( view );
         dump_memory_statistics();
     }
+#ifdef __horizon__
+    if (status == STATUS_NO_MEMORY)
+    {
+        static LONG dumps;
+        ERR( "out of memory for allocation, base %p size %08lx limit %lx-%lx\n", base, size,
+             (unsigned long)limit_low, (unsigned long)limit_high );
+        if (InterlockedIncrement( &dumps ) <= 2) horizon_dump_views( size );
+    }
+    else if (!status)
+    {
+        /* the pool ran out but hzposix lent never-written memory: dump at the first loans, since the
+         * out-of-memory dump may never come (boot 1218h) */
+        static unsigned int dumped_at;
+        unsigned int lends = hz_lend_count();
+        if (lends && dumped_at < 2 && lends != dumped_at)
+        {
+            dumped_at = lends > 1 ? 2 : 1;
+            ERR( "after %u loans of never-written memory:\n", lends );
+            horizon_dump_views( size );
+        }
+    }
+#endif
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 
@@ -5579,6 +6427,29 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
     ULONG_PTR limit;
 
     TRACE("%p %p %08lx %x %08x\n", process, *ret, *size_ptr, type, protect );
+
+#ifdef __horizon__
+    /* boot 72: memory ran out to ~160 MiB of views per x86 thread, partly unknown 32 MiB reservations.
+     * Who asks for >= 8 MiB: the PE caller (syscall frame lr) and up to 4 frames of its fp chain, read
+     * only inside this thread's stack (no fault: Horizon can't take one). */
+    if (*size_ptr >= 4 * 1024 * 1024 && process == NtCurrentProcess())  /* 1217w: 259 views of 4 MiB */
+    {
+        const ULONG64 *frame = (const ULONG64 *)get_syscall_frame();
+        ULONG_PTR lo = (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit, hi = (ULONG_PTR)NtCurrentTeb()->Tib.StackBase;
+        ULONG64 fp = frame[0xe8 / 8], ret_addr[4] = { 0 };
+        int i;
+
+        for (i = 0; i < 4 && fp >= lo && fp + 16 <= hi && !(fp & 7); i++)
+        {
+            ret_addr[i] = ((const ULONG64 *)fp)[1];
+            fp = ((const ULONG64 *)fp)[0];
+        }
+        TRACE( "big alloc %lu KiB type %#x prot %#x zero_bits %#lx: lr %#llx, callers %#llx %#llx %#llx %#llx\n",
+             (unsigned long)(*size_ptr >> 10), type, protect, (unsigned long)zero_bits,
+             (unsigned long long)frame[0xf0 / 8], (unsigned long long)ret_addr[0], (unsigned long long)ret_addr[1],
+             (unsigned long long)ret_addr[2], (unsigned long long)ret_addr[3] );
+    }
+#endif
 
     if (!*size_ptr) return STATUS_INVALID_PARAMETER;
     if (zero_bits > 21 && zero_bits < 32) return STATUS_INVALID_PARAMETER_3;
@@ -5766,6 +6637,57 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
 }
 
 
+#ifdef __horizon__
+/* Quarantine of big releases (virtual_mutex held). Boots 1218k/l died writing into a 16 MiB block right
+ * after its MEM_RELEASE (released in 8 + 16 MiB pairs, like Bink's buffers): on Windows a late writer
+ * most likely lands in the next allocation at the same address, here in unmapped memory, which ends the
+ * process. A whole-view release of 8 MiB or more in the lazy region keeps its memory until newer ones
+ * push it out (QUARANTINE_BYTES), or until something wants its addresses.
+ * shortcut: no time limit and no flush when the pool runs out (lending covers that), add if it bites. */
+#define QUARANTINE_MAX 32
+#define QUARANTINE_BYTES ((SIZE_T)128 << 20)
+static struct { char *base; SIZE_T size; } quarantine[QUARANTINE_MAX];
+static unsigned int quarantine_count;
+static SIZE_T quarantine_bytes;
+
+static void quarantine_drop( unsigned int i )
+{
+    struct file_view *view = find_view( quarantine[i].base, 0 );
+    if (view && view->base == quarantine[i].base && view->size == quarantine[i].size) delete_view( view );
+    quarantine_bytes -= quarantine[i].size;
+    memmove( &quarantine[i], &quarantine[i + 1], (quarantine_count - i - 1) * sizeof(quarantine[0]) );
+    quarantine_count--;
+}
+
+/* A view the process released: keep it mapped for a while. FALSE if it does not qualify. */
+static BOOL quarantine_put( struct file_view *view )
+{
+    if (view->size < ((SIZE_T)8 << 20) || view->size > QUARANTINE_BYTES || !horizon_lazy_end ||
+        view->base < horizon_lazy_start || (char *)view->base + view->size > (char *)horizon_lazy_end)
+        return FALSE;
+    while (quarantine_count && (quarantine_count == QUARANTINE_MAX || quarantine_bytes + view->size > QUARANTINE_BYTES))
+        quarantine_drop( 0 );
+    quarantine[quarantine_count].base = view->base;
+    quarantine[quarantine_count].size = view->size;
+    quarantine_count++;
+    quarantine_bytes += view->size;
+    return TRUE;
+}
+
+/* Free for real the quarantined views overlapping [base, base + size). */
+static void quarantine_flush( const void *base, SIZE_T size )
+{
+    unsigned int i = 0;
+    while (i < quarantine_count)
+    {
+        if ((const char *)quarantine[i].base < (const char *)base + size &&
+            (const char *)base < quarantine[i].base + quarantine[i].size)
+            quarantine_drop( i );
+        else i++;
+    }
+}
+#endif
+
 /***********************************************************************
  *             NtFreeVirtualMemory   (NTDLL.@)
  *             ZwFreeVirtualMemory   (NTDLL.@)
@@ -5829,9 +6751,24 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     {
     case MEM_DECOMMIT:
         status = decommit_pages( view, base, size );
+#ifdef __horizon__
+        /* boot 1218k died writing to a 4 MiB-aligned page committed at the last dump: see what gets freed */
+        if (size >= ((SIZE_T)1 << 20))
+            TRACE( "decommit %p-%p (%lu KiB) in view %p: %x\n", base, (char *)base + size, (unsigned long)(size >> 10),
+                 view->base, status );
+#endif
         break;
     case MEM_RELEASE:
         if (!size) size = view->size;
+#ifdef __horizon__
+        if (size >= ((SIZE_T)1 << 20))
+            TRACE( "release %p-%p (%lu KiB)\n", base, (char *)base + size, (unsigned long)(size >> 10) );
+        if (base == view->base && size == view->size && quarantine_put( view ))
+        {
+            status = STATUS_SUCCESS;
+            break;
+        }
+#endif
         status = free_pages( view, base, size );
         break;
     case MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER:

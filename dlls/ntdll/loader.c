@@ -52,11 +52,11 @@ WINE_DECLARE_DEBUG_CHANNEL(imports);
 
 #ifdef __i386__
 static const WCHAR pe_dir[] = L"\\i386-windows";
-#elif defined __x86_64__
+#elif defined __x86_64__ && !defined __arm64ec__  /* ARM64EC: the ARM64X modules live in aarch64-windows */
 static const WCHAR pe_dir[] = L"\\x86_64-windows";
 #elif defined __arm__
 static const WCHAR pe_dir[] = L"\\arm-windows";
-#elif defined __aarch64__
+#elif defined __aarch64__ || defined __arm64ec__
 static const WCHAR pe_dir[] = L"\\aarch64-windows";
 #else
 static const WCHAR pe_dir[] = L"";
@@ -1504,19 +1504,29 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
  * Free the module TLS slot on unload.
  * The loader_section must be locked while calling this function.
  */
+/* The TLS directory saved at load: like Windows, later steps do not read the PE header again (a module
+ * may rewrite its own header, e.g. Steamgrator's steamclient while the SteamStub checks it). */
+static IMAGE_TLS_DIRECTORY *module_tls_dir( const LDR_DATA_TABLE_ENTRY *mod )
+{
+    ULONG i;
+
+    for (i = 0; i < tls_module_count; i++)
+        if (tls_dirs[i].AddressOfIndex >= (ULONG_PTR)mod->DllBase &&
+            tls_dirs[i].AddressOfIndex < (ULONG_PTR)mod->DllBase + mod->SizeOfImage)
+            return &tls_dirs[i];
+    return NULL;
+}
+
 static void free_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 {
-    const IMAGE_TLS_DIRECTORY *dir;
-    ULONG i, size;
+    IMAGE_TLS_DIRECTORY *dir;
 
     if (mod->TlsIndex != -1)
         return;
-    if (!(dir = RtlImageDirectoryEntryToData( mod->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_TLS, &size )))
+    if (!(dir = module_tls_dir( mod )))
         return;
 
-    i = *(ULONG*)dir->AddressOfIndex;
-    assert( i < tls_module_count );
-    memset( &tls_dirs[i], 0, sizeof(tls_dirs[i]) );
+    memset( dir, 0, sizeof(*dir) );
 }
 
 
@@ -1729,13 +1739,12 @@ static NTSTATUS alloc_thread_tls(void)
 /*************************************************************************
  *              call_tls_callbacks
  */
-static void call_tls_callbacks( HMODULE module, UINT reason )
+static void call_tls_callbacks( const LDR_DATA_TABLE_ENTRY *mod, UINT reason )
 {
-    const IMAGE_TLS_DIRECTORY *dir;
+    HMODULE module = mod->DllBase;
+    const IMAGE_TLS_DIRECTORY *dir = module_tls_dir( mod );
     const PIMAGE_TLS_CALLBACK *callback;
-    ULONG dirsize;
 
-    dir = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_TLS, &dirsize );
     if (!dir || !dir->AddressOfCallBacks) return;
 
     for (callback = (const PIMAGE_TLS_CALLBACK *)dir->AddressOfCallBacks; *callback; callback++)
@@ -1772,7 +1781,7 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
     /* Skip calls for modules loaded with special load flags */
 
     if (wm->ldr.Flags & (LDR_DONT_RESOLVE_REFS | LDR_DONT_CALL_DLLMAIN)) return STATUS_SUCCESS;
-    if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, reason );
+    if (wm->ldr.TlsIndex == -1) call_tls_callbacks( &wm->ldr, reason );
     if (!entry) return STATUS_SUCCESS;
 
     if (TRACE_ON(relay))
@@ -4127,8 +4136,25 @@ void WINAPI LdrShutdownProcess(void)
  */
 void WINAPI RtlExitUserProcess( DWORD status )
 {
-    RtlEnterCriticalSection( &loader_section );
-    RtlAcquirePebLock();
+    /* Horizon port (boot 38; the PE side has no __horizon__): ExitProcess hung before NtTerminateProcess. Say who holds the loader
+     * lock, if anyone, before waiting on it. */
+    if (!RtlTryEnterCriticalSection( &loader_section ))
+    {
+        ERR( "exit %lu: loader lock held by thread %04lx (count %ld), waiting\n", status,
+             HandleToULong( loader_section.OwningThread ), loader_section.RecursionCount );
+        RtlEnterCriticalSection( &loader_section );
+    }
+    ERR( "exit %lu: loader lock taken\n", status );
+    {
+        RTL_CRITICAL_SECTION *peb_lock = NtCurrentTeb()->Peb->FastPebLock;
+        if (!RtlTryEnterCriticalSection( peb_lock ))
+        {
+            ERR( "exit %lu: PEB lock held by thread %04lx (count %ld, lock count %ld), waiting\n", status,
+                 HandleToULong( peb_lock->OwningThread ), peb_lock->RecursionCount, peb_lock->LockCount );
+            RtlEnterCriticalSection( peb_lock );
+        }
+    }
+    ERR( "exit %lu: PEB lock taken\n", status );
     NtTerminateProcess( 0, status );
     LdrShutdownProcess();
     for (;;) NtTerminateProcess( GetCurrentProcess(), status );
@@ -4172,7 +4198,7 @@ void WINAPI LdrShutdownThread(void)
                             DLL_THREAD_DETACH, NULL );
         }
 
-        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_THREAD_DETACH );
+        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( &wm->ldr, DLL_THREAD_DETACH );
     }
 
     RtlAcquirePebLock();
@@ -4787,7 +4813,7 @@ void loader_init( CONTEXT *context, void **entry )
             NtTerminateProcess( GetCurrentProcess(), status );
         }
         release_address_space();
-        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_PROCESS_ATTACH );
+        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( &wm->ldr, DLL_PROCESS_ATTACH );
         if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
 
         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
@@ -4798,7 +4824,7 @@ void loader_init( CONTEXT *context, void **entry )
         if ((status = alloc_thread_tls()) != STATUS_SUCCESS)
             NtTerminateThread( GetCurrentThread(), status );
         thread_attach();
-        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_THREAD_ATTACH );
+        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( &wm->ldr, DLL_THREAD_ATTACH );
     }
 
     RtlLeaveCriticalSection( &loader_section );

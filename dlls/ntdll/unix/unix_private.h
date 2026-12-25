@@ -366,6 +366,17 @@ extern NTSTATUS sync_ioctl( HANDLE file, ULONG code, void *in_buffer, ULONG in_s
 extern NTSTATUS cdrom_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                                        IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
                                        UINT in_size, void *out_buffer, UINT out_size );
+/* hidpad.c (Horizon): the console pad as a HID device; STATUS_NOT_FOUND when not about it */
+extern NTSTATUS hidpad_create_file( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                    IO_STATUS_BLOCK *io, ULONG options );
+extern NTSTATUS hidpad_ioctl( HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io, ULONG code, void *in_buffer,
+                              ULONG in_size, void *out_buffer, ULONG out_size );
+extern void hidpad_close( HANDLE handle );
+extern NTSTATUS hidpad_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, ULONG_PTR cvalue, IO_STATUS_BLOCK *io,
+                             void *buffer, ULONG length );
+extern NTSTATUS hidpad_cancel( HANDLE handle, IO_STATUS_BLOCK *io );
+extern void hidpad_pump(void);  /* called by the driver (horizon_drv.c) */
+extern void hidpad_add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULONG info, BOOL async );  /* file.c */
 extern NTSTATUS serial_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                                         IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
                                         UINT in_size, void *out_buffer, UINT out_size );
@@ -430,6 +441,12 @@ extern void call_raise_user_exception_dispatcher(void);
 extern const char * wine_debuginfostr_pc(void *pc);
 
 #define TICKSPERSEC 10000000
+#ifdef __horizon__
+extern LONGLONG horizon_qpc_bias(void);  /* sync.c */
+extern void horizon_ring_suspend( TEB *teb );              /* signal_arm64.c */
+extern BOOL horizon_suspend_pending( BOOL rung_only );
+extern void horizon_suspend_in_syscall( BOOL rung_only );
+#endif
 #define NSECPERSEC 1000000000
 #define SECS_1601_TO_1970  ((369 * 365 + 89) * (ULONGLONG)86400)
 

@@ -289,10 +289,20 @@ static inline unsigned int wait_reply( struct __server_request_info *req )
 /***********************************************************************
  *           server_call_unlocked
  */
+#ifdef __horizon__
+/* Horizon (Switch 2): the NRO's profiler (horizon/src/nro_main.c) counts server calls by name and
+ * thread, with their round-trip time (boot 1219j: the game's main thread waited mostly on this socket) */
+extern unsigned long long horizon_server_call_ticks( void );
+extern void horizon_server_call_note( const char *name, unsigned int tid, unsigned long long start );
+#endif
+
 unsigned int server_call_unlocked( void *req_ptr )
 {
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
+#ifdef __horizon__
+    unsigned long long start = horizon_server_call_ticks();
+#endif
 
     FTRACE_BLOCK_START("req %s", req->name)
     TRACE_(client)("%s start\n", req->name); \
@@ -300,6 +310,9 @@ unsigned int server_call_unlocked( void *req_ptr )
         ret = wait_reply( req );
     TRACE_(client)("%s end\n", req->name);
     FTRACE_BLOCK_END()
+#ifdef __horizon__
+    horizon_server_call_note( req->name, HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), start );
+#endif
     return ret;
 }
 
@@ -1410,6 +1423,27 @@ static void server_connect_error( const char *serverdir )
  *
  * Attempt to connect to an existing server socket.
  */
+#ifdef __horizon__
+/* Horizon: one process, the wineserver is a thread of it (horizon/README.md, "wineserver"). There
+ * is no master socket in the filesystem: the glue hands us one end of an hzposix socketpair whose
+ * other end the server thread already treats as an accepted connection. */
+extern int horizon_server_connect(void);
+
+static int server_connect(void)
+{
+    int s;
+
+    /* the prefix (dosdevices, drive_c) must exist before the server thread starts: it loads the
+     * registry from it at once. Drive letters are devices, not symlinks (horizon_dosdev.c).
+     * The cwd stays in the prefix: it is process-wide here, and the server thread reads and
+     * writes the registry by fchdir(config_dir_fd) + relative names, which a fchdir back to the
+     * starting directory would race. */
+    initial_cwd = setup_config_dir();
+    s = horizon_server_connect();
+    if (s == -1) fatal_perror( "horizon_server_connect" );
+    return s;
+}
+#else
 static int server_connect(void)
 {
     struct sockaddr_un addr;
@@ -1478,6 +1512,7 @@ static int server_connect(void)
     }
     server_connect_error( server_dir );
 }
+#endif  /* __horizon__ */
 
 
 #ifdef __APPLE__
@@ -1540,6 +1575,8 @@ static int get_unix_tid(void)
     int ret = -1;
 #ifdef HAVE_PTHREAD_GETTHREADID_NP
     ret = pthread_getthreadid_np();
+#elif defined(__horizon__)
+    ret = gettid();  /* horizon_gettid: kernel thread id */
 #elif defined(linux)
     ret = syscall( __NR_gettid );
 #elif defined(__sun)
@@ -1589,9 +1626,17 @@ static int init_thread_pipe(void)
  *
  * Close server socket and exit process normally.
  */
+#ifdef __horizon__
+/* horizon/src/nro_main.c: exit on a stack outside the memory the NRO gives back to hbloader */
+extern void horizon_exit( int status ) __attribute__((noreturn));
+#endif
+
 void process_exit_wrapper( int status )
 {
     close( fd_socket );
+#ifdef __horizon__
+    horizon_exit( status );
+#endif
     exit( status );
 }
 
@@ -1966,6 +2011,8 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
     if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
         return STATUS_SUCCESS;
 
+    hidpad_close( handle );  /* Horizon: the console pad's HID device (hidpad.c) */
+
     /* hold fd_cache_mutex to prevent the fd from being added again between the
      * call to remove_fd_from_cache and close_handle */
     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
@@ -1974,6 +2021,12 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
      * retrieve it again */
     fd = remove_fd_from_cache( handle );
     close_inproc_sync( handle );
+#ifdef __horizon__
+    /* before the request, not after: the server deletes a delete-on-close file in it, and Horizon's FS
+     * does not delete a file that is still open */
+    if (fd != -1) close( fd );
+    fd = -1;
+#endif
 
     SERVER_START_REQ( close_handle )
     {

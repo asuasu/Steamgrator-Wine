@@ -832,6 +832,7 @@ HWND get_desktop_window(void)
 
     if (!thread_info->top_window)
     {
+#ifndef __horizon__
         static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
             '\\','s','y','s','t','e','m','3','2','\\','e','x','p','l','o','r','e','r','.','e','x','e',0};
         static const WCHAR cmdlineW[] = {'"','C',':','\\','w','i','n','d','o','w','s','\\',
@@ -900,6 +901,8 @@ HWND get_desktop_window(void)
             NtClose( process );
         }
         else ERR_(win)( "failed to start explorer %x\n", status );
+#endif  /* Horizon: one process, no explorer; the server makes the desktop window below and the
+         * display driver is linked in (horizon/drv/horizon_drv.c) */
 
         SERVER_START_REQ( get_desktop_window )
         {
