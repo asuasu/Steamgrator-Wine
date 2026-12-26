@@ -24,6 +24,7 @@
 #endif
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
@@ -63,6 +64,9 @@ struct oss_stream
 
     BYTE *local_buffer, *tmp_buffer;
     INT32 getbuf_last; /* <0 when using tmp_buffer */
+#ifdef __horizon__
+    UINT32 max_block;
+#endif
 
     pthread_mutex_t lock;
 };
@@ -73,6 +77,17 @@ static const REFERENCE_TIME def_period = 100000;
 static const REFERENCE_TIME min_period = 50000;
 
 static ULONG_PTR zero_bits = 0;
+
+#ifdef __horizon__
+/* A game that writes blocks of its own size waits for a whole free block. With 1024 frames in a 40 ms buffer the next
+ * one came too late and the sound broke up 400 times a minute. Exactly three periods, the least mmdevapi gives, is
+ * what FAudio asks for: it writes one period at a time and needs no more. */
+static REFERENCE_TIME stream_duration(REFERENCE_TIME duration, REFERENCE_TIME period)
+{
+    static const REFERENCE_TIME min_duration = 600000;
+    return duration != 3 * period && duration < min_duration ? min_duration : duration;
+}
+#endif
 
 static NTSTATUS oss_not_implemented(void *args)
 {
@@ -546,6 +561,7 @@ static NTSTATUS oss_create_stream(void *args)
     struct oss_stream *stream;
     oss_audioinfo ai;
     SIZE_T size;
+    REFERENCE_TIME duration = params->duration;
 
     params->result = S_OK;
 
@@ -599,7 +615,14 @@ static NTSTATUS oss_create_stream(void *args)
     stream->period = params->period;
     stream->period_frames = muldiv(params->fmt->nSamplesPerSec, params->period, 10000000);
 
-    stream->bufsize_frames = muldiv(params->duration, params->fmt->nSamplesPerSec, 10000000);
+#ifdef __horizon__
+    if(params->flow == eRender && params->share == AUDCLNT_SHAREMODE_SHARED)
+        duration = stream_duration(duration, params->period);
+    fprintf(stderr, "horizon audio: stream of %u Hz, %u ch: buffer of %u ms asked, %u ms given, period %u us\n",
+            (UINT)params->fmt->nSamplesPerSec, params->fmt->nChannels, (UINT)(params->duration / 10000),
+            (UINT)(duration / 10000), (UINT)(params->period / 10));
+#endif
+    stream->bufsize_frames = muldiv(duration, params->fmt->nSamplesPerSec, 10000000);
     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
     size = stream->bufsize_frames * params->fmt->nBlockAlign;
@@ -992,6 +1015,14 @@ static NTSTATUS oss_release_render_buffer(void *args)
 
     if(!stream->getbuf_last)
         return oss_unlock_result(stream, &params->result, AUDCLNT_E_OUT_OF_ORDER);
+
+#ifdef __horizon__
+    if(written_frames > stream->max_block){
+        stream->max_block = written_frames;
+        fprintf(stderr, "horizon audio: the game writes blocks of %u frames in a buffer of %u\n",
+                written_frames, stream->bufsize_frames);
+    }
+#endif
 
     if(written_frames > (stream->getbuf_last >= 0 ? stream->getbuf_last : -stream->getbuf_last))
         return oss_unlock_result(stream, &params->result, AUDCLNT_E_INVALID_SIZE);
