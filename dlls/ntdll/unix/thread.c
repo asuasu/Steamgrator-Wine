@@ -1145,8 +1145,7 @@ static void start_thread( TEB *teb )
     thread_data->pthread_id = pthread_self();
     pthread_setspecific( teb_key, teb );
 #ifdef __horizon__
-    /* known to hzposix: at process exit nro_main pauses every other thread before it takes the
-     * memory back (hz_thread_pause_others), so none runs on unmapped code */
+    /* lets nro_main pause this thread at exit, before the memory goes away */
     hz_thread_attach();
 #endif
     server_init_thread( thread_data->start, &suspend );
@@ -1466,11 +1465,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     pthread_attr_init( &pthread_attr );
 #ifdef __horizon__
-    /* libnx's threadCreate maps a caller's stack with svcMapMemory, which only takes heap pages;
-     * the kernel stack lives in the arena (memory RO mapped), so the thread was never created
-     * (wintest, boot 21: CreateThread x4 -> 0). The pthread gets its own small stack instead:
-     * start_thread only runs on it until signal_start_thread moves to the syscall frame at the top
-     * of the kernel stack, where all later unix code runs. */
+    /* threadCreate can't map a stack from the arena, so the pthread gets a small one of its own.
+     * It is only used until signal_start_thread moves to the kernel stack. */
     pthread_attr_setstacksize( &pthread_attr, 0x10000 );
 #else
     pthread_attr_setstack( &pthread_attr, thread_data->kernel_stack, kernel_stack_size );
@@ -1516,9 +1512,8 @@ void abort_thread( int status )
 void abort_process( int status )
 {
 #ifdef __horizon__
-    /* TerminateProcess on itself (Unity's quit). _exit here is libnx's exit without the atexit handlers:
-     * the SD went away with the server and every other thread still running (2168-0002 in _write_r), and
-     * the next program (horizon_chain.c) was never asked for. */
+    /* _exit skips the atexit handlers: other threads would still run without the SD, and the next program would
+     * never start. */
     process_exit_wrapper( get_unix_exit_code( status ));
 #endif
     _exit( get_unix_exit_code( status ));
@@ -1723,16 +1718,12 @@ NTSTATUS WINAPI NtSuspendThread( HANDLE handle, ULONG *ret_count )
     if (ret == STATUS_PENDING && wait_handle)
     {
 #ifdef __horizon__
-        /* steamgrator-switch2: Horizon has no signals, so a thread that is neither in a server wait nor
-         * reaching a suspend point (one blocked in a unix call, like winegstreamer's waits on GStreamer)
-         * never completes its suspend, and this waited forever. FEX suspends every thread before
-         * NtTerminateProcess, so "End game" hung after RtlExitUserProcess (boots 88-100). Wait a while,
-         * then report the thread suspended: it is, as far as the server goes (its suspend count is
-         * taken), and it stops at its next suspend point. The wait handle stays open. */
+        /* A thread blocked in a unix call never completes its suspend (no signals). Wait a while, then report it
+         * suspended: it stops at its next suspend point. */
         LARGE_INTEGER timeout = { .QuadPart = -500 * 10000 };
         THREAD_BASIC_INFORMATION info;
 
-        /* a thread running x86 code stops at FEX's next block boundary (signal_arm64.c) */
+        /* x86 code stops at FEX's next block boundary (signal_arm64.c) */
         if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ) &&
             info.TebBaseAddress && info.TebBaseAddress != NtCurrentTeb())
             horizon_ring_suspend( info.TebBaseAddress );
@@ -1945,9 +1936,7 @@ NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, USHORT ma
 
 #ifdef __horizon__
         {
-            /* the thread gives its context when it stops (horizon_suspend_in_syscall): say so when
-             * that takes long instead of waiting in silence (a suspend it never served froze Unity's
-             * garbage collector, logs_new1) */
+            /* the thread gives its context when it stops: log it when that takes long */
             LARGE_INTEGER timeout = { .QuadPart = -2000 * 10000 };
             unsigned int waited = 0;
             while (NtWaitForSingleObject( context_handle, FALSE, &timeout ) == STATUS_TIMEOUT)

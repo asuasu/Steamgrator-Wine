@@ -1,6 +1,4 @@
-/* Signals as an in-process dispatcher, all on the calling thread: hz_raise, hz_pthread_kill to self,
- * and hz_deliver_fault for software-raised faults (FEX's explicit guest checks). No hardware fault
- * ever reaches the process on Horizon (it dies), so nothing here is entered from an exception. */
+/* Horizon kills the process on a hardware fault, so signals only come from the calling thread itself */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +22,7 @@ int hz_sigaction(int sig, const struct hz_sigaction *act, struct hz_sigaction *o
     return 0;
 }
 
-/* Call the handler; returns -1 if there is none (default or ignore). */
+/* -1 if there is no handler */
 static int dispatch(int sig, hz_siginfo_t *info, hz_ucontext_t *uc)
 {
     hzb_mutex_lock(&lock);
@@ -50,7 +48,7 @@ int hz_deliver_fault(int sig, hz_siginfo_t *info, hz_ucontext_t *uc)
     return ignored ? -1 : dispatch(sig, info, uc); /* an ignored fault would just refault */
 }
 
-/* Asynchronous delivery to the current thread: default action of everything but these is to die. */
+/* default action of everything but these is to die */
 static void deliver(int sig)
 {
     hz_siginfo_t info;
@@ -59,9 +57,7 @@ static void deliver(int sig)
     memset(&uc, 0, sizeof(uc));
     info.si_signo = sig;
     info.si_code = HZ_SI_TKILL;
-    /* shortcut: uc carries no register state for raise/pthread_kill (Wine needs it for faults,
-     * which the caller of hz_deliver_fault fills, and for SIGUSR1 suspend, replaced by
-     * hz_thread_suspend / hz_thread_get_context). */
+    /* TODO: uc has no registers here, only hz_deliver_fault callers fill them */
     if (dispatch(sig, &info, &uc) && sig != HZ_SIGCHLD) abort();
 }
 
@@ -103,7 +99,6 @@ int hz_pthread_kill(uint64_t thread, int sig)
 {
     if (sig < 0 || sig >= HZ_NSIG) return EINVAL;
     if (thread == hzb_thread_id()) return sig ? (hz_raise(sig), 0) : 0;
-    /* Another thread: Horizon cannot make it run a handler (no way to set its registers, and no
-     * fault/interrupt delivery). Wine's SIGUSR1 suspend uses hz_thread_suspend (thread.c) instead. */
+    /* Horizon can't make another thread run a handler. Wine suspends with hz_thread_suspend instead */
     return ENOSYS;
 }

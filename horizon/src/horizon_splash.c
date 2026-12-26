@@ -1,12 +1,6 @@
-/* horizon_splash.c: the picture shown while a game starts (horizon_video.c puts it on the screen).
- *
- * Between the app's exit and the game's first frame Wine loads for many seconds with nothing to show, which
- * looked like a hang. This draws the app's own "starting" popup (app/romfs/theme/shell.rcss, #start-*: keep
- * the numbers equal) over a plain background: the game's cover, "Starting", its name and a moving bar.
- * The app leaves the texts in launch.env (SG_SPLASH_TITLE, SG_SPLASH_NAME) and the cover in
- * sdmc:/steamgrator/wine/splash.bin; the fonts are the ones it exports for the achievement notification.
- * Whatever is missing is left out. Only plain C and FreeType: horizon/test/splash_test.c draws it on
- * the PC. Compiled WITHOUT -include horizon.h. */
+/* Shown while a game starts, Wine loads for long enough to look like a hang.
+ * Keep the numbers equal to #start-* in app/romfs/theme/shell.rcss. Anything missing is left out.
+ * Plain C and FreeType only, splash_test.c runs it on the PC. Build without -include horizon.h. */
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -25,7 +19,7 @@ enum { BOX_X = 330, BOX_Y = 216, BOX_W = 620, BOX_H = 288, BOX_R = 12, BOX_B = 2
        TEXT_X = BOX_X + 212, TEXT_W = 384,
        BAR_X = TEXT_X, BAR_Y = BOX_Y + 226, BAR_W = 384, BAR_H = 8, FILL_W = 110, BAR_MS = 1800 };
 
-static uint32_t mix( uint32_t d, uint32_t s, unsigned int a )  /* a 0..255 */
+static uint32_t mix( uint32_t d, uint32_t s, unsigned int a )
 {
     uint32_t r = ((s & 0xff) * a + (d & 0xff) * (255 - a)) / 255;
     uint32_t g = ((s >> 8 & 0xff) * a + (d >> 8 & 0xff) * (255 - a)) / 255;
@@ -33,7 +27,6 @@ static uint32_t mix( uint32_t d, uint32_t s, unsigned int a )  /* a 0..255 */
     return 0xff000000u | b << 16 | g << 8 | r;
 }
 
-/* a filled rectangle with round corners, smooth edges */
 static void round_rect( uint32_t *px, int x, int y, int w, int h, float r, uint32_t c )
 {
     int i, j;
@@ -49,12 +42,12 @@ static void round_rect( uint32_t *px, int x, int y, int w, int h, float r, uint3
         }
 }
 
-/* ---- text: each character from the first font that has it */
+/* each character comes from the first font that has it */
 #define FONTS 5
 static FT_Library ft;
 static FT_Face faces[FONTS];
 
-static unsigned int next_char( const char **p )  /* UTF-8; bad bytes come out as they are */
+static unsigned int next_char( const char **p )
 {
     const unsigned char *s = (const unsigned char *)*p;
     int n = s[0] >= 0xf0 ? 3 : s[0] >= 0xe0 ? 2 : s[0] >= 0xc0 ? 1 : 0, i;
@@ -68,7 +61,6 @@ static unsigned int next_char( const char **p )  /* UTF-8; bad bytes come out as
     return c;
 }
 
-/* one character: drawn when px, its advance returned */
 static int glyph( uint32_t *px, int x, int base, unsigned int c, int size, uint32_t colour )
 {
     unsigned int g = 0;
@@ -93,7 +85,7 @@ static int glyph( uint32_t *px, int x, int base, unsigned int c, int size, uint3
 
 static int text_w = TEXT_W;
 
-/* text in at most lines lines of text_w px, broken at spaces (anywhere without one), "..." when cut */
+/* breaks at spaces (anywhere without one), ellipsis when cut */
 static void text( uint32_t *px, int x, int base, const char *s, int size, int line_h, int lines, uint32_t colour )
 {
     while (*s && lines-- > 0)
@@ -183,7 +175,6 @@ static void fonts_close(void)
     pthread_mutex_unlock( &fonts_lock );
 }
 
-/* "The connection to the PC was lost" (horizon_remote.c): the same popup with only text. malloc'd, or NULL */
 uint32_t *horizon_notice_create( const char *title, const char *body, const char *fonts )
 {
     uint32_t *px = malloc( W * H * sizeof(*px) );
@@ -205,7 +196,7 @@ uint32_t *horizon_notice_create( const char *title, const char *body, const char
     return px;
 }
 
-/* The whole picture, once: malloc'd W x H pixels, or NULL. fonts: "...font%d.ttf". */
+/* malloc'd W x H pixels, or NULL. fonts: a "font%d.ttf" path pattern. */
 uint32_t *horizon_splash_create( const char *title, const char *name, const char *cover_path, const char *fonts )
 {
     uint32_t *px = malloc( W * H * sizeof(*px) );
@@ -226,7 +217,7 @@ uint32_t *horizon_splash_create( const char *title, const char *name, const char
     return px;
 }
 
-/* the bar where it is ms after the start; nothing else changes */
+/* ms since the start; only the bar changes */
 void horizon_splash_animate( uint32_t *px, uint64_t ms )
 {
     bar( px, ms );

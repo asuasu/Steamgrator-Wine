@@ -1,6 +1,5 @@
-# Autoconf cache for the Horizon target (CONFIG_SITE, set by horizon/build.sh).
-# configure's "char f();" link probes clash with the prototypes that -include horizon.h brings in,
-# and some functions only exist as horizon_* / hz_* renames. State the answers instead of probing.
+# Autoconf cache for Horizon. configure's "char f();" probes clash with horizon.h's prototypes
+# and some functions only exist as renames, so give the answers here.
 ac_cv_func_pthread_create=yes
 ac_cv_search_dlopen='none required'
 ac_cv_search_clock_gettime='none required'

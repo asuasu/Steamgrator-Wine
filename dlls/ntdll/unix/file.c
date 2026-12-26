@@ -2452,7 +2452,7 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, const char *dir_p
     const char *stat_name = names->unix_name;
     int gfi;
 #ifdef __horizon__
-    char *abs_name = NULL;  /* stat by absolute path: no process-wide fchdir into the dir (horizon/README.md) */
+    char *abs_name = NULL;  /* absolute path: fchdir is process-wide */
     if (dir_path && names->unix_name)
     {
         size_t dl = strlen( dir_path ), nl = strlen( names->unix_name );
@@ -2696,7 +2696,7 @@ static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICOD
     NTSTATUS status = STATUS_NO_MEMORY;
     DIR *dir;
 #ifdef __horizon__
-    char *dir_path = horizon_dirfd_path( fd );  /* open by absolute path: no process-wide fchdir (horizon/README.md) */
+    char *dir_path = horizon_dirfd_path( fd );  /* absolute path: fchdir is process-wide */
     dir = opendir( dir_path ? dir_path : "." );
     free( dir_path );
 #else
@@ -3025,8 +3025,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     mutex_lock( &dir_mutex );
 
 #ifdef __horizon__
-    /* No fchdir into the directory: the cwd is process-wide and the wineserver runs in a thread here
-     * (horizon/README.md). Read and stat the entries by absolute path instead. */
+    /* The cwd is process-wide and the wineserver is a thread here, so no fchdir. Use absolute paths. */
     cwd = -1;
     dir_path = horizon_dirfd_path( fd );
     if (1)
@@ -4947,7 +4946,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
     if (alloc_size) FIXME( "alloc_size not supported\n" );
 
-    /* Horizon: the console pad's HID device (hidpad.c) */
+    /* Horizon: the console pad's HID device */
     if ((status = hidpad_create_file( handle, access, attr, io, options )) != STATUS_NOT_FOUND) return status;
 
     new_attr = *attr;
@@ -6269,7 +6268,7 @@ static void add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULO
     SERVER_END_REQ;
 }
 
-/* Horizon: the console pad's HID device (hidpad.c) */
+/* Horizon: the console pad's HID device */
 void hidpad_add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULONG info, BOOL async )
 {
     add_completion( handle, value, status, info, async );
@@ -6592,7 +6591,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
 
     if (!io) return STATUS_ACCESS_VIOLATION;
 
-    /* Horizon: the console pad's HID device (hidpad.c) */
+    /* Horizon: the console pad's HID device */
     if ((status = hidpad_read( handle, event, apc, cvalue, io, buffer, length )) != STATUS_NOT_FOUND) return status;
 
     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
@@ -7182,7 +7181,7 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
     if (HandleToLong( handle ) == ~0)
         return STATUS_INVALID_HANDLE;
 
-    /* Horizon: the console pad's HID device (hidpad.c) */
+    /* Horizon: the console pad's HID device */
     if (device == FILE_DEVICE_KEYBOARD)
     {
         NTSTATUS hidpad_status = hidpad_ioctl( handle, event, io, code, in_buffer, in_size, out_buffer, out_size );
@@ -7475,7 +7474,7 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
 {
     TRACE( "%p %p\n", handle, io_status );
 
-    if (!hidpad_cancel( handle, NULL ))  /* Horizon: the console pad's HID device (hidpad.c) */
+    if (!hidpad_cancel( handle, NULL ))  /* Horizon: the console pad's HID device */
     {
         io_status->Information = 0;
         return (io_status->Status = STATUS_SUCCESS);
@@ -7492,7 +7491,7 @@ NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_
 {
     TRACE( "%p %p %p\n", handle, io, io_status );
 
-    if (!hidpad_cancel( handle, io ))  /* Horizon: the console pad's HID device (hidpad.c) */
+    if (!hidpad_cancel( handle, io ))  /* Horizon: the console pad's HID device */
     {
         io_status->Information = 0;
         return (io_status->Status = STATUS_SUCCESS);

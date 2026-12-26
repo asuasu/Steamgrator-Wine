@@ -200,8 +200,7 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     DWORD i;
 
 #ifdef __arm64ec__
-    /* steamgrator-switch2: DS3 (boot 1217i) wrote to NULL in its SteamStub-encrypted .text; the file can't show the
-     * code. Guest null accesses (FEX's explicit check): x64 registers and the decrypted bytes around RIP. */
+    /* log null accesses with the bytes around RIP, SteamStub games have .text encrypted on disk */
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
         rec->ExceptionInformation[1] < 0x10000 && context->Rip > 0x10000)
     {

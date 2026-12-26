@@ -1,5 +1,5 @@
 #include "test.h"
-#include <winsock2.h> /* Winsock SOCKETs stand in for libounce BSD sockets (fds below HZ_FD_BASE) */
+#include <winsock2.h> /* stand in for BSD sockets (fds below HZ_FD_BASE) */
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -42,7 +42,7 @@ static void send_fd(int sock, int fd, const char *payload)
     assert(hz_sendmsg(sock, &m, 0) == (hz_ssize_t)v.iov_len);
 }
 
-/* Returns bytes read; *fd = received fd or -1. */
+/* *fd = received fd or -1 */
 static hz_ssize_t recv_fd(int sock, char *buf, size_t n, int *fd)
 {
     struct hz_iovec v = { buf, n };
@@ -59,7 +59,6 @@ static hz_ssize_t recv_fd(int sock, char *buf, size_t n, int *fd)
     return r;
 }
 
-/* Loopback TCP pair: *cli connected to *srv. */
 static void tcp_pair(SOCKET *cli, SOCKET *srv)
 {
     SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -74,7 +73,7 @@ static void tcp_pair(SOCKET *cli, SOCKET *srv)
     *srv = accept(l, NULL, NULL);
     assert(*srv != INVALID_SOCKET);
     closesocket(l);
-    assert(*cli < HZ_FD_BASE && *srv < HZ_FD_BASE); /* C-library fd range, like newlib's on Horizon */
+    assert(*cli < HZ_FD_BASE && *srv < HZ_FD_BASE); /* C-library range, like newlib's */
 }
 
 static SOCKET late_sock;
@@ -103,11 +102,11 @@ static int64_t ms_since(LARGE_INTEGER t0)
     return (t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
 }
 
-/* External fds (newlib files / BSD sockets / dir fds on Horizon) through SCM_RIGHTS: CRT files here. */
+/* CRT files stand in for newlib files and sockets */
 static int ext_closes;
 static int t_dup(int fd)
 {
-    if (fd == 999) { errno = EMFILE; return -1; } /* a dup that fails: its errno reaches sendmsg */
+    if (fd == 999) { errno = EMFILE; return -1; } /* a failing dup, its errno must reach sendmsg */
     return _dup(fd);
 }
 static int t_close(int fd) { ext_closes++; return _close(fd); }
@@ -134,13 +133,13 @@ static void test_external_fds(void)
     assert(xf >= 0 && xf < HZ_FD_BASE);
     assert(hz_socketpair(HZ_AF_UNIX, HZ_SOCK_STREAM, 0, s) == 0);
 
-    /* without the port layer's ops: refused, nothing queued */
+    /* without the port's ops: refused, nothing queued */
     memcpy(HZ_CMSG_DATA(c), &xf, sizeof(int));
     errno = 0;
     assert(hz_sendmsg(s[0], &m, 0) == -1 && errno == EBADF);
     hz_set_external_fd_ops(t_dup, t_close);
 
-    /* received: a new C-library fd for the same file (shared offset), alive after the sender closes */
+    /* shares the offset and outlives the sender's close */
     send_fd(s[0], xf, "F");
     assert(recv_fd(s[1], buf, sizeof(buf), &got) == 1 && buf[0] == 'F');
     assert(got >= 0 && got < HZ_FD_BASE && got != xf);
@@ -150,7 +149,7 @@ static void test_external_fds(void)
     assert(_read(got, buf, 4) == 4 && !memcmp(buf, "abcd", 4));
     assert(ext_closes == 0);
 
-    /* never received: the dup is closed (read() discards, MSG_CTRUNC, socket closed with it queued) */
+    /* never received: the dup must be closed */
     send_fd(s[0], got, "R");
     assert(hz_read(s[1], buf, sizeof(buf)) == 1 && ext_closes == 1);
     send_fd(s[0], got, "T");
@@ -163,7 +162,6 @@ static void test_external_fds(void)
     send_fd(s[0], got, "Q");
     assert(hz_close(s[0]) == 0 && ext_closes == 2 && hz_close(s[1]) == 0 && ext_closes == 3);
 
-    /* refusals: a free shim number, a negative fd, the port's dup failing */
     assert(hz_socketpair(HZ_AF_UNIX, HZ_SOCK_STREAM, 0, s) == 0);
     int bad[] = { HZ_FD_BASE + HZ_FD_MAX - 1, -1, 999 }, want[] = { EBADF, EBADF, EMFILE };
     for (int i = 0; i < 3; i++) {
@@ -181,9 +179,7 @@ static void test_external_fds(void)
     PASS("SCM_RIGHTS of external (C-library) fds");
 }
 
-/* Stress (boot 1219a's lock split): clients ping-pong over their own socketpair with one server that
- * polls them all, as Wine's threads talk to the wineserver; a churner opens and closes pipes meanwhile,
- * so fd numbers are reused under poll and pin. */
+/* clients ping-pong with one polling server like Wine, while fd numbers get reused */
 #define STRESS_CLIENTS 8
 #define STRESS_ROUNDS 3000
 static int stress_sp[STRESS_CLIENTS][2];
@@ -198,7 +194,7 @@ static void *stress_client(void *arg)
         assert(hz_write(sp[1], req, len) == len);
         int got = 0;
         while (got < len) {
-            struct hz_pollfd pf = { sp[1], HZ_POLLIN, 0 }; /* every client is a poller too, as Wine's are */
+            struct hz_pollfd pf = { sp[1], HZ_POLLIN, 0 }; /* every client polls too, like Wine's */
             if (i & 1) assert(hz_poll(&pf, 1, -1) == 1 && (pf.revents & HZ_POLLIN));
             hz_ssize_t r = hz_read(sp[1], rep + got, sizeof(rep) - got);
             assert(r > 0);
@@ -237,13 +233,13 @@ static void *stress_churn(void *arg)
         assert(hz_write(p[1], "z", 1) == 1);
         assert(hz_poll(&pf, 1, 0) == 1);
         assert(hz_close(p[0]) == 0 && hz_close(p[1]) == 0);
-        pf.fd = p[0] + 1; /* a stale or someone else's fd: any answer, but no crash */
+        pf.fd = p[0] + 1; /* maybe stale or someone else's: any answer is fine, just no crash */
         hz_poll(&pf, 1, 0);
     }
     return NULL;
 }
 
-/* An idle poller on a pipe nobody writes: must time out, not be woken into a busy loop. */
+/* must time out, not get woken into a busy loop */
 static void *stress_idle(void *arg)
 {
     int p[2];
@@ -255,7 +251,7 @@ static void *stress_idle(void *arg)
         assert(hz_poll(&pf, 1, 20) == 0);
         wakes++;
     }
-    assert(wakes < 2000); /* ~20 ms each: a few hundred at most over the run */
+    assert(wakes < 2000);
     hz_close(p[0]); hz_close(p[1]);
     return NULL;
 }
@@ -279,7 +275,6 @@ int main(void)
     WSADATA wsa;
     assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
 
-    /* fd numbering and blocking read across threads */
     assert(hz_pipe(pfd) == 0 && pfd[0] >= HZ_FD_BASE && pfd[1] >= HZ_FD_BASE && pfd[0] != pfd[1]);
     HANDLE t = test_start(slow_writer, NULL);
     assert(hz_read(pfd[0], buf, sizeof(buf)) == 5 && !memcmp(buf, "hello", 5));
@@ -289,7 +284,7 @@ int main(void)
     assert(hz_read(5, buf, 1) == -1 && errno == EBADF);       /* newlib's range is not ours */
     PASS("pipe blocking read across threads");
 
-    /* blocking writer larger than the ring, reader drains concurrently */
+    /* bigger than the ring, so the writer blocks */
     for (size_t i = 0; i < sizeof(big); i++) big[i] = (char)(i * 31 + 3);
     t = test_start(big_reader, NULL);
     assert(hz_write(pfd[1], big, sizeof(big)) == (hz_ssize_t)sizeof(big));
@@ -308,7 +303,6 @@ int main(void)
     hz_close(pfd[1]);
     PASS("EOF / EPIPE");
 
-    /* nonblocking: EAGAIN on empty read and on full pipe; PIPE_BUF atomicity */
     assert(hz_pipe2(pfd, HZ_O_NONBLOCK | HZ_O_CLOEXEC) == 0);
     errno = 0;
     assert(hz_read(pfd[0], buf, 1) == -1 && errno == EAGAIN);
@@ -323,7 +317,6 @@ int main(void)
     assert(hz_pipe2(pfd, 0x1) == -1 && errno == EINVAL);
     PASS("nonblocking EAGAIN");
 
-    /* poll: timeout with nothing ready, then readiness */
     int sp[2];
     assert(hz_socketpair(HZ_AF_UNIX, HZ_SOCK_STREAM, 0, sp) == 0);
     struct hz_pollfd pf[2] = { { sp[0], HZ_POLLIN, 0 }, { 3, HZ_POLLIN, 0 } };
@@ -345,7 +338,6 @@ int main(void)
     assert(hz_read(sp[0], buf, sizeof(buf)) == 5);
     PASS("poll timeout and readiness");
 
-    /* select over the same fds */
     hz_fd_set rs;
     HZ_FD_ZERO(&rs);
     HZ_FD_SET(sp[0], &rs);
@@ -361,22 +353,22 @@ int main(void)
     assert(hz_read(sp[0], buf, 1) == 1);
     PASS("select");
 
-    /* socketpair + SCM_RIGHTS: the received fd is a new number for the same pipe */
+    /* the received fd is a new number for the same pipe */
     int p2[2];
     assert(hz_pipe(p2) == 0);
     send_fd(sp[0], p2[1], "req1");
     assert(hz_write(sp[0], "tail", 4) == 4);
     int got;
     memset(buf, 0, sizeof(buf));
-    assert(recv_fd(sp[1], buf, sizeof(buf), &got) == 4 && !memcmp(buf, "req1", 4)); /* stops at the end of the fd-carrying message */
+    assert(recv_fd(sp[1], buf, sizeof(buf), &got) == 4 && !memcmp(buf, "req1", 4)); /* stops at the end of the message with fds */
     assert(got >= HZ_FD_BASE && got != p2[1]);
-    assert(hz_close(p2[1]) == 0); /* sender's copy gone, received one keeps the pipe writable */
+    assert(hz_close(p2[1]) == 0); /* the received copy keeps the pipe writable */
     assert(hz_write(got, "via", 3) == 3 && hz_read(p2[0], buf, 3) == 3 && !memcmp(buf, "via", 3));
     assert(hz_close(got) == 0);
-    assert(hz_read(p2[0], buf, 1) == 0); /* last writer closed -> EOF */
+    assert(hz_read(p2[0], buf, 1) == 0); /* last writer closed, so EOF */
     hz_close(p2[0]);
     assert(recv_fd(sp[1], buf, sizeof(buf), &got) == 4 && got == -1 && !memcmp(buf, "tail", 4));
-    /* two fd-carrying messages are not merged by one read */
+    /* one read must not merge two messages with fds */
     assert(hz_pipe(p2) == 0);
     send_fd(sp[1], p2[0], "AB");
     send_fd(sp[1], p2[1], "CD");
@@ -391,7 +383,6 @@ int main(void)
 
     test_external_fds();
 
-    /* socket peer close: EOF for the reader, EPIPE for the writer, POLLHUP */
     assert(hz_close(sp[1]) == 0);
     assert(hz_read(sp[0], buf, 1) == 0);
     errno = 0;
@@ -400,7 +391,6 @@ int main(void)
     assert(hz_poll(pf, 1, 0) == 1 && (pf[0].revents & HZ_POLLHUP));
     PASS("socket peer close");
 
-    /* fcntl: access mode, O_NONBLOCK per open file description, FD_CLOEXEC per fd, F_DUPFD */
     int q[2];
     assert(hz_pipe2(q, HZ_O_CLOEXEC) == 0);
     assert(hz_fcntl(q[0], HZ_F_GETFL, 0) == HZ_O_RDONLY && hz_fcntl(q[1], HZ_F_GETFL, 0) == HZ_O_WRONLY);
@@ -419,7 +409,6 @@ int main(void)
     assert(hz_fcntl(HZ_FD_BASE + HZ_FD_MAX - 1, HZ_F_GETFL, 0) == -1 && errno == EBADF);
     PASS("fcntl");
 
-    /* dup / dup2 / dup3 */
     int d = hz_dup(q[1]);
     assert(d >= HZ_FD_BASE && d != q[1]);
     assert(hz_close(q[1]) == 0 && hz_write(d, "dup", 3) == 3); /* dup keeps the write end alive */
@@ -427,7 +416,7 @@ int main(void)
     int r2[2];
     assert(hz_pipe(r2) == 0);
     assert(hz_dup2(d, r2[1]) == r2[1]);         /* replaces r2's write end, which closes */
-    assert(hz_read(r2[0], buf, 1) == 0);          /* -> EOF on r2 */
+    assert(hz_read(r2[0], buf, 1) == 0);          /* so r2 gets EOF */
     assert(hz_write(r2[1], "x", 1) == 1 && hz_read(q[0], buf, 1) == 1 && buf[0] == 'x');
     assert(hz_dup2(d, d) == d);
     errno = 0;
@@ -442,7 +431,6 @@ int main(void)
     hz_close(q[0]);
     PASS("dup / dup2 / dup3");
 
-    /* shutdown on a shim socketpair */
     int ss[2];
     assert(hz_socketpair(HZ_AF_UNIX, HZ_SOCK_STREAM, 0, ss) == 0);
     assert(hz_write(ss[0], "bye", 3) == 3 && hz_shutdown(ss[0], HZ_SHUT_WR) == 0);
@@ -463,7 +451,6 @@ int main(void)
     hz_close(ss[0]); hz_close(ss[1]);
     PASS("shutdown");
 
-    /* mixed poll: shim pipe + C-library (BSD) socket */
     SOCKET cli, srv;
     tcp_pair(&cli, &srv);
     struct hz_pollfd mx[2] = { { q[0], HZ_POLLIN, 0 }, { (int)srv, HZ_POLLIN, 0 } };
@@ -485,7 +472,6 @@ int main(void)
     assert(hz_read(q[0], buf, sizeof(buf)) == 3);
     mx[1].events = HZ_POLLOUT;
     assert(hz_poll(mx, 2, 0) == 1 && mx[1].revents == HZ_POLLOUT);
-    /* only sockets: one blocking wait in the C library */
     struct hz_pollfd so = { (int)srv, HZ_POLLIN, 0 };
     t = test_start(late_send, NULL);
     assert(hz_poll(&so, 1, 2000) == 1 && so.revents == HZ_POLLIN);
@@ -493,7 +479,6 @@ int main(void)
     assert(recv(srv, buf, sizeof(buf), 0) == 3);
     PASS("mixed poll: shim pipe + socket");
 
-    /* select over both kinds */
     hz_fd_set rs2, ws2;
     HZ_FD_ZERO(&rs2);
     HZ_FD_ZERO(&ws2);
@@ -507,7 +492,6 @@ int main(void)
     assert(recv(srv, buf, 1, 0) == 1);
     PASS("select: shim pipe + socket");
 
-    /* fcntl O_NONBLOCK and shutdown on a socket */
     assert(hz_fcntl((int)srv, HZ_F_GETFL, 0) == HZ_O_RDWR);
     assert(hz_fcntl((int)srv, HZ_F_SETFL, HZ_O_RDWR | HZ_O_NONBLOCK) == 0);
     assert(hz_fcntl((int)srv, HZ_F_GETFL, 0) == (HZ_O_RDWR | HZ_O_NONBLOCK));

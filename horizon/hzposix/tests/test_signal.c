@@ -23,7 +23,7 @@ static void on_fault(int sig, hz_siginfo_t *info, void *ctx)
     last_info = info;
     last_uc = uc;
     hz_sigprocmask(HZ_SIG_BLOCK, NULL, &mask_in_handler);
-    uc->uc_mcontext.pc += 4; /* skip the faulting instruction, as Wine does after handling */
+    uc->uc_mcontext.pc += 4; /* skip the faulting instruction, like Wine */
     uc->uc_mcontext.regs[0] = 0x1234;
 }
 
@@ -38,7 +38,7 @@ int main(void)
     hz_sigaddset(&sa.sa_mask, HZ_SIGUSR2);
     assert(hz_sigaction(HZ_SIGSEGV, &sa, NULL) == 0);
 
-    /* a software-raised fault, as FEX's explicit guest check delivers it (no hardware faults) */
+    /* like FEX's explicit guest checks */
     hz_siginfo_t si = { 0 };
     si.si_signo = HZ_SIGSEGV;
     si.si_code = HZ_SEGV_ACCERR;
@@ -59,7 +59,7 @@ int main(void)
     assert(now == 0); /* restored after the handler */
     PASS("fault dispatch with ucontext");
 
-    /* no handler, or blocked: fatal (-1), the caller then aborts */
+    /* no handler or blocked: fatal, the caller aborts */
     assert(hz_deliver_fault(HZ_SIGBUS, &si, &uc) == -1);
     hz_sigset_t s = 0;
     hz_sigaddset(&s, HZ_SIGSEGV);
@@ -68,7 +68,6 @@ int main(void)
     hz_sigprocmask(HZ_SIG_UNBLOCK, &s, NULL);
     PASS("unhandled / blocked fault is fatal");
 
-    /* raise: immediate, or pending until unblocked */
     struct hz_sigaction su = { 0 }, old;
     su.sa_handler = on_usr;
     assert(hz_sigaction(HZ_SIGUSR1, &su, NULL) == 0);
@@ -81,7 +80,7 @@ int main(void)
     hz_sigprocmask(HZ_SIG_UNBLOCK, &s, NULL);
     assert(usr_calls == 2);
     assert(hz_pthread_kill(hz_thread_self(), HZ_SIGUSR1) == 0 && usr_calls == 3);
-    assert(hz_pthread_kill(hz_thread_self() + 1, HZ_SIGUSR1) == ENOSYS); /* other threads: hz_thread_suspend */
+    assert(hz_pthread_kill(hz_thread_self() + 1, HZ_SIGUSR1) == ENOSYS); /* other threads need hz_thread_suspend */
     errno = 0;
     assert(hz_sigaction(HZ_SIGKILL, &su, NULL) == -1 && errno == EINVAL);
     PASS("raise / sigprocmask / pthread_kill");

@@ -1,12 +1,6 @@
 #!/bin/bash
-# GStreamer for the Horizon port (winegstreamer's unix side): the GStreamer monorepo at a release tag,
-# with GLib, libffi and proxy-libintl as meson subprojects and FFmpeg from devkitPro's portlibs
-# (switch-ffmpeg 7.1), built static into one gstreamer-full library.
-#
-# Sources: py -3 horizon/fetch.py, on the host (the container has no network).
-#
-# Run in the devkit image, after horizon/build.sh's stage horizon and make -C horizon/hzposix lib (the link probes use
-# their objects):
+# Static GStreamer for winegstreamer's unix side. Get the sources with py -3 horizon/fetch.py on the host.
+# Needs horizon/build.sh's stage horizon and make -C horizon/hzposix lib first (the link probes use them):
 #   podman run --rm --network none -v <repo>:/work -w /work steamgrator-switch bash horizon/gst/build.sh
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,15 +11,10 @@ meson() { python3 -m mesonbuild.mesonmain "$@"; }
 : "${DEVKITPRO:=/opt/devkitpro}"
 export PATH=$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH
 
-# The plugins (all of them go into gstreamer-full; only these are enabled below). What winegstreamer creates (dlls/winegstreamer: decodebin, appsink/appsrc, videoconvert, audioconvert,
-# audioresample, videoflip, deinterlace, capssetter, audiobuffersplit) plus the demuxers and decoders
-# that decodebin plugs for the formats games ship (MPEG program streams, ASF/WMV, MP4, Matroska, WAV,
-# Ogg, AVI, FLV, IVF, AIFF, AU, RealMedia) and FFmpeg's decoders. gst-libav leaves Vorbis and Theora to their own
-# plugins (libvorbis and libtheora from the portlibs) and AV1 to dav1d, which only a Rust plugin wraps:
-# patch-sources.py lets it take FFmpeg's libdav1d decoder.
+# What winegstreamer creates, plus demuxers and decoders for the formats games ship.
+# gst-libav leaves Vorbis and Theora to their own plugins. For AV1, patch-sources.py lets it use libdav1d.
 
-# Small C-library gaps (gst/compat): newlib has <iconv.h> but no iconv. Linked into the probes (cross
-# file) and into wine.nro.
+# newlib has <iconv.h> but no iconv. Goes into the probes and wine.nro.
 mkdir -p "$OUT/compat"
 for c in "$ROOT"/gst/compat/*.c; do
     aarch64-none-elf-gcc -c -O2 -mcpu=cortex-a78c+crypto -mtp=soft -fPIC -ftls-model=initial-exec         -ffunction-sections -fdata-sections -Wall -I"$ROOT/gst/compat/include" -isystem "$DEVKITPRO/libounce/include" -o "$OUT/compat/$(basename "${c%.c}").o" "$c"
@@ -35,7 +24,7 @@ aarch64-none-elf-gcc-ar rcs "$OUT/compat/libgstcompat.a" "$OUT"/compat/*.o
 
 python3 "$ROOT/gst/patch-sources.py" "$SRC"
 
-# A change to this list reconfigures the existing build (options.txt holds the list it was made with).
+# options.txt holds the last list, a change here reconfigures the build.
 options=(
         --buildtype release --default-library static --wrap-mode nodownload
         -Dauto_features=disabled
@@ -73,7 +62,7 @@ options=(
 )
 set -o pipefail
 sed "s|@ROOT@|$ROOT|g" "$ROOT/gst/cross-horizon.txt" > "$ROOT/build/gst-cross.txt"
-probe=$OUT/compat/probe_stubs.o  # for the link probes only: see the file
+probe=$OUT/compat/probe_stubs.o  # for the link probes only, see the file
 probe_stubs() {
     aarch64-none-elf-gcc -c -O2 -mcpu=cortex-a78c+crypto -mtp=soft -fPIC -o "$probe" "$ROOT/gst/compat/probe/probe_stubs.c"
     aarch64-none-elf-gcc-ar rs "$OUT/compat/libgstcompat.a" "$probe"
@@ -89,8 +78,7 @@ elif [ "$(printf '%s\n' "${options[@]}")" != "$(cat "$OUT/options.txt" 2>/dev/nu
     meson setup --reconfigure "$OUT" "$SRC" "${options[@]}" 2>&1 | tee "$ROOT/build/gst-setup.log" | tail -40
     printf '%s\n' "${options[@]}" > "$OUT/options.txt"
 fi
-# Every static library (GLib, libffi, the GStreamer libraries and each plugin; gstreamer-full only
-# registers the plugins, it doesn't contain them), but no executable.
+# gstreamer-full only registers the plugins, it doesn't contain them, so build every static library.
 targets=$(ninja -C "$OUT" -t targets all | sed -n 's/^\([^:]*\.a\): .*/\1/p')
 ninja -C "$OUT" -k 0 $targets > "$ROOT/build/gst-build.log" 2>&1 && echo "gst: build ok" ||
     { grep -E "error:|FAILED" "$ROOT/build/gst-build.log" | sed 's/^.*subprojects\///' | sort | uniq -c | sort -rn | head -40; exit 1; }

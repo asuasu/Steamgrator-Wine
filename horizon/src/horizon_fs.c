@@ -1,14 +1,6 @@
-/* horizon_fs.c: directory fds, the *at calls and the process calls that newlib lacks.
- *
- * Compiled WITHOUT -include horizon.h (see horizon_posix.c). newlib declares openat, fstatat,
- * fdopendir and fchdir but nothing implements them, and libnx's open() cannot open a directory.
- * Wine needs both (file.c: case-insensitive lookups relative to a root fd, NtQueryDirectoryFile;
- * the wineserver opens directories for handles). So a directory "fd" is ours: a number in
- * [HORIZON_DIRFD_BASE, +HORIZON_DIRFD_MAX) that stands for an absolute path. Every *at call
- * builds the absolute path and calls the path-based newlib function.
- *
- * Shortcut: one global table under one lock; the path is fixed at open time (a renamed directory
- * keeps the old path, as with a deleted cwd on Linux). */
+/* newlib doesn't implement the *at calls and libnx can't open a directory, so directory fds are ours:
+ * each stands for an absolute path, fixed at open time (a rename keeps the old one).
+ * Build without -include horizon.h. */
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -35,14 +27,14 @@ int horizon_is_dirfd( int fd )
     return fd >= HORIZON_DIRFD_BASE && fd < HORIZON_DIRFD_BASE + HORIZON_DIRFD_MAX;
 }
 
-/* "sdmc:/x" or "/x" (newlib resolves it on the default device) */
+/* "sdmc:/x" or "/x" */
 static int is_absolute( const char *path )
 {
     const char *colon = strchr( path, ':' ), *slash = strchr( path, '/' );
     return path[0] == '/' || (colon && (!slash || colon < slash));
 }
 
-/* malloc'd copy of the path of a directory fd, or NULL with errno */
+/* malloc'd, or NULL with errno */
 static char *dirfd_path( int fd )
 {
     char *ret = NULL;
@@ -55,12 +47,10 @@ static char *dirfd_path( int fd )
     return ret;  /* NULL: EBADF, or ENOMEM from strdup */
 }
 
-/* Public: malloc'd absolute path of a directory fd, for NtQueryDirectoryFile to read the directory
- * without a process-wide fchdir (which would race the wineserver thread). NULL + errno otherwise. */
+/* malloc'd, or NULL + errno. Lets NtQueryDirectoryFile avoid fchdir, which would race the wineserver thread. */
 char *horizon_dirfd_path( int fd ) { return dirfd_path( fd ); }
 
-/* getcwd without the "sdmc:" device prefix libnx reports: Wine joins the cwd with names like
- * "dosdevices/c:", and libsysbase routes a path by its first ':' (horizon_dosdev.c). */
+/* no "sdmc:" prefix: libsysbase routes a path by its first ':' */
 char *horizon_getcwd( char *buf, size_t size )
 {
     char *ret = getcwd( buf, size );
@@ -70,14 +60,8 @@ char *horizon_getcwd( char *buf, size_t size )
 
 static char *resolve( int dirfd, const char *name );
 
-/* realpath: newlib's returns NULL here (boot 21: the wineserver's fd->unix_name stayed NULL, so
- * MoveFileEx failed with ERROR_INVALID_HANDLE and the delete-on-close stat(NULL) crashed). exFAT
- * has no symlinks, so the canonical path is lexical: absolute (cwd joined), no "sdmc:", no "." or
- * "..", single slashes; then the file must exist, as realpath requires. resolved NULL: malloc'd.
- * Only ENOENT/ENOTDIR mean it does not: libnx's stat opens a file to read its size, which can fail (EIO)
- * for a file that is there, e.g. one open for writing. The canonical path does not depend on it.
- * Shortcut: a ".." right after a drive device component ("dosdevices/c:") goes up lexically, where
- * Linux would follow the c: symlink first. */
+/* newlib's returns NULL. exFAT has no symlinks, so this is lexical (also for ".." after a drive).
+ * Only ENOENT/ENOTDIR mean missing: libnx's stat gives EIO for a file open for writing. */
 char *horizon_realpath( const char *path, char *resolved )
 {
     char *abs, *out, *src, *dst;
@@ -105,8 +89,8 @@ char *horizon_realpath( const char *path, char *resolved )
         if (n == 1 && seg[0] == '.') continue;
         if (n == 2 && seg[0] == '.' && seg[1] == '.')
         {
-            while (dst > out && dst[-1] != '/') dst--;  /* drop the last component */
-            if (dst > out) dst--;                       /* and its slash */
+            while (dst > out && dst[-1] != '/') dst--;
+            if (dst > out) dst--;
             continue;
         }
         *dst++ = '/';
@@ -127,7 +111,7 @@ char *horizon_realpath( const char *path, char *resolved )
             errno = err;
             return NULL;
         }
-        if (logged < 8)  /* a sample: this may be every file opened for writing */
+        if (logged < 8)  /* only a sample: this may be every file opened for writing */
         {
             logged++;
             fprintf( stderr, "horizon_realpath: %s: stat: %s (path kept)\n", out, strerror( err ) );
@@ -141,7 +125,7 @@ char *horizon_realpath( const char *path, char *resolved )
     return resolved;
 }
 
-/* malloc'd absolute path for name relative to dirfd, or NULL with errno */
+/* malloc'd, or NULL with errno */
 static char *resolve( int dirfd, const char *name )
 {
     char *base, *ret;
@@ -170,7 +154,6 @@ static char *resolve( int dirfd, const char *name )
     return ret;
 }
 
-/* takes ownership of path */
 static int new_dirfd( char *path )
 {
     int i;
@@ -185,7 +168,7 @@ static int new_dirfd( char *path )
     return -1;
 }
 
-void horizon_audio_file_opened( const char *path );  /* horizon_audio.c */
+void horizon_audio_file_opened( const char *path );
 
 int horizon_open( const char *path, int flags, ... )
 {
@@ -199,12 +182,10 @@ int horizon_open( const char *path, int flags, ... )
         mode = va_arg( ap, int );
         va_end( ap );
     }
-    /* Linux's ntsync device, emulated in hzposix (ntsync.c): Wine's server opens it and from then on
-     * events, mutexes and semaphores live there, set and waited on without the server.
-     * PROTON_NO_NTSYNC=1 (env.txt) keeps them in the server. */
+    /* emulated in hzposix; PROTON_NO_NTSYNC=1 keeps the objects in the server */
     if (!strcmp( path, "/dev/ntsync" )) return hz_ntsync_open();
     horizon_audio_file_opened( path );
-    /* a directory? (newlib cannot open one; only read-only opens can name one) */
+    /* newlib can't open a directory, and only read-only opens can name one */
     if ((flags & O_DIRECTORY) || !(flags & (O_CREAT | O_WRONLY | O_RDWR | O_TRUNC)))
     {
         if (!stat( path, &st ) && S_ISDIR( st.st_mode ))
@@ -220,7 +201,7 @@ int horizon_open( const char *path, int flags, ... )
     }
     {
         int fd = open( path, flags & ~O_DIRECTORY, mode );
-        /* ENOSYS from libsysbase: the path names no device (a ':' in it) or the device lacks the call */
+        /* ENOSYS from libsysbase: no such device (a ':' in the path) or it lacks the call */
         if (fd == -1 && errno == ENOSYS)
         {
             fprintf( stderr, "horizon_open: %s (flags %#x): ENOSYS\n", path, flags );
@@ -285,13 +266,13 @@ int fstatat( int dirfd, const char *name, struct stat *st, int flags )
     int ret;
 
     if (!(path = resolve( dirfd, name ))) return -1;
-    /* no symlinks on the SD card's exFAT: AT_SYMLINK_NOFOLLOW changes nothing */
+    /* exFAT has no symlinks, so AT_SYMLINK_NOFOLLOW changes nothing */
     ret = stat( path, st );
     free( path );
     return ret;
 }
 
-/* The DIR stream is libnx's own (by path); the fd is consumed, as POSIX says. */
+/* consumes the fd, as POSIX says */
 DIR *fdopendir( int fd )
 {
     char *path = dirfd_path( fd );
@@ -303,7 +284,7 @@ DIR *fdopendir( int fd )
     return dir;
 }
 
-/* Note: the cwd is process-wide, shared with the wineserver thread (horizon/README.md). */
+/* the cwd is process-wide, shared with the wineserver thread */
 int fchdir( int fd )
 {
     char *path = dirfd_path( fd );
@@ -315,7 +296,7 @@ int fchdir( int fd )
     return ret;
 }
 
-/* ---- processes: one process, nothing to spawn or wait for (CreateProcess -> NOT_SUPPORTED) -- */
+/* one process: nothing to spawn or wait for */
 
 int posix_spawn( pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                  const posix_spawnattr_t *attr, char *const argv[], char *const envp[] )

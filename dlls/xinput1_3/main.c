@@ -123,8 +123,7 @@ static HMODULE xinput_instance;
 static HANDLE start_event;
 static HANDLE update_event;
 static HANDLE steam_overlay_event;
-/* Horizon (Switch 2): no HID stack; this module's unix side (horizon/src/horizon_video.c) gives the
- * console pad as player 1, call 0 filling an XINPUT_STATE. Elsewhere there is no unix side: HID as usual. */
+/* Horizon has no HID stack: the unix side gives the console pad as player 1. Elsewhere there is no unix side. */
 static BOOL unix_pad;
 
 static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)
@@ -1164,7 +1163,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
 
     if (unix_pad)
     {
-        /* the console pad shows as a wired Xbox 360 pad */
+        /* shows as a wired Xbox 360 pad */
         XINPUT_STATE pad;
         if (index || WINE_UNIX_CALL(0, &pad)) return ERROR_DEVICE_NOT_CONNECTED;
         attr.VendorID = 0x045e;

@@ -1,12 +1,6 @@
-/* gditest.exe: first video test of the Horizon display driver (x86-64, runs under FEX).
- *
- * A full-screen popup window. For about 10 seconds it repaints, every frame: 8 vertical color bars and
- * a white square bouncing over them, then exits. Nothing but GDI (no text: there are no fonts yet).
- * Progress goes to stdout (wine.log).
- *
+/* GDI only, no text. Progress goes to wine.log.
  *   x86_64-w64-mingw32-clang -O2 -Wall -nostdlib -e entry -o gditest.exe gditest.c -luser32 -lgdi32 -lkernel32
- *
- * Run it: put "/steamgrator/wine/gditest.exe" as the first line of sdmc:/steamgrator/wine/run.txt. */
+ * To run: "/steamgrator/wine/gditest.exe" as the first line of sdmc:/steamgrator/wine/run.txt. */
 #include <windows.h>
 
 static HANDLE out;
@@ -51,7 +45,7 @@ static void paint( HWND hwnd, HDC dc )
         FillRect( dc, &bar, brush );
         DeleteObject( brush );
     }
-    /* a frame counter as a bar at the bottom: grows with every painted frame */
+    /* frame counter as a bar, grows every frame */
     {
         RECT counter = { 0, h - 24, (int)(frames % 64) * w / 64, h };
         FillRect( dc, &counter, GetStockObject( BLACK_BRUSH ) );

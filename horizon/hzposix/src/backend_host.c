@@ -1,4 +1,4 @@
-/* Win32 backend so the portable logic runs as unit tests on the dev host. */
+/* Win32 backend for the unit tests on the dev host. */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -35,7 +35,6 @@ int hzb_thread_start(void (*fn)(void *), void *arg)
     return 0;
 }
 
-/* ---- memory: a reservation stands in for the Horizon heap block */
 void *hzb_arena(size_t *size)
 {
     if (!*size) *size = (size_t)1 << 32;
@@ -45,10 +44,9 @@ void *hzb_arena(size_t *size)
 
 size_t hzb_arena_default(void) { return (size_t)1 << 32; }
 
-/* Fixed VA: a reservation at the address stands in for kaiHEN's RO image. Windows reserves at
- * 64 KiB granularity, so the host needs addr 64 KiB aligned (Horizon: 4 KiB). Note on Windows x64
- * 0x7ffe0000 is the real KUSER_SHARED_DATA and 0x140000000 the test .exe: both EEXIST here. */
-uintptr_t hzb_host_refuse_va; /* tests: a fixed map starting here fails with EINVAL, like RO's 0xdc01 on Horizon */
+/* Windows reserves at 64 KiB granularity, so addr must be 64 KiB aligned here.
+ * 0x7ffe0000 (KUSER_SHARED_DATA) and 0x140000000 (the test .exe) are always EEXIST. */
+uintptr_t hzb_host_refuse_va; /* tests: a fixed map starting here fails with EINVAL, like RO's 0xdc01 */
 
 int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
 {
@@ -87,8 +85,7 @@ int hzb_fixed_seal(uintptr_t addr, size_t size, void *cookie, const struct hz_ex
     return 0;
 }
 
-/* The lazy region (HZ_LAZY=1 only, for the tests): a reservation whose commits are counted against a
- * budget (HZ_LAZY_MB, default 64), as the Horizon pool limits svcMapPhysicalMemory. */
+/* HZ_LAZY=1 only. Commits count against HZ_LAZY_MB (default 64), like the Horizon pool. */
 static uintptr_t lazy_base, lazy_end;
 static size_t lazy_budget, lazy_used;
 
@@ -128,7 +125,6 @@ static int in_lazy(const void *p, size_t n)
     return lazy_end && a >= lazy_base && a < lazy_end && n <= lazy_end - a;
 }
 
-/* Bytes of [p, p+n) not committed yet. */
 static size_t uncommitted(void *p, size_t n)
 {
     size_t c = 0;
@@ -197,8 +193,7 @@ intptr_t hzb_file_read(int fd, void *buf, size_t n, int64_t off)
     return (intptr_t)done;
 }
 
-/* ---- C-library fds: Winsock SOCKETs stand in for libounce BSD sockets (the tests check that the
- * SOCKET values fall below HZ_FD_BASE). */
+/* Winsock SOCKETs stand in for BSD sockets, the tests check they fall below HZ_FD_BASE. */
 static uint8_t os_nonblock[HZ_FD_BASE]; /* Winsock cannot report FIONBIO back */
 
 int hzb_os_poll(struct hz_pollfd *fds, size_t n, int timeout_ms)
@@ -257,7 +252,6 @@ int hzb_os_shutdown(int fd, int how) /* SD_RECEIVE/SEND/BOTH == SHUT_RD/WR/RDWR 
     return 0;
 }
 
-/* ---- sync, time */
 void hzb_mutex_lock(hzb_mutex *m) { AcquireSRWLockExclusive((PSRWLOCK)&m->v); }
 void hzb_mutex_unlock(hzb_mutex *m) { ReleaseSRWLockExclusive((PSRWLOCK)&m->v); }
 
@@ -279,7 +273,6 @@ uint64_t hzb_now_ns(void)
     return (uint64_t)((double)t.QuadPart * 1e9 / (double)f.QuadPart);
 }
 
-/* ---- threads: SuspendThread/GetThreadContext stand in for svcSetThreadActivity/GetThreadContext3 */
 uint64_t hzb_thread_id(void) { return GetCurrentThreadId(); }
 
 uintptr_t hzb_thread_handle(void)
@@ -303,7 +296,7 @@ int hzb_thread_pause(uintptr_t h)
 {
     CONTEXT c;
     if (SuspendThread((HANDLE)h) == (DWORD)-1) return -1;
-    return get_ctx((HANDLE)h, &c); /* SuspendThread is asynchronous; this waits until it took effect */
+    return get_ctx((HANDLE)h, &c); /* SuspendThread is asynchronous, this waits until it took effect */
 }
 
 int hzb_thread_unpause(uintptr_t h) { return ResumeThread((HANDLE)h) == (DWORD)-1 ? -1 : 0; }

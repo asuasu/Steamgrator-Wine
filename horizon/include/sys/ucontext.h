@@ -1,6 +1,4 @@
-/* sys/ucontext.h for Horizon: the Linux arm64 signal frame types that signal_arm64.c reads,
- * from hzposix (horizon.h renames ucontext_t/mcontext_t to hz_*). Only cooperative signals
- * (SIGUSR1 suspend, SIGUSR2, SIGQUIT) ever produce one; faults are fatal (zero-fault design). */
+/* Linux arm64 signal frame types from hzposix. Only cooperative signals produce one. */
 #ifndef WINE_HORIZON_SYS_UCONTEXT_H
 #define WINE_HORIZON_SYS_UCONTEXT_H
 #include <stdint.h>
@@ -12,7 +10,7 @@
 #define FPSIMD_MAGIC   HZ_FPSIMD_MAGIC
 #define ESR_MAGIC      HZ_ESR_MAGIC
 
-/* Never produced by hzposix; declared so the Linux code paths that look for them compile. */
+/* never produced, only declared so the Linux code compiles */
 #define EXTRA_MAGIC 0x45585401
 #define SVE_MAGIC   0x53564501
 struct extra_context { struct hz_aarch64_ctx head; uint64_t datap; uint32_t size; uint32_t __reserved[3]; };

@@ -1,11 +1,4 @@
-/* libounce backend (Switch 2 homebrew under kaiHEN).
- *
- * Zero-fault design (horizon/README.md): on this console a memory fault is never delivered to the
- * process; any fault kills it (the hbloader host runs with enable_debug and the fault goes to
- * creport). So there is no exception handler here, nothing overrides __libnx_exception_handler or
- * the exception stack, and nothing in hzposix waits for a fault. The former exception -> signal
- * glue (ThreadExceptionDump -> ucontext, an asm resume) was removed for that reason; see git
- * history if fault recovery ever comes back (own NPDM, horizon/README.md). */
+/* No exception handler here: a memory fault is never delivered to the process, it just dies (horizon/README.md). */
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -19,13 +12,7 @@
 #include "backend.h"
 #include "hzposix.h"
 
-/* ---- memory ----------------------------------------------------------------------------------
- * The arena is one page-aligned block of the heap. Proven on hardware (sgprobe addrspace/pageperm):
- * the loader gives a ~8.9 GB heap override (malloc up to ~9 GB); svcSetMemoryPermission on heap
- * pages R<->RW works at ~4-5 us per call, Perm_None works, RX is refused (0xd801). Not used: the
- * alias region + svcMapPhysicalMemory (0xdc01 outside alias, untested inside; alias and stack
- * regions also move every launch). Consequence: the memory is backed from the start and never
- * returned; commit/decommit are permission changes. */
+/* One block of the heap, backed from the start. RX is refused on heap pages (0xd801). */
 void *hzb_arena(size_t *size)
 {
     size_t want = *size;
@@ -40,14 +27,12 @@ void *hzb_arena(size_t *size)
             free(p);
         }
         if (!dflt) return NULL;
-        want /= 2; /* default size: back off until the heap gives it */
+        want /= 2; /* back off until the heap gives it */
     }
 }
 
-/* The game's share: HZ_ARENA_PERCENT (the app's per-game memory bar, through launch.env) of the free
- * heap, or HZ_ARENA_MB (env.txt, wins). Without the lazy region it is the arena, all of it backed up
- * front (no faults, no overcommit; Dark Souls III commits ~4.3 GB at startup); with it, the memory the
- * lazy region can commit. The rest stays for malloc, the GPU driver and FEX. */
+/* HZ_ARENA_MB (env.txt) wins over HZ_ARENA_PERCENT (the app's per-game bar).
+ * Without the lazy region this is the whole arena, with it what the region can commit. */
 static size_t game_share(size_t free_heap)
 {
     const char *mb = getenv( "HZ_ARENA_MB" ), *pct = getenv( "HZ_ARENA_PERCENT" );
@@ -57,8 +42,7 @@ static size_t game_share(size_t free_heap)
     return want > free_heap ? free_heap : want;
 }
 
-/* With the lazy region the arena only serves hz_mmap(NULL) users (Wine's tables, the wineserver, the
- * unix libs) and allocations Wine keeps below HZ_GUEST_VA_LIMIT: HZ_LOW_ARENA_MB, 128 MB by default (boot 1217u: Wine used 6 of its 768 MB there; 1218c: 42 of 512 MB accessible). */
+/* With the lazy region the arena only serves hz_mmap(NULL) users and what Wine keeps low, so 128 MB is enough. */
 size_t hzb_arena_default(void)
 {
     size_t free_heap = (size_t)heapGetFreeSize();
@@ -71,25 +55,9 @@ size_t hzb_arena_default(void)
     return want & ~(size_t)(HZ_PAGE_SIZE - 1);
 }
 
-/* ---- fixed-address memory through kaiHEN's RO ------------------------------------------------
- * Proven on hardware (spikes/fixedva, 2026-12-07): RO's MapJitImage maps heap source pages
- * (aligned_alloc(0x1000, size), inaccessible while mapped) at a destination WE choose in the ASLR
- * region, with one range {0, size, Perm_Rw}: 0x7ffe0000 64 KB, 0x140000000 2 MB, 0x200000000
- * 256 MB (533 us), 0x400000000 4 GB (9.3 ms). Memory type 0x9; the process itself can then
- * svcSetMemoryPermission R / None / RW on those pages (contents kept); UnmapJitCode undoes it.
- * Code memory SVCs (svcCreateCodeMemory/svcControlCodeMemory) are NOT in this process's NPDM and
- * calling an SVC outside the NPDM is fatal, so this is the only route. RO also caps a process at
- * 4096 maps: hzposix keeps few, large regions (HZ_FIXED_MAX).
- *
- * !!! COMMAND ID MISMATCH -- read before touching these numbers !!!
- * Target: the kaiHEN now on the console (build feature/subsdk9-kaihen-latest of switch/kaihen-src,
- * 2026-12-08: latest upstream + our subsdk9 port + growable RO JIT), where MapJitImage = 65017 and
- * 65016 = ReleaseNros (unloads every NRO of the session!). The old custom build (protocol 6) used
- * 65016 for MapJitImage. hzposix never calls the header's kaihenMapJitImage, does not include
- * kaihen.h and uses no other RO command (no WriteCode, AttachProcess, ReleaseNros): it sends
- * MapJitImage itself with the id below. Override at build time only if the console's kaiHEN
- * changes, e.g. make lib HZ_DEFINES=-DHZ_KAIHEN_CMD_MAP_JIT_IMAGE=65016 for the old protocol-6 build.
- * Unmap (UnmapJitCode, 65011) is the same in both versions. Wire format of both is the header's. */
+/* Code memory SVCs are not in our NPDM and calling one is fatal, so RO's MapJitImage is the only route.
+ * Careful with the id: on the current kaiHEN 65017 is MapJitImage and 65016 is ReleaseNros (unloads every NRO!).
+ * The old protocol-6 build used 65016: make lib HZ_DEFINES=-DHZ_KAIHEN_CMD_MAP_JIT_IMAGE=65016 */
 #ifndef HZ_KAIHEN_CMD_MAP_JIT_IMAGE
 #define HZ_KAIHEN_CMD_MAP_JIT_IMAGE 65017
 #endif
@@ -100,7 +68,7 @@ size_t hzb_arena_default(void)
 typedef struct { u64 offset, size; u32 permission, reserved; } ro_image_range; /* KaihenJitImageRange */
 _Static_assert(sizeof(ro_image_range) == 24, "RO image range layout");
 
-/* The ldr:ro session hbloader passes to the NRO (as kaihenGetRoSession). Not owned: never closed. */
+/* The ldr:ro session from hbloader. Not owned, never close it. */
 static Result ro_session(Service *ro)
 {
     Handle h = smGetServiceOverride(smEncodeName("ldr:ro"));
@@ -121,8 +89,7 @@ static Result ro_map_image(u64 dst, void *src, u64 size)
                              .buffers = { { &range, sizeof(range) } }, .in_send_pid = true);
 }
 
-/* MapJitImage with per-range permissions: exec ranges Perm_Rx, the gaps Perm_Rw (RO would make
- * uncovered pages R; listing every page keeps the process able to change the data pages). */
+/* RO makes uncovered pages R, so list the gaps as Perm_Rw to keep the data writable. */
 static Result ro_map_image_ranges(u64 dst, void *src, u64 size, const struct hz_exec_range *exec, size_t n)
 {
     Service ro;
@@ -154,10 +121,8 @@ static Result ro_unmap_image(u64 dst, void *src, u64 size)
     return serviceDispatchIn(&ro, HZ_KAIHEN_CMD_UNMAP_JIT_IMAGE, in, .in_send_pid = true);
 }
 
-/* Is all of [a, a + n) unmapped? Read with svcQueryMemory only. */
-/* 0 if [a, a + n) is all unmapped, else -1 with errno: EEXIST if something is mapped there, ENOMEM if
- * it is outside the address space (Inaccessible). MAP_FIXED_NOREPLACE callers tell the two apart: the
- * wineserver probes high addresses and takes EEXIST as "this VA exists" (server/mapping.c). */
+/* 0 if [a, a + n) is all unmapped. EEXIST if something is there, ENOMEM if outside the address space:
+ * the wineserver probes high addresses and takes EEXIST as "this VA exists". */
 static int va_free(u64 a, u64 n)
 {
     for (u64 p = a, end = a + n; p < end;) {
@@ -170,8 +135,7 @@ static int va_free(u64 a, u64 n)
     return 0;
 }
 
-/* Is [a, a + n) inside the alias or the stack region? Their place changes every launch (kernel ASLR):
- * RO refuses them (0xdc01), but svcMapMemory maps heap pages exactly there. */
+/* RO refuses the alias and stack regions (0xdc01), svcMapMemory works there. They move every launch. */
 static int in_kernel_map_region(u64 a, u64 n)
 {
     static const u32 kinds[][2] = { { InfoType_AliasRegionAddress, InfoType_AliasRegionSize },
@@ -185,16 +149,16 @@ static int in_kernel_map_region(u64 a, u64 n)
     return 0;
 }
 
-/* The cookie is the heap source block; bit 0 set = mapped with svcMapMemory (data only, never executable). */
+/* Bit 0 of the cookie = mapped with svcMapMemory (data only, never executable). */
 #define SVC_MAPPED(c) ((uintptr_t)(c) & 1)
 #define SRC_OF(c) ((void *)((uintptr_t)(c) & ~(uintptr_t)1))
 
-/* Source pages from the heap's top, past what malloc owns (defined with the lazy region below). */
+/* Past what malloc owns. */
 static void *heap_top_alloc(size_t size);
 static int heap_top_owns(const void *p);
 static void src_free(void *p)
 {
-    if (!heap_top_owns(p)) free(p); /* heap-top pages stay until exit (the WoW64 arena: one, for good) */
+    if (!heap_top_owns(p)) free(p); /* heap-top pages stay until exit */
 }
 
 int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
@@ -203,10 +167,8 @@ int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
     if (R_FAILED(ro_session(&ro))) { errno = ENOSYS; return -1; } /* not started from hbloader under kaiHEN */
     if (va_free(addr, size)) return -1;
     void *src = aligned_alloc(HZ_PAGE_SIZE, size);
-    /* Ley-Line, logs72: the WoW64 arena could only be 752 MB out of malloc's 1 GB (LAZY_HEAP_KEEP), and the
-     * game's 351 MB block found a 244 MB gap at most. The pool given to the kernel for the lazy region is
-     * still free here (arena first, then the lazy region): grow the heap's top by the size instead (before the
-     * lazy region exists only: the WoW64 arena). */
+    /* malloc's 1 GB is too small for the WoW64 arena, so grow the heap's top instead.
+     * Only works before the lazy region exists. */
     if (!src) src = heap_top_alloc(size);
     if (!src) { errno = ENOMEM; return -1; }
     if (in_kernel_map_region(addr, size)) {
@@ -229,7 +191,7 @@ int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
         errno = EINVAL;
         return -1;
     }
-    /* Inaccessible, like the arena: mman.c zeroes pages when it exposes them. */
+    /* mman.c zeroes pages when it exposes them. */
     rc = svcSetMemoryPermission((void *)addr, size, Perm_None);
     if (R_FAILED(rc)) {
         hz_logf("hzposix: Perm_None on the fixed map 0x%lx: rc=0x%x", (unsigned long)addr, rc);
@@ -248,8 +210,7 @@ int hzb_fixed_seal(uintptr_t addr, size_t size, void *cookie, const struct hz_ex
         errno = EIO;
         return -1;
     }
-    /* The pages are written through this RW mapping: clean them to the point of unification
-     * before RO moves them, so the instruction fetch from the new RX mapping sees the bytes. */
+    /* Clean the cache before RO moves the pages, so the RX mapping fetches the right bytes. */
     for (uintptr_t p = addr & ~(uintptr_t)63; p < addr + size; p += 64) __asm__ volatile("dc cvau, %0" ::"r"(p) : "memory");
     __asm__ volatile("dsb ish" ::: "memory");
     Result rc = ro_unmap_image(addr, cookie, size);
@@ -289,7 +250,7 @@ int hzb_fixed_unmap(uintptr_t addr, size_t size, void *cookie)
     Result rc = ro_unmap_image(addr, cookie, size);
     if (R_FAILED(rc)) {
         hz_logf("hzposix: RO UnmapJitCode at 0x%lx: rc=0x%x (source pages leak)", (unsigned long)addr, rc);
-        /* what still holds it: device-mapped (4), IPC (2), borrowed (1), uncached (8) pages; first ranges */
+        /* what still holds it: device-mapped (4), IPC (2), borrowed (1), uncached (8) pages */
         int shown = 0;
         for (uintptr_t a = addr; a < addr + size && shown < 8; ) {
             MemoryInfo mi;
@@ -313,30 +274,22 @@ static int set_perm(void *p, size_t n, u32 perm)
     return R_FAILED(svcSetMemoryPermission(p, n, perm)) ? -1 : 0;
 }
 
-/* ---- the lazy region ----------------------------------------------------------------------------
- * Proven on hardware (spikes/physmem, 2026-12-17): svcMapPhysicalMemory / svcUnmapPhysicalMemory are in
- * the host title's NPDM and work in the kernel's alias region (128 GB, a new place every launch): 2 MB in
- * ~160 us, 4 KB in ~9 us, holes, a map over a partly mapped range, R/None/RW on the pages. They draw on
- * the process's memory pool, which hbloader's heap (8954 of 9024 MB) fills, so the heap's top goes back to
- * the kernel (svcSetHeapSize can only move the heap's end). That must happen before malloc starts:
- * libounce hands nearly the whole heap to mimalloc at startup (one arena, no way to take part of it back;
- * boot 1217o: the lazy region found no free top and DS3 had 1 GB). So __libnx_initheap below keeps only
- * LAZY_HEAP_KEEP for malloc (the GPU driver, FEX, Wine, and the low arena's source) and gives the rest
- * back; exit (hzb_lazy_shutdown) grows the heap again for hbloader. */
-#define LAZY_VA_GB 32       /* address space, unless HZ_LAZY_VA_GB asks for more (one byte of page map per 4 KB: 8 MB) */
+/* Uses svcMapPhysicalMemory in the alias region. It draws on the process pool, which hbloader's heap fills,
+ * so the heap's top goes back to the kernel. That must happen before malloc starts: mimalloc takes
+ * the whole heap and can't return part of it. hzb_lazy_shutdown grows it again for hbloader. */
+#define LAZY_VA_GB 32       /* GB, unless HZ_LAZY_VA_GB asks for more. Costs one byte of page map per 4 KB */
 #define LAZY_VA_GB_MAX 96   /* of the alias region's 128 */
-#define LAZY_HEAP_KEEP ((size_t)8 << 27)  /* 1 GB: ~0.875 GB for malloc + the 128 MB arena. The GPU driver's big blocks come from the lazy region since 1218d; boot 1218e: malloc used ~915 MB (1007 MB of 1922 free at the OOM); DS3 1219d (1.375 GB): free fell 1392 -> 631 MB (~760 MB used), so 384 MB more go to the lazy pool and ~250 MB stay spare at that peak */
+#define LAZY_HEAP_KEEP ((size_t)8 << 27)  /* 1 GB: malloc plus the 128 MB arena. The GPU driver's big blocks come from the lazy region */
 static uintptr_t lazy_base, lazy_end;
 static size_t lazy_given;       /* heap given back to the kernel at startup */
 static size_t lazy_heap_size;   /* the heap's size before */
-static uintptr_t lazy_init_info[4]; /* what __libnx_initheap saw, for the log (it runs before logging) */
+static uintptr_t lazy_init_info[4]; /* for the log, __libnx_initheap runs before logging */
 
 static int lazy_capable(void)
 {
     return envIsSyscallHinted(0x01) && envIsSyscallHinted(0x2C) && envIsSyscallHinted(0x2D);
 }
 
-/* The heap's size: its blocks from the heap region's start. */
 static size_t heap_size_now(void)
 {
     u64 a = 0;
@@ -350,7 +303,7 @@ static size_t heap_size_now(void)
     }
 }
 
-/* libounce's own (runtime/init.c), plus the give-back. Runs before malloc, stdio and getenv: no logs. */
+/* libounce's own plus the give-back. Runs before malloc, stdio and getenv: no logs. */
 void __libnx_initheap(void)
 {
     extern char *fake_heap_start, *fake_heap_end;
@@ -370,8 +323,7 @@ void __libnx_initheap(void)
         } else size = __nx_heap_size;
         if (R_FAILED(svcSetHeapSize(&addr, size))) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
     }
-    /* hbloader's override starts ~65 MB into the heap (the rest is its own) and ends at the heap's end
-     * (physmem: 0x6fa847c000+0x22b984000, heap 0x6fa4400000+8954 MB): only the end has to match */
+    /* hbloader keeps the start of the heap for itself, so only the end has to match */
     u64 heap_start = 0;
     size_t heap = 0, give = size > LAZY_HEAP_KEEP ? (size - LAZY_HEAP_KEEP) & ~(size_t)((2 << 20) - 1) : 0;
     if (lazy_capable() && give >= ((size_t)512 << 20) &&
@@ -389,14 +341,14 @@ void __libnx_initheap(void)
     fake_heap_end = (char *)addr + size;
 }
 
-/* The heap back to what hbloader gave (the pool must hold it: nothing mapped in the lazy region). */
+/* Nothing may be mapped in the lazy region, the pool must hold it. */
 static int heap_restore(void)
 {
     if (!lazy_given) return 0;
     void *a = NULL;
     Result rc = svcSetHeapSize(&a, lazy_heap_size);
     if (R_FAILED(rc)) { hz_logf("hzposix: lazy: heap back to %zu MB rc=0x%x", lazy_heap_size >> 20, rc); return -1; }
-    lazy_given = 0;  /* the top is heap again, but outside the page allocator: unused until exit */
+    lazy_given = 0;  /* the top is heap again, but unused until exit */
     return 0;
 }
 
@@ -409,7 +361,7 @@ static void *heap_top_alloc(size_t size)
     if (!lazy_given || n > lazy_given || lazy_end ||
         R_FAILED(svcGetInfo(&heap_start, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0)))
         return NULL;
-    /* the heap's size as we set it: heap_size_now() stops at the first top block RO has moved away */
+    /* heap_size_now() stops at the first top block RO has moved away, so keep our own */
     static size_t heap_set;
     if (!heap_set) heap_set = heap_size_now();
     size_t cur = heap_set;
@@ -454,8 +406,8 @@ void *hzb_lazy_region(size_t *size)
         heap_restore();
         return NULL;
     }
-    /* address space: 32 GB, 1 GB into the alias region (nothing of ours sits there). HZ_LAZY_VA_GB (the app's
-     * "Reserva estendida"): Unreal 5's Binned3 allocator reserves 48 GB at startup. If that does not fit: 64, then 32. */
+    /* 1 GB into the alias region, nothing of ours sits there. Unreal 5 reserves 48 GB at startup,
+     * hence HZ_LAZY_VA_GB. If that does not fit: 64, then 32. */
     const char *e = getenv("HZ_LAZY_VA_GB");
     unsigned long gb = e && *e ? strtoul(e, NULL, 10) : LAZY_VA_GB;
     if (gb < LAZY_VA_GB) gb = LAZY_VA_GB;
@@ -515,7 +467,7 @@ int hzb_lazy_shutdown(void *base, size_t size)
 {
     int failed = 0;
     if (!lazy_end) return 0;
-    /* every mapped block RW (unmapping takes uniform blocks), then all of it at once (holes included) */
+    /* unmapping takes uniform blocks, so make every block RW first */
     for (uintptr_t a = (uintptr_t)base, end = a + size; a < end;) {
         MemoryInfo mi;
         u32 pi;
@@ -531,8 +483,7 @@ int hzb_lazy_shutdown(void *base, size_t size)
     return failed ? -1 : 0;
 }
 
-/* In the lazy region a commit maps memory (fresh pages come RW) and a decommit gives it back. */
-/* Every mapped block of [p, p+n) RW, one at a time (a range over blocks of different perms may be refused). */
+/* One block at a time, a range over different perms may be refused. */
 static void lazy_rw(void *p, size_t n)
 {
     for (uintptr_t a = (uintptr_t)p, end = a + n; a < end;) {
@@ -553,9 +504,7 @@ static void lazy_log_stats(void)
             m >> 20, u >> 20, t >> 20, h >> 20, ((long)u - (long)m - (long)h) >> 20);
 }
 
-/* Boots 1218o/q died writing 8 bytes at the same offset (+0x1cf81f4, 4-aligned) of the first GPU block,
- * which was never freed: log the kernel's view of it (perm, attribute: uncached memory takes no unaligned
- * access) wherever it is not plain RW with no attribute. */
+/* Logs only what is not plain RW with no attribute. Uncached memory takes no unaligned access. */
 void hzb_query_log(const void *p, size_t n)
 {
     for (uintptr_t a = (uintptr_t)p, end = a + n; a < end;) {
@@ -569,7 +518,6 @@ void hzb_query_log(const void *p, size_t n)
     }
 }
 
-/* In the lazy region a commit maps memory (fresh pages come RW) and a decommit gives it back. */
 int hzb_commit(void *p, size_t n)
 {
     if (!in_lazy(p, n)) return set_perm(p, n, Perm_Rw);
@@ -618,7 +566,7 @@ int hzb_query(const void *p, uint64_t q[4])
     q[1] = mi.size;
     q[2] = (uint64_t)mi.type | (uint64_t)mi.attr << 32;
     q[3] = mi.perm;
-    /* Only plain memory: no device-shared (GPU-mapped), borrowed, IPC-locked or uncached pages (attr 0). */
+    /* Only plain memory: no GPU-mapped, borrowed, IPC-locked or uncached pages (attr 0). */
     return mi.type != MemType_Unmapped && (mi.perm & Perm_R) && !mi.attr;
 }
 
@@ -640,10 +588,7 @@ intptr_t hzb_file_read(int fd, void *buf, size_t n, int64_t off)
     return (intptr_t)done;
 }
 
-/* ---- C-library fds: libounce BSD sockets ---------------------------------------------------------
- * Proven on hardware (sgprobe nettest): blocking connect, SO_RCVTIMEO, select, poll, and
- * O_NONBLOCK connect + poll(POLLOUT) + SO_ERROR. poll's flag values are the BSD ones, which match
- * Linux for IN/PRI/OUT/ERR/HUP/NVAL. */
+/* poll's BSD flag values match Linux for these. */
 #define POLL_MASK (HZ_POLLIN | HZ_POLLPRI | HZ_POLLOUT | HZ_POLLERR | HZ_POLLHUP | HZ_POLLNVAL)
 
 int hzb_os_poll(struct hz_pollfd *fds, size_t n, int timeout_ms)
@@ -653,7 +598,7 @@ int hzb_os_poll(struct hz_pollfd *fds, size_t n, int timeout_ms)
     for (size_t i = 0; i < n; i++) p[i] = (struct pollfd){ fds[i].fd, (short)(fds[i].events & POLL_MASK), 0 };
     int r = poll(p, (nfds_t)n, timeout_ms);
     if (r < 0 && (errno == EBADF || errno == ENOTSOCK)) {
-        /* Some fd is not a socket: find which, as Linux reports it (POLLNVAL, no wait). */
+        /* Some fd is not a socket: find which and report POLLNVAL like Linux. */
         r = 0;
         for (size_t i = 0; i < n; i++) {
             struct pollfd one = p[i];
@@ -684,7 +629,6 @@ int hzb_os_setfl(int fd, int flags)
 
 int hzb_os_shutdown(int fd, int how) { return shutdown(fd, how); } /* SHUT_* match Linux */
 
-/* ---- sync, time ----------------------------------------------------------------------------- */
 void hzb_mutex_lock(hzb_mutex *m) { mutexLock((Mutex *)&m->v); }
 void hzb_mutex_unlock(hzb_mutex *m) { mutexUnlock((Mutex *)&m->v); }
 
@@ -700,11 +644,8 @@ uint64_t hzb_now_ns(void) { return armTicksToNs(armGetSystemTick()); }
 
 void hzb_sleep_ns(int64_t ns) { svcSleepThread(ns); }
 
-/* A background thread at the priority of libnx's pthreads (0x3B, every Wine thread), free to run on
- * any of the process's cores. It was 0x3f on the default core alone: below every Wine thread, pinned
- * to one core that a busy Wine thread rarely leaves (Horizon does not time-slice priorities; boot
- * 1219d: the lending scanner never logged once in 3 minutes). HZ_BG_THREAD_OLD=1 brings that back,
- * to check the cause. The thread must not spin: equal priorities on one core are not time-sliced. */
+/* Same priority as every Wine thread (0x3B), on any core: lower ones on one core never get to run.
+ * fn must not spin, equal priorities on one core are not time-sliced. HZ_BG_THREAD_OLD=1 restores 0x3f. */
 int hzb_thread_start(void (*fn)(void *), void *arg)
 {
     static Thread t[4];
@@ -723,10 +664,7 @@ int hzb_thread_start(void (*fn)(void *), void *arg)
 
 int hzb_cpu_now(void) { return (int)svcGetCurrentProcessorNumber(); }
 
-/* ---- threads ----------------------------------------------------------------------------------
- * Proven on hardware (spike threadsuspend, 9/9): pause + svcGetThreadContext3 + resume ~1.4 us.
- * Pausing yourself fails. No context setter exists (see thread.c). Test threads that spin must run
- * at a lower priority than main (0x3B, not main's 0x2C): equal priorities on one core hang main. */
+/* Pausing yourself fails. Test threads that spin must run below main's priority or main hangs. */
 uint64_t hzb_thread_id(void)
 {
     u64 id = 0;
@@ -765,7 +703,6 @@ int hzb_thread_get_context(uintptr_t h, hz_thread_context *ctx)
     return 0;
 }
 
-/* ---- diagnostics: where a thread stands (pause it, read its context, let it go) */
 static int readable_rw(uintptr_t a, size_t n);
 
 int hzb_thread_sample(uintptr_t h, uintptr_t regs[4])
@@ -782,8 +719,7 @@ int hzb_thread_sample(uintptr_t h, uintptr_t regs[4])
     return 0;
 }
 
-/* The kernel's count of the time the thread really ran on a core (all cores), unlike the profiler's samples,
- * which count a thread that is ready but waiting for a core as running too. */
+/* Real time on a core. The profiler's samples also count threads waiting for one. */
 int hzb_thread_ticks(uintptr_t h, uint64_t *ticks)
 {
     if (R_SUCCEEDED(svcGetInfo(ticks, InfoType_ThreadTickCount, (Handle)h, UINT64_MAX))) return 0;
@@ -820,8 +756,6 @@ void hzb_thread_dump(uintptr_t h, uint64_t tid)
             len ? chain : " ?");
 }
 
-/* ---- process exit: end a thread that is paused inside svcSleepThread */
-
 static int readable_rw(uintptr_t a, size_t n)
 {
     MemoryInfo mi;
@@ -836,9 +770,8 @@ static void NX_NORETURN exit_this_thread(void)
     svcExitThread();
 }
 
-/* Threads armed in a condition-variable wait return holding the condvar's mutex (the kernel hands it
- * over with the wake-up): release it on the way out, or the next waiter on the same queue never
- * runs. Filled before any armed thread runs; read only by them. */
+/* A condvar wait returns holding the mutex, so release it on the way out or the next waiter never runs.
+ * Filled before any armed thread runs, only read by them. */
 static struct { uint64_t tid; Mutex *mutex; } end_unlock[64];
 static int n_end_unlock;
 
@@ -861,17 +794,10 @@ static int returns_from(uintptr_t lr, uintptr_t target)
     return lr - 4 + off == target;
 }
 
-/* Arm the paused thread h to end itself once it runs again. Two states are known:
- * - svcSleepThread, called by libnx's __syscall_nanosleep: the return address in
- *   __syscall_nanosleep's frame record becomes svcExitThread; it ends when the sleep does.
- * - svcWaitProcessWideKeyAtomic, called by libnx's condvarWaitTimeout (pthread_cond_wait: GLib,
- *   GStreamer, FFmpeg and Mesa threads waiting for work, boot 80): condvarWaitTimeout's return
- *   address becomes exit_this_thread_unlock, its mutex (x19 there) is recorded, and *wake_key gets
- *   the condvar to signal (x1 at the svc; 0 when the wait already completed).
- * Only NRO code runs on the way (the Wine images are gone by now); hbloader then sees an ended libnx
- * thread and releases it. Logs the callers first. 0 if armed (still paused), -1 if not endable. */
-/* The NRO's --wrap=condvarWaitTimeout records which condvar and mutex each thread waits on (nro_main.c).
- * Weak: hztest links without it. */
+/* Rewrites a return address so the paused thread h ends itself once it runs again.
+ * Only works inside svcSleepThread or condvarWaitTimeout, *wake_key gets the condvar to signal (0 if done).
+ * 0 if armed (still paused), -1 if not endable. */
+/* Filled by the NRO's condvarWaitTimeout wrapper (nro_main.c). Weak: hztest links without it. */
 int hz_cond_wait_lookup(uintptr_t handle, uintptr_t *cv, uintptr_t *mutex) __attribute__((weak));
 
 int hzb_thread_end_arm(uintptr_t h, uint64_t tid, uintptr_t *wake_key)
@@ -897,9 +823,8 @@ int hzb_thread_end_arm(uintptr_t h, uint64_t tid, uintptr_t *wake_key)
     if ((pc == sleep || pc == sleep + 4) && returns_from(lr, sleep)) {
         ((uintptr_t *)fp)[1] = (uintptr_t)exit_this_thread;
     } else if ((pc == cvwait || pc == cvwait + 4) && returns_from(lr, cvwait)) {
-        /* x19 is the mutex (condvarWaitTimeout keeps it there for its retry). Inside the svc the kernel
-         * reports x0-x18 as 0 (boot 114), so the condvar, which only lived in x1, comes from the record
-         * kept by the NRO's condvarWaitTimeout wrapper; without it, the wake never happened (boot 113). */
+        /* x19 is the mutex. Inside the svc the kernel reports x0-x18 as 0, so the condvar comes from the
+         * NRO's condvarWaitTimeout wrapper. */
         uintptr_t m = tc.cpu_gprs[19].x, cv = 0, rm = 0;
         if (pc == cvwait && (!hz_cond_wait_lookup || hz_cond_wait_lookup(h, &cv, &rm) || rm != m || !cv)) {
             hz_logf("hzposix: exit: thread %llu: no condvar on record (mutex %#lx, record %#lx)",
@@ -910,7 +835,7 @@ int hzb_thread_end_arm(uintptr_t h, uint64_t tid, uintptr_t *wake_key)
         u32 pi;
         if (!m || (m & 3) || n_end_unlock >= 64 || R_FAILED(svcQueryMemory(&mi, &pi, m)) ||
             (mi.perm & Perm_Rw) != Perm_Rw || mi.type == MemType_Unmapped) return -1;
-        /* boot 113: none of 7 GStreamer waiters came back from the wake-up; the owner (tag) is who holds it */
+        /* the owner (tag) is who holds the mutex */
         hz_logf("hzposix: exit: thread %llu (handle %#x) waits on cv %#lx, mutex %#lx = %#x", (unsigned long long)tid,
                 (unsigned)h, (unsigned long)cv, (unsigned long)m, *(volatile u32 *)m);
         end_unlock[n_end_unlock].tid = tid;
@@ -922,14 +847,13 @@ int hzb_thread_end_arm(uintptr_t h, uint64_t tid, uintptr_t *wake_key)
     return 0;
 }
 
-/* Let an armed thread run (and wake its condvar, if any) */
 void hzb_thread_end_release(uintptr_t h, uintptr_t wake_key)
 {
     svcSetThreadActivity((Handle)h, ThreadActivity_Runnable);
     if (wake_key) svcSignalProcessWideKey((u32 *)wake_key, -1);
 }
 
-/* 0 once the released thread h has ended (timeout_ns at most), else -1 */
+/* 0 once h has ended, -1 on timeout */
 int hzb_thread_end_wait(uintptr_t h, uint64_t tid, int64_t timeout_ns)
 {
     s32 idx;

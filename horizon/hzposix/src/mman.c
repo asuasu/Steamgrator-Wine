@@ -1,12 +1,5 @@
-/* mmap/munmap/mprotect over regions with one state byte per page: the arena (regs[0], set up at
- * init, never freed) and fixed-address regions (hz_map_fixed, MAP_FIXED outside the arena).
- *
- * Zero-fault design (horizon/README.md): nothing here waits for a fault. Pages are zeroed when they
- * become accessible, not on first touch. On Horizon every region is heap memory that is always
- * backed; "decommit" only makes pages PROT_NONE, so munmap never gives arena memory back to the
- * system. A fixed region gives its heap pages back when its last page is unmapped. The lazy region
- * (hz_mmap_lazy) is the exception: there a page has memory only while it is accessible, because
- * hzb_commit / hzb_decommit take and give back memory (stale pages, PROT_NONE, have none). */
+/* One state byte per page. Pages are zeroed when they become accessible, since nothing can wait for a fault.
+ * munmap never gives arena memory back to the system; fixed and lazy regions do. */
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -15,13 +8,12 @@
 #include "backend.h"
 #include "hzposix.h"
 
-/* Page state: USED (mapped) | STALE (contents not zeroed since the last unmap; such pages are
- * decommitted, hence hardware PROT_NONE) | hardware protection now applied (low bits). */
+/* page state: USED = mapped, STALE = not zeroed since unmap (always PROT_NONE), low bits = protection */
 #define USED  0x80
 #define STALE 0x40
 #define PROT  0x07
 #define RW (HZ_PROT_READ | HZ_PROT_WRITE)
-#define RX (HZ_PROT_READ | HZ_PROT_EXEC) /* a sealed image's code page: fixed until the region goes */
+#define RX (HZ_PROT_READ | HZ_PROT_EXEC) /* sealed code page, can't change until the region goes */
 #define IS_X(st) (((st) & PROT) == RX)
 #define MIN_ARENA (64 * (size_t)HZ_PAGE_SIZE)
 
@@ -29,53 +21,46 @@ struct region {
     uint8_t *base;
     size_t npages;
     uint8_t *state;
-    void *cookie; /* hzb_fixed_map's handle (Horizon: the heap source block) */
+    void *cookie; /* handle from hzb_fixed_map */
     int fixed;    /* made by hzb_fixed_map */
-    int lazy;     /* the lazy region (hz_mmap_lazy): memory only for accessible pages; never dropped */
+    int lazy;     /* memory only for accessible pages, never dropped */
 };
 
 static hzb_mutex lock;
 static struct region regs[1 + HZ_FIXED_MAX]; /* regs[0]: the arena once nregs > 0 */
 static size_t nregs;
-/* Lazy region: per 1 MB granule, the second (hzb_now_ns) its pages were last committed; 0 = never.
- * Lending leaves young granules alone (boot 1219c: the tail of a fresh 68 MB buffer, all null bytes
- * until the game's memcpy reached it, was likely lent, and that memcpy ended the process). */
+/* when each 1 MB granule was last committed, 0 = never
+ * young ones aren't lent: a fresh buffer is all zeros until the game fills it */
 #define GRAN_PAGES (((size_t)1 << 20) / HZ_PAGE_SIZE)
 static uint32_t *born;
 static struct region *lazy_region(void);
-static size_t lent_pages; /* lazy region pages whose memory is lent away now */
+static size_t lent_pages;
 
-/* The lazy region's tail, kept out of what hz_mmap_lazy reports, is hz_lazy_alloc's: the GPU driver's
- * big blocks there draw on the same pool as Wine's commits (boot 1218c: the driver's 16 MB growth failed
- * in a fragmented malloc heap while the lazy pool was a separate, fixed share). 4 GB of address space,
- * an eighth of a smaller region (the host tests'). */
+/* the GPU driver's big blocks live in the lazy region's tail, so they share Wine's pool
+ * 4 GB of address space, less if the region is small */
 static size_t dev_pages(const struct region *r)
 {
     size_t n = ((size_t)4 << 30) / HZ_PAGE_SIZE;
     return n < r->npages / 8 ? n : r->npages / 8;
 }
 
-/* shortcut: a fixed table of live blocks (the driver keeps a few dozen 16 MB segments); raise DEV_MAX
- * if hz_lazy_alloc logs that it is full. */
-#define DEV_MAX 1024
+/* TODO: fixed table, raise it if hz_lazy_alloc logs that it is full */
+#define DEV_MAX 2048
 static struct { uint8_t *base; size_t len; } dev[DEV_MAX];
-static uintptr_t dev_lo, dev_hi; /* the tail, set by lazy_init; read without the lock */
+static uintptr_t dev_lo, dev_hi; /* set by lazy_init, read without the lock */
 
-/* memfd backings handed out by reference (see hz_shared_alloc): arena ranges that every
- * mmap(MAP_SHARED) of a memfd returns, and that munmap leaves alone (freed only at close, via
- * hz_shared_free). shortcut: a small fixed table; Wine's shared sections (win32u session,
- * wineserver shared objects) are few. Raise SHARED_MAX if it fills. */
+/* memfd backings: munmap leaves them alone, only close frees them
+ * TODO: small fixed table, raise SHARED_MAX if it fills */
 #define SHARED_MAX 128
 static struct { uint8_t *base; size_t len; } shared[SHARED_MAX];
 static size_t nshared;
-static int in_shared(uintptr_t a) /* lock held */
+static int in_shared(uintptr_t a) /* needs lock */
 {
     for (size_t i = 0; i < nshared; i++)
         if (a >= (uintptr_t)shared[i].base && a < (uintptr_t)shared[i].base + shared[i].len) return 1;
     return 0;
 }
 
-/* ---- log ------------------------------------------------------------------------------------- */
 static void log_stderr(const char *line) { fprintf(stderr, "%s\n", line); }
 static void (*volatile log_fn)(const char *) = log_stderr;
 
@@ -93,10 +78,9 @@ void hz_logf(const char *fmt, ...)
     fn(line);
 }
 
-/* ---- regions --------------------------------------------------------------------------------- */
 static size_t pages_of(size_t len) { return (len + HZ_PAGE_SIZE - 1) / HZ_PAGE_SIZE; }
 
-/* The lazy region, after the arena (lock held). Without one everything stays in the arena. */
+/* needs lock. Without a lazy region everything stays in the arena */
 static void lazy_init(void)
 {
     size_t size = 0;
@@ -110,7 +94,7 @@ static void lazy_init(void)
         return;
     }
     memset(st, STALE | HZ_PROT_NONE, n);
-    born = calloc(n / GRAN_PAGES + 1, sizeof(*born)); /* NULL: no age rule (every page counts as old) */
+    born = calloc(n / GRAN_PAGES + 1, sizeof(*born)); /* NULL: every page counts as old */
     regs[nregs++] = (struct region){ b, n, st, NULL, 0, 1 };
     dev_hi = (uintptr_t)b + n * HZ_PAGE_SIZE;
     dev_lo = dev_hi - dev_pages(&regs[nregs - 1]) * HZ_PAGE_SIZE;
@@ -118,7 +102,7 @@ static void lazy_init(void)
             (unsigned long long)(size >> 30), (unsigned long long)(hzb_lazy_free() >> 20));
 }
 
-/* The arena: at low as one fixed mapping if the backend can, else a heap block. */
+/* one fixed mapping at low if the backend can, else a heap block */
 static int arena_init(uintptr_t low, size_t wish, int fixed_only)
 {
     if (nregs) return 0;
@@ -131,8 +115,7 @@ static int arena_init(uintptr_t low, size_t wish, int fixed_only)
         if (!wish && low < HZ_GUEST_VA_LIMIT && want > HZ_GUEST_VA_LIMIT - low) want = (size_t)(HZ_GUEST_VA_LIMIT - low);
         int err = EINVAL;
         uintptr_t base = low;
-        /* the default base may be taken (seen on hardware: on one boot something sat at 8 GiB,
-         * EEXIST): move up 1 GiB at a time below HZ_GUEST_VA_LIMIT, then retry smaller from low */
+        /* the default base is sometimes taken: move up 1 GiB at a time, then retry smaller */
         int movable = low == (uintptr_t)HZ_ARENA_LOW_BASE;
         for (;;) {
             want &= ~(size_t)(HZ_PAGE_SIZE - 1);
@@ -147,7 +130,7 @@ static int arena_init(uintptr_t low, size_t wish, int fixed_only)
                 continue;
             }
             if (wish || err != ENOMEM) break;
-            want /= 2; /* default size: back off until the heap gives it */
+            want /= 2; /* back off until the heap gives it */
         }
         if (!fixed) {
             hz_logf("hzposix: no fixed arena at 0x%llx (%llu MB): errno %d%s", (unsigned long long)low,
@@ -166,21 +149,19 @@ static int arena_init(uintptr_t low, size_t wish, int fixed_only)
     uint8_t *st = malloc(n);
     if (!st) {
         if (fixed && !hzb_commit(b, size)) hzb_fixed_unmap(low, size, cookie);
-        return -1; /* shortcut: a heap arena block leaks; init is one-shot */
+        return -1; /* TODO: a heap arena leaks here, but init is one-shot */
     }
     memset(st, STALE | HZ_PROT_NONE, n);
     regs[0] = (struct region){ b, n, st, cookie, fixed, 0 };
     nregs = 1;
     hz_logf("hzposix: mmap arena %s at %p, %llu MB", fixed ? "fixed (low VA)" : "on the heap", (void *)b,
             (unsigned long long)(size >> 20));
-    /* WoW64 too (fixed_only): the heap was cut to LAZY_HEAP_KEEP at startup either way, so without the
-     * lazy region the rest of the memory sat unused and the WoW64 64-bit side found none above 4 GiB
-     * (Ley-Line, logs68: NULL kernel stack, crash in signal_start_thread) */
+    /* WoW64 needs it too: its 64-bit side finds no memory above 4 GiB otherwise */
     lazy_init();
     return 0;
 }
 
-/* Index of the region holding all of [a, a+len), or -1. */
+/* -1 if none */
 static int region_of(uintptr_t a, size_t len)
 {
     for (size_t i = 0; i < nregs; i++) {
@@ -199,7 +180,7 @@ static int overlaps(uintptr_t a, size_t len)
     return 0;
 }
 
-/* Page range [*first, *first + *count) of region r for addr/len, or -1 if unaligned or outside. */
+/* -1 if unaligned or outside */
 static int page_range(const struct region *r, void *addr, size_t len, size_t *first, size_t *count)
 {
     uintptr_t a = (uintptr_t)addr, b = (uintptr_t)r->base;
@@ -216,8 +197,7 @@ static int range_free(const struct region *r, size_t first, size_t count)
     return 1;
 }
 
-/* shortcut: linear first-fit scan over the page map; replace with a free-range tree if Wine's
- * virtual.c mmap rate makes this show up in profiles. */
+/* TODO: linear first fit, use a free-range tree if it shows up in profiles */
 static size_t find_free(const struct region *r, size_t count)
 {
     size_t run = 0;
@@ -228,8 +208,7 @@ static size_t find_free(const struct region *r, size_t count)
     return (size_t)-1;
 }
 
-/* End of the run starting at i (within end) whose pages share the bits in mask. Backend calls go
- * per run: the Horizon kernel refuses a permission change over blocks in different states. */
+/* the kernel refuses permission changes over blocks in different states, so go run by run */
 static size_t run_end(const struct region *r, size_t i, size_t end, uint8_t mask)
 {
     size_t j = i + 1;
@@ -237,27 +216,12 @@ static size_t run_end(const struct region *r, size_t i, size_t end, uint8_t mask
     return j;
 }
 
-/* ---- lending never-written memory (lazy region) ---------------------------------------------
- * Windows games commit far more than they touch (DS3: two 1536 MB heaps at startup), and Windows backs
- * a page only when it is written; Horizon backs every committed byte. When the pool runs out, a commit
- * that would fail takes the memory of never-written pages of a big committed block instead: runs of
- * pages still all null bytes, taken from the middle of the run outwards (or from its start or end:
- * hz_lend_set_position), a quarter of the run (at least
- * LEND_GAP_PAGES) away from the written pages on both sides. Boot 1218h died lending from the top of a
- * 1525 MB null run with an 8 MB gap: the game put a 12 MB buffer right under the written pages above it,
- * so heaps can fill from either end and the middle is the last place reached. The block keeps its
- * committed state for Wine, but lent pages have no memory: if the game ever touches them the process
- * ends (Horizon has no fault handling). That only trades a certain failure now for a possible one
- * later, and every loan is logged with both ranges. HZ_LEND_MIN_MB: smallest block to lend from (64; 0
- * turns lending off). */
-#define LENT 0x20 /* lazy region: committed for its owner, but its memory was lent away */
+/* Games commit far more than they touch, but Horizon backs every committed byte.
+ * When the pool runs out, take memory from never-written pages of big blocks.
+ * If the game touches a lent page the process dies, so stay far from written pages. */
+#define LENT 0x20 /* committed for its owner, but its memory was lent away */
 
-/* The pages kept unlent at each end of a null run of len pages. A quarter of the run until boot 1219z:
- * Dark Souls III on the map with the pool full and nothing left to lend while its 4144 MB block held
- * 3379 MB of null pages, 461 MB of them lent: the quarters kept ~2.2 GB idle. Now an eighth of the
- * run (HZ_LEND_GAP_DIV, 8; 4 is the old rule), never under LEND_GAP_FLOOR_PAGES (64 MB: boot 1218h's
- * 12 MB buffer landed under the written pages, 8 MB away was too close), and a quarter of a run too
- * short for that (host tests). */
+/* kept unlent at each end of a null run: 1/8 (HZ_LEND_GAP_DIV), at least 64 MB, 1/4 if the run is short */
 #define LEND_GAP_FLOOR_PAGES (((size_t)64 << 20) / HZ_PAGE_SIZE)
 static size_t lend_gap(size_t len)
 {
@@ -274,11 +238,9 @@ static size_t lend_gap(size_t len)
 }
 #define LEND_GAP_PAGES (((size_t)8 << 20) / HZ_PAGE_SIZE)    /* least kept from written pages on both sides */
 #define LEND_CHUNK_PAGES lend_chunk_pages(64)                /* least taken per loan: fewer scans */
-#define LEND_RUN_PAGES (((size_t)64 << 20) / HZ_PAGE_SIZE)   /* shortest null run lent from (1218i: without it,
-                                                              * 2362 lone pages amid written data were lent) */
+#define LEND_RUN_PAGES (((size_t)64 << 20) / HZ_PAGE_SIZE)   /* shortest null run to lend from, skips lone pages between written data */
 
-/* HZ_LEND_CHUNK_KB: the least taken per loan, both paths (host tests: the 8 MB budget cannot show where a
- * 64 MB loan lands); unset: def_mb (64 for the full scan, 16 for the scanner's candidates). */
+/* HZ_LEND_CHUNK_KB overrides def_mb, for the host tests */
 static size_t lend_chunk_pages(size_t def_mb)
 {
     const char *e = getenv("HZ_LEND_CHUNK_KB");
@@ -287,12 +249,8 @@ static size_t lend_chunk_pages(size_t def_mb)
     return n ? n : 1;
 }
 
-/* Where in the window [lo + gap, hi - gap) of a null run the loans go (hz_lend_set_position, the
- * Steamgrator settings' lender position; HZ_LEND_POS=start|middle|end wins over it): middle (default)
- * starts at the window's middle and grows on its roomier side (boot 1218h died lending from the top of a
- * run: the middle is the last place a heap reaches from either end); start grows the lent span up from
- * lo + gap; end grows it down from hi - gap. Every loan stays next to the pages already lent in that
- * window, so a window holds one lent span. Start and end are experimental. */
+/* HZ_LEND_POS=start|middle|end wins over the app setting
+ * middle is the default: heaps grow from either end and reach it last */
 static volatile int lend_pos_set = HZ_LEND_POS_MIDDLE;
 
 static int lend_pos_parse(const char *v)
@@ -329,9 +287,7 @@ void hz_lend_set_position(int pos)
                 e && *e && env < 0 ? " (HZ_LEND_POS not start|middle|end: ignored)" : "");
 }
 
-/* Lock held. The next loan of up to n pages in the window [wlo, whi) of a null run, next to the pages
- * lent there already (the lowest to the highest lent page counts as the span), on the position's
- * side: [*s, *t). 0 when the window is all lent. */
+/* needs lock. Next loan [*s, *t) beside what is already lent in the window, 0 when all lent */
 static int lend_pick(const struct region *r, size_t wlo, size_t whi, size_t n, int pos, size_t *s, size_t *t)
 {
     size_t a = whi, b = wlo;
@@ -346,17 +302,15 @@ static int lend_pick(const struct region *r, size_t wlo, size_t whi, size_t n, i
     }
     size_t below = a - wlo, above = whi - b;
     if (!below && !above) return 0;
-    /* start: down to wlo first, end: up to whi first, middle: the roomier side */
+    /* start: toward wlo first, end: toward whi first, middle: the roomier side */
     int down = pos == HZ_LEND_POS_START ? below > 0 : pos == HZ_LEND_POS_END ? !above : below >= above;
     if (down) { if (n > below) n = below; *s = a - n; *t = a; }
     else { if (n > above) n = above; *s = b; *t = b + n; }
     return 1;
 }
 
-/* Lock held. Boot 1219s (2 crashes, data aborts in hz_lend_scan at the first read of a page): a page
- * whose state said committed and RW was not mapped. What unmapped it is not known yet; a read that faults
- * ends the process (no fault handling on Horizon), so every read of a page here asks the kernel first,
- * one query per kernel block (the answer is cached up to the block's end), and logs a disagreement. */
+/* needs lock. A committed RW page can still turn out unmapped, and reading it kills the process
+ * so ask the kernel first, cached per kernel block */
 static uintptr_t rd_lo, rd_hi;
 static int rd_ok;
 static void readable_forget(void) { rd_lo = rd_hi = 0; }
@@ -380,19 +334,19 @@ static int page_readable(const uint8_t *p)
 static int page_zero(const uint8_t *p)
 {
     uint64_t k[4];
-    if (!page_readable(p) || !hzb_query(p, k)) return 0; /* not lendable: never touch it (fresh answer, see below) */
+    if (!page_readable(p) || !hzb_query(p, k)) return 0; /* not lendable, never touch it */
     const uint64_t *q = (const uint64_t *)p;
     for (size_t i = 0; i < HZ_PAGE_SIZE / sizeof(*q); i++)
         if (q[i]) return 0;
     return 1;
 }
 
-/* Lent pages have no memory: never read them. */
+/* lent pages have no memory, never read them */
 static int page_null(struct region *r, size_t k) { return (r->state[k] & LENT) || page_zero(r->base + k * HZ_PAGE_SIZE); }
 
 static uint32_t now_s(void) { return (uint32_t)(hzb_now_ns() / 1000000000u); }
 
-/* HZ_LEND_MIN_AGE: seconds a granule must have stayed committed before its pages may be lent (30). */
+/* HZ_LEND_MIN_AGE: seconds a granule must stay committed before it can be lent */
 static uint32_t lend_min_age(void)
 {
     const char *e = getenv("HZ_LEND_MIN_AGE");
@@ -404,19 +358,15 @@ static int page_old(const struct region *r, size_t k, uint32_t now, uint32_t age
     return !r->lazy || !born || !born[k / GRAN_PAGES] || now - born[k / GRAN_PAGES] >= age;
 }
 
-/* Lendable as null: lent already, or old and all null bytes (aged = 0: age not asked). */
+/* aged = 0: ignore the age */
 static int page_free(struct region *r, size_t k, int aged, uint32_t now, uint32_t age)
 {
     return (r->state[k] & LENT) || ((!aged || page_old(r, k, now, age)) && page_zero(r->base + k * HZ_PAGE_SIZE));
 }
 
-/* The scanner's cheap guess: 8 words 512 bytes apart (an eighth of the page's cache lines). A page
- * it calls null is read in full before it is lent.
- * Logs69 (DS3, wine.nro BFA1CBB1): the scanner died at the first read of 0xc83e31000, a page the kernel had
- * called readable (cached block answer up to 0xcb6b7f000, where a lent range starts). So the scanner asks the
- * kernel again for every page, uncached, reads only plain memory (attr 0: not GPU-mapped, borrowed, locked or
- * uncached), and keeps the answer in x9-x12 during the reads: if it still dies, the crash report shows what
- * the kernel said of that page (x9 block address, x10 size, x11 type | attr << 32, x12 perm). */
+/* Cheap guess, the page is read in full before it is lent.
+ * The cached answer can be stale, so ask the kernel again for every page.
+ * The answer stays in x9-x12 so a crash report shows it: address, size, type/attr, perm. */
 static int page_zero_sampled(const uint8_t *p)
 {
     uint64_t q[4];
@@ -443,7 +393,7 @@ static int page_zero_sampled(const uint8_t *p)
     return 1;
 }
 
-/* The most pages lent at once (hz_lend_set_limit; the app's setting, lender_max_mb). */
+/* most pages lent at once (lender_max_mb in the app) */
 static size_t lend_limit_pages = (size_t)-1;
 
 void hz_lend_set_limit(size_t bytes)
@@ -454,7 +404,7 @@ void hz_lend_set_limit(size_t bytes)
     if (bytes) hz_logf("hzposix: lazy: memory lender limit %zu MB", bytes >> 20);
 }
 
-/* Decommit the pages of [s, e) not lent yet and mark them lent, up to the limit. Pages taken. */
+/* returns pages taken, stops at the limit */
 static size_t lend_range(struct region *r, size_t s, size_t e)
 {
     static int told;
@@ -481,19 +431,14 @@ static size_t lend_range(struct region *r, size_t s, size_t e)
 
 static volatile unsigned int lend_count;
 
-/* Lock held to change. Boot 1219t, in game: the pool full (9021 of 9024 MiB) and every new commit ran
- * the full scans, young pages too, read gigabytes under the lock and freed 0 MB (32 times), while
- * the other threads waited on Wine's virtual memory lock (up to ~7500 samples per 20 s). Once a lend
- * finds nothing, nothing changes until memory comes back to the pool (a page only turns null again
- * when it is freed and recommitted, zeroed), so lending and the scanner stop until release() gives
- * some back: a commit then fails at once, as it did after the scan. */
+/* needs lock to change. Once a lend finds nothing, stop scanning until memory comes back
+ * full scans under the lock stall every other thread */
 static int lend_dry;
 static unsigned long lend_dry_skips;
-static size_t lend_dry_freed; /* bytes given back to the pool since lending went dry */
+static size_t lend_dry_freed;
 
-/* HZ_LEND_RESUME_MB: how much must be freed before lending (and the scanner) resume (64). Boot 1219u:
- * resuming on any free, 60-128 KB frees (the same 128 KB over and over) brought the 4 MB commit's full
- * scans back every time, ~1100-1300 samples per 20 s in page_zero and up to ~6000 on the locks. */
+/* HZ_LEND_RESUME_MB: freed memory needed to resume lending
+ * resuming on any small free brings the full scans right back */
 static size_t lend_resume_bytes(void)
 {
     const char *e = getenv("HZ_LEND_RESUME_MB");
@@ -507,10 +452,8 @@ static size_t lend_min_pages(void)
     return (size_t)(e && *e ? strtoull(e, NULL, 10) : 64) * ((size_t)1 << 20) / HZ_PAGE_SIZE;
 }
 
-/* The runtime switch (hz_lend_set_enabled, the NRO's in-game menu): off stops new loans and the
- * scanner's passes. Memory already lent stays lent: taking it back is impossible (the owner touching a
- * lent page would end the process), it returns as its blocks are freed. HZ_LEND_MIN_MB=0 still turns
- * lending off whatever this says. */
+/* in-game menu switch. Off only stops new loans, taking lent memory back would kill the process
+ * HZ_LEND_MIN_MB=0 still wins */
 static volatile int lend_off;
 
 void hz_lend_set_enabled(int on)
@@ -525,9 +468,7 @@ int hz_lend_enabled(void)
     return !__atomic_load_n(&lend_off, __ATOMIC_SEQ_CST) && lend_min_pages() != 0;
 }
 
-/* Lock held. The full scan (the scanner had too little ready): frees at least need bytes of the pool
- * for the commit of [to, to + need), or less if no block has null pages to spare. aged: only pages
- * old enough (lend_min_age). Bytes freed. */
+/* needs lock. Returns bytes freed, may be less than need. aged: only old pages */
 static size_t lend_full(struct region *r, const uint8_t *to, size_t need, int aged)
 {
     size_t min_pages = lend_min_pages();
@@ -537,7 +478,7 @@ static size_t lend_full(struct region *r, const uint8_t *to, size_t need, int ag
     if (want < LEND_CHUNK_PAGES) want = LEND_CHUNK_PAGES;
     size_t end = dev_lo ? (dev_lo - (uintptr_t)r->base) / HZ_PAGE_SIZE : r->npages;
     static unsigned calls;
-    int tell = calls++ < 3; /* the first loans log every block they look at */
+    int tell = calls++ < 3; /* only the first loans log every block they look at */
     size_t blocks = 0, longest = 0;
 #define LENDABLE(k) ((r->state[k] & ~LENT) == (USED | RW))
     for (size_t i = 0; i < end && got < want;) {
@@ -554,7 +495,7 @@ static size_t lend_full(struct region *r, const uint8_t *to, size_t need, int ag
                         (void *)(r->base + i * HZ_PAGE_SIZE), (void *)(r->base + j * HZ_PAGE_SIZE),
                         ((j - i) * HZ_PAGE_SIZE) >> 20, (zero * HZ_PAGE_SIZE) >> 20, (lent * HZ_PAGE_SIZE) >> 20);
             }
-            for (size_t k = j; k > i && got < want;) { /* null runs, lent pages counted as null */
+            for (size_t k = j; k > i && got < want;) { /* lent pages count as null */
                 size_t hi = k;
                 while (k > i && page_free(r, k - 1, aged, now, age)) k--;
                 size_t lo = k, len = hi - lo, gap = lend_gap(len);
@@ -564,7 +505,7 @@ static size_t lend_full(struct region *r, const uint8_t *to, size_t need, int ag
                 }
                 size_t wlo = lo + gap, whi = hi - gap, s, t;
                 int pos = hz_lend_position();
-                while (got < want && lend_pick(r, wlo, whi, want - got, pos, &s, &t)) { /* grow the lent span */
+                while (got < want && lend_pick(r, wlo, whi, want - got, pos, &s, &t)) {
                     size_t took = lend_range(r, s, t);
                     if (!took) break;
                     got += took;
@@ -588,20 +529,15 @@ static size_t lend_full(struct region *r, const uint8_t *to, size_t need, int ag
     return got * HZ_PAGE_SIZE;
 }
 
-/* ---- the lending scanner: a background thread that finds null runs ahead of need, so a commit
- * that runs out of pool takes memory from a ready list (reading only the pages it lends) instead of
- * reading gigabytes under the lock (boot 1219c: ~3 s of CPU per 20 s in page_zero, stalling every
- * thread that maps memory). A candidate is the middle of an old null run (the full scan's gaps);
- * the scan reads a sample of each page, the lend reads the whole page. */
+/* finds null runs ahead of time, so a commit doesn't read gigabytes under the lock */
 #define NCAND 32
 #define SCAN_BATCH 4096                                         /* pages per lock hold (16 MB) */
 #define CAND_CHUNK_PAGES lend_chunk_pages(16)                   /* least lent from candidates per commit */
 struct cand { size_t lo, hi; };
-static struct cand cand[NCAND]; /* lock held; largest first */
+static struct cand cand[NCAND]; /* needs lock, largest first */
 static int ncand;
 static volatile int scan_started, scan_stop, scan_busy;
 
-/* Keep the NCAND largest windows, largest first. */
 static void cand_add(struct cand *c, int *n, size_t lo, size_t hi)
 {
     if (hi <= lo) return;
@@ -611,8 +547,7 @@ static void cand_add(struct cand *c, int *n, size_t lo, size_t hi)
     c[i] = (struct cand){ lo, hi };
 }
 
-/* A null run [lo, hi) inside a lendable block of blen pages: its window, the full scan's way (the
- * position is applied when lending from it). */
+/* same window as the full scan, the position is applied when lending */
 static void cand_run(struct cand *c, int *n, size_t lo, size_t hi, size_t blen, size_t min_pages)
 {
     size_t len = hi - lo, gap = lend_gap(len);
@@ -640,12 +575,12 @@ void hz_lend_scan(void)
             return;
         }
         uint32_t now = now_s();
-        readable_forget(); /* the mappings may have changed while the lock was free */
+        readable_forget(); /* mappings may have changed while unlocked */
         for (size_t stop = k + SCAN_BATCH < end ? k + SCAN_BATCH : end; k < stop; k++) {
             int lendable = (r->state[k] & ~LENT) == (USED | RW);
             int null = lendable && ((r->state[k] & LENT) ||
                                     (page_old(r, k, now, age) && page_zero_sampled(r->base + k * HZ_PAGE_SIZE)));
-            if (!lendable && blk_lo != (size_t)-1) { /* the block ends: so does its run */
+            if (!lendable && blk_lo != (size_t)-1) { /* the block ends, so does its run */
                 if (run_lo != (size_t)-1) cand_run(found, &nf, run_lo, k, k - blk_lo, min_pages);
                 run_lo = blk_lo = (size_t)-1;
                 continue;
@@ -653,8 +588,7 @@ void hz_lend_scan(void)
             if (lendable && blk_lo == (size_t)-1) blk_lo = k;
             if (null && run_lo == (size_t)-1) run_lo = k;
             else if (!null && run_lo != (size_t)-1) {
-                /* shortcut: blk_lo is where the block began, its end is not known yet: the run's
-                 * minimum length uses the block so far */
+                /* the block's end isn't known yet, so use its size so far */
                 cand_run(found, &nf, run_lo, k, k - blk_lo, min_pages);
                 run_lo = (size_t)-1;
             }
@@ -667,11 +601,10 @@ void hz_lend_scan(void)
 static void scanner(void *arg)
 {
     (void)arg;
-    /* proof it runs (boot 1219d: not one line in 3 minutes) */
     hz_logf("hzposix: lazy: lending scanner running on core %d", hzb_cpu_now());
     for (unsigned pass = 0; !__atomic_load_n(&scan_stop, __ATOMIC_SEQ_CST); pass++) {
         uint64_t t0 = hzb_now_ns();
-        /* dry: nothing to find; switched off: nothing will be lent */
+        /* dry or switched off: nothing to look for */
         if (!__atomic_load_n(&lend_dry, __ATOMIC_RELAXED) && !__atomic_load_n(&lend_off, __ATOMIC_RELAXED)) hz_lend_scan();
         if (pass == 0)
             hz_logf("hzposix: lazy: lending scanner: first pass %llu ms, on core %d",
@@ -693,10 +626,7 @@ static void scanner(void *arg)
     }
 }
 
-/* Lock held. Lend from the scanner's candidates: the next piece of a window at the lend position, next
- * to what is lent there already (lend_pick, as the full scan), every page checked in full first (a page
- * found written drops the whole window: the run was not what the sample said). The window goes back to
- * the list whole: the next loan from it grows the same span. */
+/* needs lock. Checks every page in full: one written page drops the whole window */
 static size_t lend_cands(struct region *r, const uint8_t *to, size_t need)
 {
     size_t want = pages_of(need), got = 0;
@@ -707,7 +637,7 @@ static size_t lend_cands(struct region *r, const uint8_t *to, size_t need)
     while (got < want && ncand) {
         struct cand c = cand[0];
         size_t s, t;
-        if (!lend_pick(r, c.lo, c.hi, want - got, pos, &s, &t)) { /* all lent */
+        if (!lend_pick(r, c.lo, c.hi, want - got, pos, &s, &t)) {
             memmove(cand, cand + 1, (--ncand) * sizeof(*cand));
             continue;
         }
@@ -724,16 +654,15 @@ static size_t lend_cands(struct region *r, const uint8_t *to, size_t need)
                     "(%zu KB); %zu MB lent now", (took * HZ_PAGE_SIZE) >> 20, (void *)(r->base + s * HZ_PAGE_SIZE),
                     (void *)(r->base + t * HZ_PAGE_SIZE), hz_lend_position_name(pos), (void *)(r->base + c.lo * HZ_PAGE_SIZE),
                     (void *)(r->base + c.hi * HZ_PAGE_SIZE), (const void *)to, need >> 10, (lent_pages * HZ_PAGE_SIZE) >> 20);
-        if (!took) break; /* the decommit failed: the window stays out */
-        int m = ncand; /* the window goes back whole: lend_pick finds its lent span */
+        if (!took) break; /* decommit failed, leave the window out */
+        int m = ncand; /* put the whole window back, lend_pick finds its lent span */
         cand_add(cand, &m, c.lo, c.hi);
         ncand = m;
     }
     return got * HZ_PAGE_SIZE;
 }
 
-/* Lock held. Frees at least need bytes of the pool for the commit of [to, to + need): the scanner's
- * candidates, then a full scan of old pages, then (last resort, logged) young pages too. Bytes freed. */
+/* needs lock. Candidates first, then old pages, then young ones as a last resort. Returns bytes freed */
 static size_t lend(struct region *r, const uint8_t *to, size_t need)
 {
     if (!r->lazy || __atomic_load_n(&lend_off, __ATOMIC_SEQ_CST) || !lend_min_pages()) return 0;
@@ -760,12 +689,9 @@ static size_t lend(struct region *r, const uint8_t *to, size_t need)
     return got;
 }
 
-/* Take back the lent pages of [addr, addr + len): commit memory for them again (zeroed: only all-null
- * pages are lent, so the owner sees what it had) with their recorded protection. For Wine, before a
- * system call writes or reads a game buffer (logs_t14: NieR:Automata's NtReadFile probed a buffer in a
- * 10 MB loan and the process ended). The pages are marked young first, so the lending this may need
- * does not take them again. 0 when nothing is lent there any more, -1 when the pool could not back them
- * (errno ENOMEM): the caller fails the call instead of touching the pages. */
+/* Wine calls this before a syscall touches a game buffer, a lent page would kill the process.
+ * Lent pages were all zeros, so zeroed memory is what the owner had.
+ * 0 = nothing lent any more, -1 = no memory (ENOMEM), the caller must fail the call */
 int hz_lend_reclaim(const void *addr, size_t len)
 {
     static unsigned int told;
@@ -789,7 +715,7 @@ int hz_lend_reclaim(const void *addr, size_t len)
     int ret = 0;
     if (born)
         for (size_t g = first / GRAN_PAGES, now = now_s(); g <= (last - 1) / GRAN_PAGES; g++) born[g] = (uint32_t)now;
-    for (int pass = 0; pass < 3 && !ret; pass++) { /* a last-resort lend may take young pages of the range */
+    for (int pass = 0; pass < 3 && !ret; pass++) { /* a last-resort lend may take young pages of this range */
         size_t again = 0;
         for (size_t i = first; i < last;) {
             size_t j = run_end(r, i, last, PROT | LENT);
@@ -829,8 +755,7 @@ size_t hz_lent_bytes(void)
     return n;
 }
 
-/* Give [first, first+count) hardware protection prot. Stale pages are committed and zeroed first,
- * unless they stay PROT_NONE. Keeps USED as it is. 0 or -1 (state stays true per run). */
+/* stale pages are zeroed first, unless they stay PROT_NONE. On -1 the state is still right per run */
 static int apply(struct region *r, size_t first, size_t count, int prot)
 {
     uint8_t *state = r->state;
@@ -839,7 +764,7 @@ static int apply(struct region *r, size_t first, size_t count, int prot)
         uint8_t *p = r->base + i * HZ_PAGE_SIZE;
         size_t n = (j - i) * HZ_PAGE_SIZE;
         int cur = state[i] & PROT, stale = state[i] & STALE;
-        if (state[i] & LENT) { /* no memory behind it: only the recorded protection changes */
+        if (state[i] & LENT) { /* no memory behind it, only record the protection */
             static int told;
             if (told++ < 5)
                 hz_logf("hzposix: lazy: WARNING protection %d on %zu KB of lent memory at %p", prot, n >> 10, (void *)p);
@@ -864,18 +789,17 @@ static int apply(struct region *r, size_t first, size_t count, int prot)
     return 0;
 }
 
-/* Unmap the USED pages of a range (MAP_FIXED replace, munmap): decommit, mark free and stale. */
 static void release(struct region *r, size_t first, size_t count)
 {
     uint8_t *state = r->state;
     for (size_t i = first, end = first + count; i < end;) {
         size_t j = run_end(r, i, end, USED | STALE | PROT | LENT);
-        if (IS_X(state[i])) { /* stays RX (the process cannot change it): just free */
+        if (IS_X(state[i])) { /* the process can't change RX pages, just mark it free */
             for (size_t k = i; k < j; k++) state[k] = RX;
             i = j;
             continue;
         }
-        if (state[i] & LENT) /* its memory went elsewhere already */
+        if (state[i] & LENT) /* its memory is already elsewhere */
             lent_pages -= j - i, hz_logf("hzposix: lazy: lent memory at %p (%zu KB) given back by its owner", (void *)(r->base + i * HZ_PAGE_SIZE),
                     ((j - i) * HZ_PAGE_SIZE) >> 10);
         else if ((state[i] & USED) && !(state[i] & STALE) &&
@@ -893,7 +817,7 @@ static void release(struct region *r, size_t first, size_t count)
     }
 }
 
-/* New fixed region of exactly [a, a + pages_of(len)), all free and stale. Index or -1 + errno. */
+/* returns the index, or -1 + errno */
 static int fixed_new(uintptr_t a, size_t len)
 {
     size_t n = pages_of(len);
@@ -915,9 +839,7 @@ static int fixed_new(uintptr_t a, size_t len)
     return (int)nregs++;
 }
 
-/* A fixed region (not the arena) with no page in use goes away: every page RW again (one block, as
- * RO's unmap gets back the image it mapped RW), then unmapped and its heap pages freed. 0, or -1 if
- * that failed (the region then stays, free, its pages marked stale). */
+/* RO only unmaps an image that is all RW again. On -1 the region stays, free and stale */
 static int drop_if_unused(int idx)
 {
     if (idx <= 0 || regs[idx].lazy) return 0;
@@ -940,7 +862,6 @@ static int drop_if_unused(int idx)
     return 0;
 }
 
-/* ---- public ------------------------------------------------------------------------------------ */
 int hz_mmap_init_at(uintptr_t base, size_t size)
 {
     hzb_mutex_lock(&lock);
@@ -987,7 +908,7 @@ void hz_mmap_arena_usage(size_t *used, size_t *accessible)
     *accessible = a * HZ_PAGE_SIZE;
 }
 
-static struct region *lazy_region(void) /* lock held */
+static struct region *lazy_region(void) /* needs lock */
 {
     for (size_t i = 1; i < nregs; i++)
         if (regs[i].lazy) return &regs[i];
@@ -1023,13 +944,13 @@ void *hz_lazy_alloc(size_t size, size_t align)
         if (r) hz_logf("hzposix: hz_lazy_alloc: block table full (%d)", DEV_MAX);
         goto out;
     }
-    /* aligned addresses, not indices: page index i is aligned when (base page + i) % step == 0 */
+    /* align addresses, not indices */
     size_t base_pg = (uintptr_t)r->base / HZ_PAGE_SIZE;
 #define ALIGN_IDX(x) ((((base_pg + (x)) + step - 1) / step * step) - base_pg)
     for (size_t i = ALIGN_IDX((dev_lo - (uintptr_t)r->base) / HZ_PAGE_SIZE); i + count <= r->npages;) {
         size_t k = i;
         while (k < i + count && !(r->state[k] & USED)) k++;
-        if (k < i + count) { /* skip past the used page: one pass over the tail */
+        if (k < i + count) { /* skip past the used page, so it's one pass */
             i = ALIGN_IDX(k + 1);
             continue;
         }
@@ -1111,22 +1032,20 @@ void *hz_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
         errno = EINVAL;
         return HZ_MAP_FAILED;
     }
-    /* Host-executable memory never comes from mmap: guest "executable" pages are plain RW data for
-     * FEX, and native ARM code goes through kaiHEN JIT (horizon/README.md). */
+    /* Guest "executable" pages are plain RW data for FEX, native code goes through kaiHEN's JIT. */
     if (prot & HZ_PROT_EXEC) { errno = EACCES; return HZ_MAP_FAILED; }
-    /* Single process, no fork: MAP_SHARED|MAP_ANONYMOUS behaves exactly like private. */
+    /* single process, no fork: shared anonymous memory is the same as private */
     if (!anon) {
         void *mbase;
         int64_t msize;
-        if (hz_memfd_backing(fd, &mbase, &msize)) { /* a memfd: hand out its arena backing by reference */
+        if (hz_memfd_backing(fd, &mbase, &msize)) {
             if (!(flags & HZ_MAP_SHARED) || fixed || off < 0 || !mbase || off > msize || (int64_t)len > msize - off) {
                 errno = EINVAL;
                 return HZ_MAP_FAILED;
             }
-            return (uint8_t *)mbase + off; /* same memory for every MAP_SHARED of this memfd (one process); stays RW */
+            return (uint8_t *)mbase + off; /* same memory for every MAP_SHARED of this memfd, stays RW */
         }
-        /* MAP_SHARED of a file needs write-back. ENODEV ("no mmap on this filesystem"): Wine's
-         * map_file_into_view then reads the file in (read-only views), as on a filesystem without mmap. */
+        /* needs write-back. ENODEV makes Wine read the file in instead */
         if (flags & HZ_MAP_SHARED) { errno = ENODEV; return HZ_MAP_FAILED; }
     }
 
@@ -1138,7 +1057,7 @@ void *hz_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
     if (fixed) {
         if (a % HZ_PAGE_SIZE || a + pages_of(len) * HZ_PAGE_SIZE < a) { errno = EINVAL; goto out; }
         if ((idx = region_of(a, len)) < 0) {
-            /* Outside every region: a new fixed region exactly there; refused if it straddles one. */
+            /* outside every region: new fixed region, refused if it straddles one */
             int noreplace = flags & HZ_MAP_FIXED_NOREPLACE;
             if (overlaps(a, pages_of(len) * HZ_PAGE_SIZE)) { errno = noreplace ? EEXIST : ENOMEM; goto out; }
             if ((idx = fixed_new(a, len)) < 0) {
@@ -1155,7 +1074,7 @@ void *hz_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
             if (IS_X(regs[idx].state[i])) { errno = EACCES; goto out; } /* sealed code: see hz_seal_image */
         release(&regs[idx], first, count);
     } else {
-        /* A hint is honoured inside any region when free there; otherwise the arena's first fit. */
+        /* hints work inside any region, else first fit in the arena */
         uintptr_t h = a & ~(uintptr_t)(HZ_PAGE_SIZE - 1);
         idx = a ? region_of(h, len) : -1;
         if (idx < 0 || page_range(&regs[idx], (void *)h, len, &first, &count) || !range_free(&regs[idx], first, count)) {
@@ -1168,9 +1087,9 @@ void *hz_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
     struct region *r = &regs[idx];
     uint8_t *p = r->base + first * HZ_PAGE_SIZE;
     for (size_t i = first; i < first + count; i++) r->state[i] |= USED;
-    /* Anonymous PROT_NONE pages stay stale: no zeroing, no kernel call until mprotect exposes them. */
+    /* PROT_NONE pages stay stale, no kernel call until mprotect */
     int err = apply(r, first, count, anon ? prot : RW) ? ENOMEM : 0;
-    /* File mappings are private copies: read the file into fresh anonymous pages. */
+    /* file mappings are private copies */
     if (!err && !anon && hzb_file_read(fd, p, len, off) < 0) err = EBADF;
     if (!err && !anon && prot != RW && apply(r, first, count, prot)) err = ENOMEM;
     if (err) {
@@ -1194,7 +1113,7 @@ int hz_munmap(void *addr, size_t len)
     int bad = idx < 0 || page_range(&regs[idx], addr, len, &first, &count);
     if (!bad) {
         release(&regs[idx], first, count);
-        drop_if_unused(idx); /* a failed unmap leaves a free region behind: munmap still succeeded */
+        drop_if_unused(idx); /* a failed unmap just leaves a free region, munmap still succeeded */
     }
     hzb_mutex_unlock(&lock);
     if (bad) errno = EINVAL;
@@ -1212,7 +1131,7 @@ int hz_mprotect(void *addr, size_t len, int prot)
     for (size_t i = first; !err && i < first + count; i++)
         if (!(regs[idx].state[i] & USED)) err = ENOMEM;
         else if (IS_X(regs[idx].state[i]) && (prot & HZ_PROT_WRITE)) err = EACCES; /* sealed code */
-    /* the other pages, run by run: sealed code pages stay RX */
+    /* sealed code pages stay RX */
     for (size_t i = first, end = first + count; !err && i < end;) {
         size_t j = run_end(&regs[idx], i, end, RX);
         if (!IS_X(regs[idx].state[i]) && apply(&regs[idx], i, j - i, prot)) err = errno == ENOMEM ? ENOMEM : EACCES; /* lazy region: out of memory */
@@ -1284,7 +1203,7 @@ int hz_seal_image(void *addr, size_t size, const struct hz_exec_range *exec, siz
         else if (IS_X(r->state[i])) err = EINVAL; /* already sealed */
     if (!err && !(old = malloc(r->npages))) err = ENOMEM;
     if (!err) {
-        /* every page RW (one uniform block, as for an unmap); stale ones zeroed; protections kept in old */
+        /* RO wants one uniform RW block, protections are kept in old */
         for (size_t i = 0; i < r->npages; i++) old[i] = r->state[i] & PROT;
         if (apply(r, 0, r->npages, RW)) err = EIO;
     }
@@ -1292,7 +1211,7 @@ int hz_seal_image(void *addr, size_t size, const struct hz_exec_range *exec, siz
     if (!err) {
         for (size_t i = 0; i < n; i++)
             for (size_t k = exec[i].offset / HZ_PAGE_SIZE; k < (exec[i].offset + exec[i].size) / HZ_PAGE_SIZE; k++) r->state[k] = USED | RX;
-        /* the data pages get back what they had, run by run */
+        /* give the data pages their protection back */
         for (size_t i = 0; !err && i < r->npages;) {
             size_t j = i + 1;
             while (j < r->npages && old[j] == old[i] && IS_X(r->state[j]) == IS_X(r->state[i])) j++;
@@ -1306,8 +1225,7 @@ int hz_seal_image(void *addr, size_t size, const struct hz_exec_range *exec, siz
     return err ? -1 : 0;
 }
 
-/* A memfd backing: len bytes of arena, RW and zeroed, that hz_mmap hands out by reference and
- * munmap then leaves alone. Reuses the ordinary anonymous path, then pins the range. */
+/* goes through the normal anonymous path, then gets pinned */
 void *hz_shared_alloc(size_t len)
 {
     void *p = hz_mmap(NULL, len, RW, HZ_MAP_PRIVATE | HZ_MAP_ANONYMOUS, -1, 0);
@@ -1328,16 +1246,15 @@ void hz_shared_free(void *base)
     for (size_t i = 0; i < nshared; i++)
         if (shared[i].base == base) { len = shared[i].len; shared[i] = shared[--nshared]; break; }
     hzb_mutex_unlock(&lock);
-    if (len) hz_munmap(base, len); /* deregistered first, so munmap actually frees it */
+    if (len) hz_munmap(base, len); /* deregistered first, so munmap really frees it */
 }
 
-/* Process exit (hz_mmap_shutdown in hzposix.h): give everything back so hbloader can reuse the
- * heap. No lock: the caller has paused every other thread, and one of them may hold it. */
+/* Gives the heap back so hbloader can reuse it.
+ * No lock: every other thread is paused and one may hold it. */
 int hz_mmap_shutdown(void)
 {
     int failed = 0;
-    /* the scanner is not an attached thread: nothing paused it. Wait out its batch (it holds no
-     * memory of its own); one blocked on the lock never reads again. */
+    /* the scanner isn't attached, so nothing paused it: wait out its batch */
     __atomic_store_n(&scan_stop, 1, __ATOMIC_SEQ_CST);
     for (uint64_t until = hzb_now_ns() + 200000000; __atomic_load_n(&scan_busy, __ATOMIC_SEQ_CST) && hzb_now_ns() < until;)
         hzb_sleep_ns(1000000);
@@ -1347,7 +1264,7 @@ int hz_mmap_shutdown(void)
         if (r->lazy) {
             if (hzb_lazy_shutdown(r->base, size)) failed = 1;
         } else if (r->fixed) {
-            /* RW again where it is not (RO unmaps the image it mapped RW); sealed code pages stay */
+            /* RO needs RW to unmap, sealed code pages stay */
             for (size_t i = 0; i < r->npages;) {
                 size_t j = run_end(r, i, r->npages, PROT);
                 if ((r->state[i] & PROT) != RW && !IS_X(r->state[i]) && hzb_commit(r->base + i * HZ_PAGE_SIZE, (j - i) * HZ_PAGE_SIZE))
@@ -1356,7 +1273,7 @@ int hz_mmap_shutdown(void)
             }
             if (hzb_fixed_unmap((uintptr_t)r->base, size, r->cookie)) failed = 1;
         } else if (hzb_commit(r->base, size)) {
-            failed = 1; /* the heap arena: inaccessible pages would fault whoever reuses the heap */
+            failed = 1; /* inaccessible pages would fault whoever reuses the heap */
         }
         nregs--;
     }

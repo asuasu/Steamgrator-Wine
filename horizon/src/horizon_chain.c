@@ -1,35 +1,25 @@
-/* horizon_chain.c: a program that starts another one, in the only process there is.
- *
- * Games come in two programs: a launcher that saves the settings and starts the game, or a game that opens
- * its launcher when there are no settings yet (AKIBA'S TRIP: refused, it went on without them and stayed
- * on a black screen). There is one process here and no fork, so the second program takes the first one's
- * place: NtCreateUserProcess (patch 0045) tells the caller it worked, the caller leaves (by itself, as launchers
- * do, or after CHAIN_GRACE_MS at its next look for messages or wait, or CHAIN_WAIT_MS into a wait for the second
- * program's end: Unreal's launcher has no window and only waits for the game), and the exit asks hbloader for wine.nro again
- * with the new program and the same launch.env. The end of the last program returns to the app as always.
- *
- * Only for programs in the game's own folder, and not for helpers that live beside the game (crash
- * handlers, web views, installers): for those CreateProcess still fails, as before. SG_CHAIN_OFF=1 in env.txt
- * turns it off. The checks are plain C: horizon/test/chain_test.c. Compiled WITHOUT -include horizon.h. */
+/* A program that starts another one, with a single process and no fork: the caller is told it worked, leaves,
+ * and the exit asks hbloader for wine.nro again with the new program.
+ * Only for programs in the game's folder, not helpers like crash handlers. SG_CHAIN_OFF=1 in env.txt turns it off.
+ * Build without -include horizon.h. */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-#define CHAIN_MAX 10            /* programs in a row: two that keep opening each other end somewhere */
+#define CHAIN_MAX 10            /* so two programs that keep opening each other stop somewhere */
 #define CHAIN_GRACE_MS 4000
 #define CHAIN_WAIT_MS 1000      /* the caller waits for the second program: nothing left to do but leave */
 
-/* how long a wait on the second program really lasts, in ms: 0 leaves the caller's timeout (in 100 ns, negative
- * when relative, NULL for ever) as it is; past the result, the caller has to end */
+/* ms; 0 keeps the caller's timeout. timeout is in 100 ns, negative when relative, NULL for ever. */
 static unsigned int chain_wait_ms( const long long *timeout )
 {
     if (!timeout || *timeout >= 0) return CHAIN_WAIT_MS;  /* for ever or up to a date */
     return *timeout < -CHAIN_WAIT_MS * 10000ll ? CHAIN_WAIT_MS : 0;
 }
 
-/* length of "/steamgrator/library/<appid>/common/<game>/" at the start of path, 0 when it is not there */
+/* length of "/steamgrator/library/<appid>/common/<game>/" in path, 0 if absent */
 static size_t game_folder( const char *path )
 {
     static const char lib[] = "/steamgrator/library/";
@@ -42,7 +32,6 @@ static size_t game_folder( const char *path )
     return p + 1 - path;
 }
 
-/* why child can't take parent's place, or NULL when it can */
 static const char *chain_refusal( const char *parent, const char *child )
 {
     static const char * const helpers[] = { "crash", "report", "helper", "cef", "webview", "subprocess", "unins",
@@ -60,7 +49,6 @@ static const char *chain_refusal( const char *parent, const char *child )
     return NULL;
 }
 
-/* what follows the program's name in a command line */
 static const char *command_args( const char *cmd )
 {
     int quoted = 0;
@@ -78,10 +66,9 @@ static const char *command_args( const char *cmd )
 
 static char *launch_env;             /* launch.env's text: the next program needs it all, the token too */
 static char return_path[512], self_path[512], program_path[600];
-static char next_args[1900];         /* hbloader's argument line (2 KB) */
+static char next_args[1900];
 static volatile u64 next_tick;       /* when it was asked for; 0: nothing waits */
 
-/* nro_main.c, as it reads what the app left */
 void horizon_chain_launch_env( const char *line )
 {
     size_t old = launch_env ? strlen( launch_env ) : 0, n = strlen( line );
@@ -115,7 +102,7 @@ static void chain_exit(void)
     fprintf( stderr, "nro: chain: next %s: rc %#x\n", next_args, envSetNextLoad( self_path, next_args ) );
 }
 
-/* nro_main.c, once: register before Wine starts (the SD is still there when it runs) */
+/* call once, before Wine starts: the exit handler it registers needs the SD still there */
 void horizon_chain_init( const char *self, const char *program )
 {
     snprintf( self_path, sizeof(self_path), "%s", self && *self ? self : "sdmc:/steamgrator/wine/wine.nro" );
@@ -123,7 +110,7 @@ void horizon_chain_init( const char *self, const char *program )
     atexit( chain_exit );
 }
 
-/* ntdll's NtCreateUserProcess: 1 when path will run after this program ends */
+/* 1 when path will run after this program ends */
 int horizon_chain_process( const char *path, const char *command_line )
 {
     const char *off = getenv( "SG_CHAIN_OFF" ), *count = getenv( "SG_CHAIN" ), *why, *args = command_args( command_line );
@@ -149,12 +136,12 @@ int horizon_chain_process( const char *path, const char *command_line )
     return 1;
 }
 
-/* ntdll's waits: whether another program waits for this one to end (one load, they are a hot path) */
+/* hot path: keep it to one load */
 int horizon_chain_pending(void) { return next_tick != 0; }
 
 unsigned int horizon_chain_wait_ms( const long long *timeout ) { return chain_wait_ms( timeout ); }
 
-/* horizon_drv.c, looking for messages, and ntdll's waits: 1 (once) when the program should have left by now */
+/* returns 1 only once, when the program should have left by now */
 int horizon_chain_due(void)
 {
     static int told;

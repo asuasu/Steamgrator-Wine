@@ -1,7 +1,4 @@
-/* In-process fds: pipes and AF_UNIX stream socketpairs as ring buffers, SCM_RIGHTS, poll/select
- * (also over C-library fds: BSD sockets), fcntl, dup, shutdown.
- * Everything lives in one process (wineserver is a thread, plan item 2), so passing an fd means
- * passing a reference to its open file description. */
+/* wineserver is a thread here, so passing an fd is just passing a reference */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,31 +9,28 @@
 #define RIGHTS_Q 16
 
 struct ofd;
-/* A poll call waiting: registered (pnode) on every ring it polls, fired by a change on any of them. */
+/* one waiting poll call, registered on every ring it polls */
 struct poller { hzb_mutex m; hzb_cond c; int fired; };
 struct pnode { struct poller *p; struct pnode *next, *prev; };
 struct rights { uint64_t pos; size_t len; int n; struct ofd *f[HZ_SCM_MAX_FDS]; }; /* fds sent with bytes [pos, pos+len) */
 struct ring {
     uint8_t buf[RING_SIZE];
     size_t head, len;
-    uint64_t rd_total;        /* bytes consumed so far; rights are anchored to stream positions */
-    int readers, writers;     /* open descriptions on each side */
-    int shut_wr, shut_rd;     /* shutdown(): no more writes into / reads out of this ring */
+    uint64_t rd_total;        /* rights are anchored to stream positions */
+    int readers, writers;
+    int shut_wr, shut_rd;
     struct rights q[RIGHTS_Q];
     int qhead, qn;
-    struct pnode *pollers;    /* polls waiting on this ring */
-    hzb_mutex m;              /* guards everything above */
-    hzb_cond cond;            /* readers and writers blocked on this ring */
+    struct pnode *pollers;
+    hzb_mutex m;
+    hzb_cond cond;
 };
-/* Open file description: shared by fds created by SCM_RIGHTS. Pipe ends use one side only.
- * ext >= 0: an in-flight external fd (a dup the port layer made at sendmsg); never in the table.
- * refs: atomic. The table holds one, and so does every call using the description (pin). */
+/* ext >= 0: in-flight external fd, never in the table
+ * refs is atomic: one for the table, one per call using it */
 struct ofd { int refs; int nonblock; struct ring *rx, *tx; int ext; void *mem; int64_t memsize;
              void *obj; void (*obj_release)(void *); };
-/* obj: an object fd (hz_fd_obj_new, ntsync.c): no rings, no memory; obj_release(obj) runs when the
- * last reference to the description goes, and also tells what kind of object it is. */
-/* A memfd (hz_memfd_create): no rings, not external. mem is its arena backing (NULL until
- * hz_ftruncate), memsize its size. */
+/* obj: ntsync object fd, no rings or memory. obj_release also works as the type tag */
+/* memfd: mem is NULL until hz_ftruncate */
 static int is_memfd(const struct ofd *f) { return f && !f->rx && !f->tx && f->ext < 0 && !f->obj; }
 
 static int (*ext_dup)(int), (*ext_close)(int);
@@ -47,18 +41,14 @@ void hz_set_external_fd_ops(int (*dup_fn)(int), int (*close_fn)(int))
     ext_close = close_fn;
 }
 
-/* Locks (boot 1219a: one lock for the whole layer made a convoy of every wineserver message).
- * - lock: the fd table, fdflags and memfd fields. Readers do not take it: pin() looks an fd up
- *   lock-free and takes a reference, which keeps the description and its rings alive.
- * - ring->m: one ring's bytes and state; blocked readers/writers wait on ring->cond.
- * - poller->m: a poll call registers on the rings it polls and a change fires only those
- *   (boot 1219b: a global poll condvar woke every thread in select on every message).
- * Order: lock -> ring->m -> poller->m; fd -> mman. */
+/* lock: fd table, fdflags, memfd fields. pin() doesn't need it
+ * ring->m: one ring, poller->m: one poll call
+ * order: lock, ring->m, poller->m. fd before mman */
 static hzb_mutex lock;
 static struct ofd *table[HZ_FD_MAX];
-static uint8_t fdflags[HZ_FD_MAX]; /* HZ_FD_CLOEXEC, per fd: kept for F_GETFD only, nothing ever execs */
+static uint8_t fdflags[HZ_FD_MAX]; /* only for F_GETFD, nothing ever execs */
 
-/* r->m held: something on r changed; wake its blocked readers/writers and its polls. */
+/* needs r->m */
 static void ring_changed(struct ring *r)
 {
     hzb_cond_broadcast(&r->cond);
@@ -73,12 +63,11 @@ static void ring_changed(struct ring *r)
 static int is_os_fd(int fd) { return fd >= 0 && fd < HZ_FD_BASE; }
 static int in_range(int fd) { return fd >= HZ_FD_BASE && fd < HZ_FD_BASE + HZ_FD_MAX; }
 
-/* Lock held. */
+/* needs lock */
 static struct ofd *get(int fd) { return in_range(fd) ? table[fd - HZ_FD_BASE] : NULL; }
 
-/* The description behind fd with a reference taken (release it with unref), or NULL. No lock:
- * a description is never freed (shortcut: ~56 bytes leak per closed fd, a free list if that grows),
- * so a racing close leaves refs at 0, which this refuses. */
+/* no lock: descriptions are never freed, so a racing close just leaves refs at 0
+ * TODO: free list if the ~56 bytes per closed fd ever matter */
 static struct ofd *pin(int fd)
 {
     if (!in_range(fd)) return NULL;
@@ -88,11 +77,11 @@ static struct ofd *pin(int fd)
         int r = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
         while (r > 0 && !__atomic_compare_exchange_n(&f->refs, &r, r + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {}
         if (r > 0) return f;
-        /* closed under us: the table no longer holds it, look again */
+        /* closed under us, look again */
     }
 }
 
-/* Lock held. */
+/* needs lock */
 static void install(int i, struct ofd *f, int cloexec)
 {
     fdflags[i] = cloexec ? HZ_FD_CLOEXEC : 0;
@@ -100,24 +89,23 @@ static void install(int i, struct ofd *f, int cloexec)
     __atomic_store_n(&table[i], f, __ATOMIC_RELEASE);
 }
 
-/* Lock held. Every index below free_hint is in use, so the lowest free one is searched from there:
- * with tens of thousands of ntsync fds a scan from 0 on every new fd would be slow. */
+/* needs lock. No free fd below this; scanning from 0 is slow with thousands of ntsync fds */
 static int free_hint;
 
-/* Lock held. Lowest free table index >= from, or -1. */
+/* needs lock, -1 if full */
 static int free_slot(int from)
 {
     int start = from > free_hint ? from : free_hint;
     for (int i = start; i < HZ_FD_MAX; i++)
         if (!table[i]) {
-            if (from <= free_hint) free_hint = i; /* everything in [free_hint, i) was in use */
+            if (from <= free_hint) free_hint = i;
             return i;
         }
     if (from <= free_hint) free_hint = HZ_FD_MAX;
     return -1;
 }
 
-/* Lowest free fd >= min. Lock held. */
+/* needs lock */
 static int alloc_fd_from(struct ofd *f, int min, int cloexec)
 {
     int i = free_slot(min > HZ_FD_BASE ? min - HZ_FD_BASE : 0);
@@ -130,7 +118,7 @@ static int alloc_fd(struct ofd *f) { return alloc_fd_from(f, HZ_FD_BASE, 0); }
 
 static void unref(struct ofd *f);
 
-/* A description on one side of r went away. Returns whether r has no description left. */
+/* returns whether r has no description left */
 static int ring_leave(struct ring *r, int writer)
 {
     hzb_mutex_lock(&r->m);
@@ -143,21 +131,21 @@ static int ring_leave(struct ring *r, int writer)
 
 static void ring_free(struct ring *r)
 {
-    /* shortcut: no garbage collection of rights cycles (a socket sent over itself leaks). */
+    /* TODO: rights cycles leak (a socket sent over itself) */
     for (; r->qn; r->qn--, r->qhead = (r->qhead + 1) % RIGHTS_Q)
         for (int i = 0; i < r->q[r->qhead].n; i++) unref(r->q[r->qhead].f[i]);
     free(r);
 }
 
-/* Drop a reference; the last one closes the description. Takes no table lock. */
+/* takes no table lock */
 static void unref(struct ofd *f)
 {
     if (__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL)) return;
     int drop_rx = f->rx && ring_leave(f->rx, 0), drop_tx = f->tx && ring_leave(f->tx, 1);
     if (drop_rx) ring_free(f->rx);
     if (drop_tx) ring_free(f->tx);
-    if (f->ext >= 0) ext_close(f->ext); /* never delivered: dropped with its message */
-    if (f->mem) hz_shared_free(f->mem); /* a memfd: free its arena backing */
+    if (f->ext >= 0) ext_close(f->ext); /* never delivered */
+    if (f->mem) hz_shared_free(f->mem);
     if (f->obj) f->obj_release(f->obj);
     f->rx = f->tx = NULL;
     f->mem = NULL;
@@ -183,16 +171,16 @@ void *hz_fd_obj_get(int fd, void (*release)(void *), void (*ref)(void *))
 {
     struct ofd *f = pin(fd);
     void *obj = f && f->obj && f->obj_release == release ? f->obj : NULL;
-    if (obj) ref(obj); /* while pinned: the description cannot release it under us */
+    if (obj) ref(obj); /* while pinned, so it can't be released under us */
     if (f) unref(f);
     return obj;
 }
 
-/* Two descriptions over ring a (and b for a socket), installed as out[0] and out[1].
- * Pipe: 0 reads a, 1 writes a. Socket: 0 reads a/writes b, 1 reads b/writes a. */
+/* pipe: 0 reads a, 1 writes a
+ * socket: 0 reads a/writes b, 1 reads b/writes a */
 static int make_pair(int out[2], int flags, int socket)
 {
-    int nb = (flags & HZ_O_NONBLOCK) != 0; /* O_CLOEXEC: accepted and ignored, there is no exec */
+    int nb = (flags & HZ_O_NONBLOCK) != 0; /* O_CLOEXEC is ignored, there is no exec */
     struct ring *a = calloc(1, sizeof(*a)), *b = socket ? calloc(1, sizeof(*b)) : NULL;
     struct ofd *f0 = calloc(1, sizeof(*f0)), *f1 = calloc(1, sizeof(*f1));
     if (!a || (socket && !b) || !f0 || !f1) {
@@ -255,7 +243,7 @@ static size_t iov_total(const struct hz_iovec *iov, size_t n)
     return t;
 }
 
-/* f pinned, f->tx->m held. Returns bytes sent or -errno. rights (already referenced) are anchored to the first byte. */
+/* needs f pinned and f->tx->m. Returns bytes or -errno */
 static hz_ssize_t send_locked(struct ofd *f, const struct hz_iovec *iov, size_t iovcnt, struct ofd **rights, int nrights, int dontwait)
 {
     struct ring *r = f->tx;
@@ -263,7 +251,7 @@ static hz_ssize_t send_locked(struct ofd *f, const struct hz_iovec *iov, size_t 
     int nb = dontwait || f->nonblock;
     if (nrights && r->qn == RIGHTS_Q) return -ENOBUFS;
     for (;;) {
-        if (!r->readers || r->shut_wr || r->shut_rd) return sent ? (hz_ssize_t)sent : -EPIPE; /* shortcut: no SIGPIPE is raised */
+        if (!r->readers || r->shut_wr || r->shut_rd) return sent ? (hz_ssize_t)sent : -EPIPE; /* TODO: no SIGPIPE */
         size_t space = RING_SIZE - r->len;
         size_t need = sent == 0 && total <= HZ_PIPE_BUF ? total : 1; /* small writes are atomic */
         if (space < need || (total && space == 0)) {
@@ -284,7 +272,7 @@ static hz_ssize_t send_locked(struct ofd *f, const struct hz_iovec *iov, size_t 
             if (off >= l) { off -= l; continue; }
             size_t c = l - off < want - done ? l - off : want - done;
             const uint8_t *src = (const uint8_t *)iov[i].iov_base + off;
-            for (size_t k = 0; k < c;) { /* copy into the ring, wrapping */
+            for (size_t k = 0; k < c;) {
                 size_t tail = (r->head + r->len) % RING_SIZE;
                 size_t chunk = RING_SIZE - tail < c - k ? RING_SIZE - tail : c - k;
                 memcpy(r->buf + tail, src + k, chunk);
@@ -293,12 +281,12 @@ static hz_ssize_t send_locked(struct ofd *f, const struct hz_iovec *iov, size_t 
             off = 0; done += c;
         }
         sent += done;
-        ring_changed(r); /* before blocking on a full ring too: the reader may be a poller */
+        ring_changed(r); /* before blocking too: the reader may be a poller */
         if (sent == total || nb) return (hz_ssize_t)sent;
     }
 }
 
-/* f pinned, f->rx->m held. Returns bytes received or -errno; *got receives the rights anchored at the read position. */
+/* needs f pinned and f->rx->m. Returns bytes or -errno */
 static hz_ssize_t recv_locked(struct ofd *f, const struct hz_iovec *iov, size_t iovcnt, struct rights *got, int dontwait)
 {
     struct ring *r = f->rx;
@@ -311,11 +299,11 @@ static hz_ssize_t recv_locked(struct ofd *f, const struct hz_iovec *iov, size_t 
     size_t avail = r->len;
     if (r->qn && r->q[r->qhead].pos == r->rd_total) {
         *got = r->q[r->qhead];
-        if (got->len < avail) avail = got->len; /* like Linux: a read stops after the fd-carrying message */
+        if (got->len < avail) avail = got->len; /* like Linux, a read stops after the message with fds */
         r->qhead = (r->qhead + 1) % RIGHTS_Q;
         r->qn--;
     }
-    if (r->qn && r->q[r->qhead].pos - r->rd_total < avail) /* never merge into the next fd-carrying message */
+    if (r->qn && r->q[r->qhead].pos - r->rd_total < avail) /* never merge into the next message with fds */
         avail = (size_t)(r->q[r->qhead].pos - r->rd_total);
     size_t done = 0;
     for (size_t i = 0; i < iovcnt && done < avail; i++) {
@@ -405,7 +393,7 @@ hz_ssize_t hz_sendmsg(int fd, const struct hz_msghdr *msg, int flags)
     if (!r) r = !self ? -EBADF : !(self->rx && self->tx) ? -ENOTSOCK : 0;
     if (!r) r = send_pinned(self, msg->msg_iov, msg->msg_iovlen, rights, n, flags & HZ_MSG_DONTWAIT);
     if (self) unref(self);
-    if (r < 0) /* the rights were not queued: drop the references taken above */
+    if (r < 0) /* rights were not queued */
         for (int i = 0; i < n; i++) unref(rights[i]);
     return ret_errno(r);
 }
@@ -427,11 +415,11 @@ hz_ssize_t hz_recvmsg(int fd, struct hz_msghdr *msg, int flags)
         for (int i = 0; i < got.n; i++) {
             struct ofd *f = got.f[i];
             int nfd = i >= fit ? -1 : f->ext >= 0 ? f->ext : alloc_fd(f);
-            if (nfd >= 0) { out[installed++] = nfd; f->ext = -1; } /* the external dup now belongs to the receiver */
+            if (nfd >= 0) { out[installed++] = nfd; f->ext = -1; } /* the receiver owns the dup now */
             else msg->msg_flags |= HZ_MSG_CTRUNC;
         }
         hzb_mutex_unlock(&lock);
-        for (int i = 0; i < got.n; i++) unref(got.f[i]); /* the in-flight reference; the new fd holds its own */
+        for (int i = 0; i < got.n; i++) unref(got.f[i]); /* the new fd holds its own reference */
         if (installed) {
             struct hz_cmsghdr *c = msg->msg_control;
             c->cmsg_len = HZ_CMSG_LEN(installed * sizeof(int));
@@ -443,7 +431,7 @@ hz_ssize_t hz_recvmsg(int fd, struct hz_msghdr *msg, int flags)
     return ret_errno(r);
 }
 
-/* f pinned (NULL: a bad fd). Takes the rings' locks one at a time. */
+/* needs f pinned (NULL = bad fd). Takes one ring lock at a time */
 static short revents(struct ofd *f, short events)
 {
     short rev = 0;
@@ -478,8 +466,7 @@ static short revents(struct ofd *f, short events)
     return rev & (events | HZ_POLLERR | HZ_POLLHUP | HZ_POLLNVAL);
 }
 
-/* The shim side of one poll call: its fds pinned for the whole call (so their rings stay alive)
- * and the poller registered on each of their rings. */
+/* fds stay pinned for the whole call so their rings stay alive */
 struct shim_set { size_t nfds; struct ofd **f; struct pnode *nodes; struct poller p; };
 
 static int shim_begin(struct shim_set *s, const struct hz_pollfd *fds, size_t nfds)
@@ -525,8 +512,7 @@ static void shim_end(struct shim_set *s)
     free(s->nodes);
 }
 
-/* Fill revents of the shim entries (C-library fds are skipped). Returns how many are set. Clears
- * fired first, so a change after this scan fires the wait that follows. */
+/* clears fired first, so a change after the scan still wakes the wait */
 static int shim_scan(struct shim_set *s, struct hz_pollfd *fds)
 {
     int n = 0;
@@ -538,12 +524,12 @@ static int shim_scan(struct shim_set *s, struct hz_pollfd *fds)
     return n;
 }
 
-/* Wait until a polled ring changes. 0 when one did, 1 on timeout (timeout_ns < 0: none). */
+/* 0 on a change, 1 on timeout. timeout_ns < 0 waits forever */
 static int shim_wait(struct shim_set *s, int64_t timeout_ns)
 {
     int r = 0;
     hzb_mutex_lock(&s->p.m);
-    if (!s->p.fired) r = hzb_cond_wait(&s->p.c, &s->p.m, timeout_ns); /* one wait: a spurious wake just rescans */
+    if (!s->p.fired) r = hzb_cond_wait(&s->p.c, &s->p.m, timeout_ns); /* a spurious wake just rescans */
     hzb_mutex_unlock(&s->p.m);
     return r;
 }
@@ -579,7 +565,6 @@ int hz_poll(struct hz_pollfd *fds, size_t nfds, int timeout_ms)
     }
     if (!nos) return shim_poll(fds, nfds, timeout_ms);
 
-    /* C-library fds go to the C library's poll as one compact array. */
     struct hz_pollfd stackbuf[16], *os = nos <= 16 ? stackbuf : malloc(nos * sizeof(*os));
     if (!os) { errno = ENOMEM; return -1; }
     for (size_t i = 0, k = 0; i < nfds; i++)
@@ -587,12 +572,10 @@ int hz_poll(struct hz_pollfd *fds, size_t nfds, int timeout_ms)
 
     int n;
     if (!nshim) {
-        n = hzb_os_poll(os, nos, timeout_ms); /* one blocking wait in the kernel */
+        n = hzb_os_poll(os, nos, timeout_ms);
     } else {
-        /* Both kinds: there is no object that wakes a BSD poll from our condvar, so slice. Each round
-         * polls the sockets without waiting, then sleeps on the shim poller (a shim change wakes it
-         * at once) for the slice. shortcut: socket readiness can lag by up to the slice; a wakeup
-         * socket (loopback) the shim writes to would remove that. */
+        /* nothing wakes a BSD poll from our condvar, so wait in slices
+         * TODO: a loopback wakeup socket would remove the lag */
         uint64_t deadline = hzb_now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000;
         int64_t slice = 1000000;
         struct shim_set s;
@@ -609,7 +592,7 @@ int hz_poll(struct hz_pollfd *fds, size_t nfds, int timeout_ms)
                 wait = now >= deadline ? 0 : (int64_t)(deadline - now) < slice ? (int64_t)(deadline - now) : slice;
             }
             if (wait <= 0) break;
-            if (shim_wait(&s, wait) == 0) slice = 1000000; /* something moved: stay sharp */
+            if (shim_wait(&s, wait) == 0) slice = 1000000;
             else if (slice < (int64_t)HZ_POLL_SLICE_MAX_MS * 1000000) slice *= 2;
         }
         shim_end(&s);
@@ -676,9 +659,9 @@ int hz_fcntl(int fd, int cmd, int arg)
     case HZ_F_GETFL:
         ret = (f->rx && f->tx ? HZ_O_RDWR : f->tx ? HZ_O_WRONLY : HZ_O_RDONLY) | (f->nonblock ? HZ_O_NONBLOCK : 0);
         break;
-    case HZ_F_SETFL: /* per open file description, like Linux: dup'ed fds see it too */
+    case HZ_F_SETFL: /* per open description like Linux, dup'ed fds see it too */
         f->nonblock = (arg & HZ_O_NONBLOCK) != 0;
-        for (int s = 0; s < 2; s++) { /* a blocked reader or writer of this description re-checks */
+        for (int s = 0; s < 2; s++) { /* blocked readers and writers must re-check */
             struct ring *r = s ? f->tx : f->rx;
             if (!r) continue;
             hzb_mutex_lock(&r->m);
@@ -717,7 +700,7 @@ static int dup_to(int fd, int fd2, int flags, int is_dup3)
     else if (fd == fd2) err = is_dup3 ? EINVAL : 0; /* dup2(fd, fd) returns fd; dup3 refuses */
     else {
         old = table[fd2 - HZ_FD_BASE];
-        install(fd2 - HZ_FD_BASE, f, flags & HZ_O_CLOEXEC); /* atomic replace, as dup2 is */
+        install(fd2 - HZ_FD_BASE, f, flags & HZ_O_CLOEXEC); /* must be atomic, like dup2 */
     }
     hzb_mutex_unlock(&lock);
     if (old) unref(old);
@@ -737,7 +720,7 @@ int hz_shutdown(int fd, int how)
     if (!f) err = EBADF;
     else if (!(f->rx && f->tx)) err = ENOTSOCK;
     else {
-        /* Affects the socket, so every fd sharing it (dup, SCM_RIGHTS): the flags live on the rings. */
+        /* affects the socket, so every fd sharing it */
         hzb_mutex_lock(&f->rx->m);
         if (how != HZ_SHUT_WR) f->rx->shut_rd = 1;
         ring_changed(f->rx);
@@ -758,7 +741,7 @@ int hz_memfd_create(const char *name, unsigned int flags)
     if (flags & ~HZ_MFD_CLOEXEC) { errno = EINVAL; return -1; }
     struct ofd *f = calloc(1, sizeof(*f));
     if (!f) { errno = ENOMEM; return -1; }
-    f->ext = -1; /* not an in-flight external fd (calloc gives 0, which would read as fd 0) */
+    f->ext = -1; /* calloc's 0 would read as fd 0 */
     hzb_mutex_lock(&lock);
     int fd = alloc_fd_from(f, HZ_FD_BASE, (flags & HZ_MFD_CLOEXEC) != 0);
     hzb_mutex_unlock(&lock);
@@ -766,19 +749,19 @@ int hz_memfd_create(const char *name, unsigned int flags)
     return fd;
 }
 
-/* Only memfds; a newlib file's ftruncate is the C library's. shortcut: the size is set once, from 0
- * to a positive value, as Wine does before mapping; any later change gives ENOTSUP. */
+/* memfds only, newlib handles its own files
+ * TODO: size can only be set once, all Wine needs */
 int hz_ftruncate(int fd, int64_t length)
 {
     if (length <= 0) { errno = EINVAL; return -1; }
     int err = 0;
-    hzb_mutex_lock(&lock); /* held across hz_shared_alloc: lock order is fd -> mman, never the reverse */
+    hzb_mutex_lock(&lock); /* held across hz_shared_alloc: fd comes before mman in the lock order */
     struct ofd *f = get(fd);
     if (!is_memfd(f)) err = f ? EINVAL : EBADF;
-    else if (f->memsize == length) err = 0; /* idempotent */
+    else if (f->memsize == length) err = 0;
     else if (f->mem) err = ENOTSUP;
     else {
-        void *p = hz_shared_alloc((size_t)length); /* mman's lock; the anonymous path never re-enters fd.c */
+        void *p = hz_shared_alloc((size_t)length); /* takes mman's lock, never re-enters fd.c */
         if (!p) err = errno;
         else { f->mem = p; f->memsize = length; }
     }
@@ -797,8 +780,7 @@ int hz_memfd_backing(int fd, void **base, int64_t *size)
     return ok;
 }
 
-/* pread/pwrite on a memfd memcpy its arena backing; any other shim fd is a pipe (no position) -> ESPIPE.
- * The wineserver seeds a shared mapping's initial bytes this way (server/mapping.c, via horizon_pwrite). */
+/* memfds only, other shim fds are pipes. Wineserver seeds shared mappings with this */
 static hz_ssize_t memfd_io(int fd, void *buf, size_t n, int64_t off, int write)
 {
     hzb_mutex_lock(&lock);
@@ -808,7 +790,7 @@ static hz_ssize_t memfd_io(int fd, void *buf, size_t n, int64_t off, int write)
     else if (!is_memfd(f)) r = -ESPIPE;
     else if (off < 0) r = -EINVAL;
     else if (off >= f->memsize) r = write ? -EINVAL : 0;          /* write past end fails; read at end = EOF */
-    else if (write && (int64_t)n > f->memsize - off) r = -EINVAL;  /* a memfd's size is fixed after ftruncate */
+    else if (write && (int64_t)n > f->memsize - off) r = -EINVAL;  /* size is fixed after ftruncate */
     else {
         if (!write && (int64_t)n > f->memsize - off) n = (size_t)(f->memsize - off);
         if (write) memcpy((uint8_t *)f->mem + off, buf, n);

@@ -1,9 +1,5 @@
-/* sys/soundcard.h for Horizon: the part of the OSS 4 API that Wine's wineoss.drv (oss.c) uses, over an
- * emulated /dev/dsp and /dev/mixer (horizon/src/horizon_audio.c: the console's audio out, with a
- * mixer for several streams). Request numbers are only ours: nothing else sees them.
- *
- * Included by oss.c after <fcntl.h>, <unistd.h> and <sys/ioctl.h>: from here on its open/close/read/
- * write/ioctl go to the emulation, which hands any other path or fd to the real calls. */
+/* The part of OSS 4 that oss.c uses, over horizon_audio.c. The request numbers are our own.
+ * Include after <fcntl.h>, <unistd.h> and <sys/ioctl.h>: open/close/read/write/ioctl are redirected from here on. */
 #ifndef HORIZON_SYS_SOUNDCARD_H
 #define HORIZON_SYS_SOUNDCARD_H
 
@@ -67,7 +63,7 @@ typedef struct audio_buf_info
 #define SNDCTL_DSP_GETOSPACE  0x4f5313
 #define SNDCTL_DSP_GETISPACE  0x4f5314
 
-/* mixer channels: read/write a volume, left in the low byte and right in the next (0-100) */
+/* volume 0-100: left in the low byte, right in the next */
 #define SOUND_MIXER_READ_VOLUME   0x4f5320
 #define SOUND_MIXER_READ_PCM      0x4f5321
 #define SOUND_MIXER_READ_SYNTH    0x4f5322

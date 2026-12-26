@@ -1,13 +1,5 @@
-/* relocgen.c: C port of relocgen.py, a PC tool (default path, sidecar output). See relocgen.h.
- *
- * The comments name the Python function each part mirrors; the reasons behind every heuristic are in
- * relocgen.py and are not repeated here. Where the Python tool would raise (IndexError, struct.error), this
- * port longjmps out with an error instead, so it fails on the same inputs and agrees on all the others.
- *
- * Memory: the image (SizeOfImage bytes, like Python's img.mem), one bitmap over the whole image (relocations),
- * a handful of bitmaps over the code range only (covered, starts, roots...), and small vectors. The file itself
- * is never loaded whole: headers, import tables and section bytes are read with fseek/fread.
- */
+/* C port of relocgen.py; the reasons behind the heuristics are there. Where Python would raise, this longjmps out.
+ * The file is never loaded whole, to save memory. */
 #include "relocgen.h"
 #include "pe.h"
 
@@ -16,9 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* ------------------------------------------------------------------------------------------------ */
-/* allocation accounting                                                                            */
 
 static size_t g_cur, g_peak, g_last_count;
 
@@ -62,9 +51,9 @@ void rg_free(void *q)
     free(p);
 }
 
-/* writes to a bitmap outside the range it covers in the last call: 0 unless a range assumption is wrong */
+/* bitmap writes out of range in the last call, should be 0 */
 size_t relocgen_debug_oob;
-/* bytes relocgen still holds after the last call returned: 0 unless something leaks */
+/* bytes still held after the last call, should be 0 */
 size_t relocgen_debug_live;
 
 size_t relocgen_peak_bytes(void) { return g_peak; }
@@ -106,8 +95,7 @@ void rg_vec_free(vec_t *v)
     memset(v, 0, sizeof(*v));
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* bitmaps over [lo, hi)                                                                            */
+/* bitmaps over [lo, hi) */
 
 static void bm_init(R *r, bm_t *b, i64 lo, i64 hi)
 {
@@ -131,7 +119,7 @@ static inline void bm_set(R *r, bm_t *b, i64 i)
     b->w[i >> 6] |= 1ull << (i & 63);
 }
 
-/* for sets whose members outside the bitmap are never asked about (data_refs, call/branch targets) */
+/* for sets whose members outside the bitmap are never asked about */
 static inline void bm_set_q(bm_t *b, i64 i)
 {
     if (i < b->lo || i >= b->hi) return;
@@ -186,8 +174,7 @@ static i64 bm_prev(const bm_t *b, i64 i)
     }
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* hash map u64 -> u32 (open addressing; key stored + 2: 0 empty, 1 deleted)                        */
+/* open addressing, key stored + 2: 0 empty, 1 deleted */
 
 static void hm_grow(R *r, hm_t *h)
 {
@@ -247,9 +234,6 @@ void rg_hm_free(hm_t *h)
     memset(h, 0, sizeof(*h));
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* image access with Python semantics                                                               */
-
 static inline int in_image(const R *r, i64 va) { return (i64)r->base <= va && va < (i64)r->base + (i64)r->size; }
 
 static inline int in_code(const R *r, i64 rva)
@@ -261,7 +245,7 @@ static inline int in_code(const R *r, i64 rva)
     return 0;
 }
 
-/* mem[i]: IndexError past the end */
+/* mem[i], IndexError past the end */
 static inline u8 M(R *r, i64 i)
 {
     if (i < 0 || i >= (i64)r->size) rg_fail(r, "index %lld outside the image (malformed PE)", (long long)i);
@@ -270,7 +254,7 @@ static inline u8 M(R *r, i64 i)
 
 static inline u32 rd32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
 
-/* struct.unpack_from('<I', mem, i): negative offsets count from the end, struct.error outside */
+/* struct.unpack_from: negative offsets count from the end */
 static inline u32 DW(R *r, i64 i)
 {
     if (i < 0) i += r->size;
@@ -278,7 +262,7 @@ static inline u32 DW(R *r, i64 i)
     return rd32(r->mem + i);
 }
 
-/* dword that never fails (zero-padded): for values of fields known to be inside the image */
+/* zero-padded, for fields known to be inside the image */
 static inline u32 dw0(const R *r, i64 i)
 {
     u8 b[4] = {0};
@@ -288,7 +272,7 @@ static inline u32 dw0(const R *r, i64 i)
     return rd32(b);
 }
 
-/* covered[i]: 0 none, 1 instruction byte, 2 table byte; IndexError past the end */
+/* 0 none, 1 instruction byte, 2 table byte */
 static inline int COV(R *r, i64 i)
 {
     if (i < 0 || i >= (i64)r->size) rg_fail(r, "covered[%lld] outside the image (malformed PE)", (long long)i);
@@ -306,7 +290,7 @@ static inline void cov_set2(R *r, i64 i)
     bm_set(r, &r->cov2, i);
 }
 
-/* relocations: a bitmap over the image plus the values that are not the dword at the field */
+/* a bitmap over the image, plus the values that are not the dword at the field */
 static inline int rel_has(const R *r, i64 f) { return bm_get(&r->rel, f); }
 
 static inline void rel_set(R *r, i64 f, u32 v)
@@ -324,9 +308,6 @@ static inline u32 rel_get(const R *r, i64 f)
 }
 
 static inline void rel_del(R *r, i64 f) { bm_clr(&r->rel, f); }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* instruction tables                                                                               */
 
 static int is_stop(unsigned id)
 {
@@ -391,7 +372,6 @@ static int prologue_at(const R *r, i64 t)
     return 0;
 }
 
-/* one instruction at rva from mem[rva:rva+16] (or up to limit), into ins */
 static int decode(R *r, i64 rva, i64 limit, cs_insn *ins)
 {
     const uint8_t *code;
@@ -406,9 +386,6 @@ static int decode(R *r, i64 rva, i64 limit, cs_insn *ins)
     addr = (uint64_t)r->base + (uint64_t)rva;
     return cs_disasm_iter(r->cs, &code, &n, &addr, ins);
 }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* rva_structures                                                                                   */
 
 static void skip_add(R *r, i64 a, i64 b)
 {
@@ -436,7 +413,6 @@ static void rva_structures(R *r)
 
     for (k = 0; k < 4; k++)
         if (r->pe.dsz[idx[k]]) skip_add(r, r->pe.dva[idx[k]], (i64)r->pe.dva[idx[k]] + r->pe.dsz[idx[k]]);
-    /* import descriptors, thunk arrays, hint/name entries, dll names: collected by pe_imports */
     for (i = 0; i < r->pe.impskip.n; i++) {
         range_t *s = (range_t *)r->pe.impskip.p + i;
         skip_add(r, s->lo, s->hi);
@@ -474,7 +450,6 @@ static void rva_structures(R *r)
             if (p > off + 12) skip_add(r, off, p);
         }
     }
-    /* union of the ranges, sorted: skipped(rva) asks for byte rva or rva + 3 */
     n = r->skipv.n;
     v = r->skipv.p;
     if (n) {
@@ -500,9 +475,6 @@ static int in_skip(const R *r, i64 x)
     }
     return 0;
 }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* string_tail, short_table, scan_data                                                              */
 
 static inline int is_text(u8 b) { return (0x20 <= b && b < 0x7f) || b == 9 || b == 10 || b == 13 || (0x81 <= b && b <= 0xfc); }
 static inline int is_ascii(u8 b) { return 0x20 <= b && b < 0x7f; }
@@ -608,9 +580,8 @@ static void scan_data(R *r)
     sort_unique_i64(&r->found);
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* lsda_types: (ttbase, maxf) or None. Python integers are unbounded; here a LEB128 value that does not   */
-/* fit in 62 bits is clamped to +-2^62, which only matters for garbage that Python itself chokes on.      */
+/* Python integers are unbounded, here a LEB128 value past 62 bits is */
+/* clamped. Only matters for garbage that Python chokes on too. */
 
 #define LEB_BIG ((i64)1 << 62)
 
@@ -724,9 +695,6 @@ out:
     rg_hm_free(&seen);
     return ok;
 }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* Disasm                                                                                           */
 
 static void add_root(R *r, i64 rva)
 {
@@ -946,9 +914,6 @@ static void take_speculative(R *r)
     r->spec.n = 0;
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* data_in_code (returns the values of the relocations it found in r->newv)                         */
-
 static int ctor_list(R *r, i64 t)
 {
     u32 n;
@@ -959,7 +924,7 @@ static int ctor_list(R *r, i64 t)
 
 static void data_in_code(R *r)
 {
-    bm_t *tables = &r->tables; /* in R: a longjmp out of the loop below must not leak it */
+    bm_t *tables = &r->tables; /* in R so a longjmp out of the loop does not leak it */
     i64 t;
     size_t k;
     r->newv.n = 0;
@@ -995,7 +960,7 @@ static void data_in_code(R *r)
         if (!lsda_types(r, t, &ttbase, &maxf)) continue;
         bm_set(r, &r->lsdas, t);
         if (maxf <= 0) continue;
-        /* Python walks ttbase - 4, ttbase - 8, ... and fails on the first read outside the image */
+        /* Python fails on the first read outside the image */
         if (ttbase - 4 + 4 > (i64)r->size || ttbase - 4 * maxf < -(i64)r->size)
             rg_fail(r, "LSDA at rva %#llx: type table outside the image", (long long)t);
         for (i = 1; i <= maxf; i++) {
@@ -1009,9 +974,6 @@ static void data_in_code(R *r)
         }
     }
 }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* gap_functions                                                                                    */
 
 static int is_padding(const cs_insn *ins)
 {
@@ -1051,9 +1013,6 @@ static void gap_functions(R *r)
         }
     }
 }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* RegKind (backward register walk) with a small decode cache                                       */
 
 enum { K_UNK = 0, K_INT = 1, K_PTR = 2 };
 
@@ -1099,7 +1058,7 @@ static int sub(R *r, i64 rva, unsigned reg, int depth) { return depth > 6 ? K_UN
 
 static int classify(R *r, i64 rva, const cins_t *ci, unsigned reg, int depth)
 {
-    cins_t c = *ci; /* the cache entry may be evicted by the recursion */
+    cins_t c = *ci; /* the recursion may evict the cache entry */
     const cop_t *ops = c.ops;
     if (is_integer_op(c.id)) return K_INT;
     if (c.id == X86_INS_XOR && c.nops == 2 && ops[1].type == X86_OP_REG && ops[1].reg == reg) return K_INT;
@@ -1201,10 +1160,7 @@ done:
     return K_UNK;
 }
 
-/* sibling_pointer() is not needed: based_accesses gives 'ptr' whether it finds a sibling or not. */
-
-/* ------------------------------------------------------------------------------------------------ */
-/* not_addresses, based_accesses, single_bit_constants                                              */
+/* sibling_pointer() is not needed: based_accesses gives 'ptr' either way. */
 
 static int cmp_seq_f(const void *a, const void *b)
 {
@@ -1220,7 +1176,7 @@ static int cmp_based(const void *a, const void *b)
     return x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
-/* dict semantics: one entry per field, the last value written wins */
+/* dict semantics: the last value written wins */
 static void dedupe_imms(R *r)
 {
     imm_t *a = r->imms.p;
@@ -1316,7 +1272,7 @@ static void based_accesses(R *r)
         if (k == K_UNK) {
             if ((i64)disp < hdr_end) k = K_INT;
             else if (bsearch_u32(absolute, disp)) {
-                /* near_offset: bisect_left(proven, disp - 0x1000), then proven[i] <= disp + 0x1000 */
+                /* bisect_left(proven, disp - 0x1000), then proven[i] <= disp + 0x1000 */
                 const u32 *pv = proven->p;
                 size_t lo = 0, hi = proven->n;
                 i64 lim = (i64)disp - 0x1000;
@@ -1361,17 +1317,13 @@ static void single_bit_constants(R *r)
     rg_vec_free(targets);
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* build                                                                                            */
-
 static void build(R *r)
 {
     size_t i;
     i64 lo = 0, hi = 0;
     int k;
 
-    /* Image.code, and the range the code bitmaps cover: code plus the 16 bytes an instruction or a table
-       starting in code may run past it */
+    /* plus 16 bytes: an instruction or table starting in code may run past it */
     r->code = rg_xcalloc(r, (size_t)(r->pe.nsec + 1) * sizeof(range_t));
     for (k = 0; k < r->pe.nsec; k++) {
         const sect_t *s = &r->pe.sec[k];
@@ -1454,9 +1406,6 @@ static void build(R *r)
     single_bit_constants(r);
 }
 
-/* ------------------------------------------------------------------------------------------------ */
-/* reloc_blocks + write_sidecar                                                                     */
-
 static void put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
 
 static void write_sidecar(R *r, const char *out)
@@ -1467,7 +1416,7 @@ static void write_sidecar(R *r, const char *out)
     char tmp[4096];
     FILE *o;
 
-    /* reloc_blocks: one block per 4 KB page, HIGHLOW entries, padded to an even count */
+    /* one block per 4 KB page, padded to an even count */
     for (f = bm_next(&r->rel, 0); f >= 0; f = bm_next(&r->rel, f + 1)) {
         if ((f & ~(i64)0xfff) != last) { pages++; last = f & ~(i64)0xfff; }
         count++;
@@ -1503,9 +1452,6 @@ static void write_sidecar(R *r, const char *out)
     remove(out);
     if (rename(tmp, out)) { remove(tmp); rg_fail(r, "can't rename %s to %s", tmp, out); }
 }
-
-/* ------------------------------------------------------------------------------------------------ */
-/* API                                                                                              */
 
 static void cleanup(R *r)
 {

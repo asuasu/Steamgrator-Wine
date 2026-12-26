@@ -1,6 +1,4 @@
-/* sys/termios.h for Horizon: newlib's <termios.h> includes it but devkitA64 ships none.
- * There are no ttys or serial ports: tcgetattr() always fails with ENOTTY, which is exactly how
- * the wineserver decides "not a serial port / not a terminal". Values are Linux's. */
+/* devkitA64 ships none. No ttys here: tcgetattr always fails with ENOTTY. Linux values. */
 #ifndef WINE_HORIZON_SYS_TERMIOS_H
 #define WINE_HORIZON_SYS_TERMIOS_H
 #include <errno.h>

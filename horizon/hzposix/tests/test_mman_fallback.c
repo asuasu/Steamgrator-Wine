@@ -1,6 +1,4 @@
-/* The arena falls back to the heap when the low base cannot be had (on the console: no RO session,
- * address taken, RO refuses). Here something else already holds an explicit base, which (unlike
- * the default base, test_mman_move.c) is not moved. */
+/* something else holds the base. An explicit base isn't moved, so fall back to the heap */
 #include "test.h"
 
 #define PG HZ_PAGE_SIZE

@@ -1,4 +1,4 @@
-/* Host stand-in for libsysbase's sys/iosupport.h: what horizon_ident.c uses (share_test.c). */
+/* host stand-in for libsysbase's header, for share_test.c */
 #pragma once
 #include <stddef.h>
 #include <sys/stat.h>

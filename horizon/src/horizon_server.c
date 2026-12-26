@@ -1,13 +1,5 @@
-/* horizon_server.c: the wineserver as a thread of the game's process, and the memory it shares
- * with ntdll by plain pointer (horizon/README.md, "wineserver").
- *
- * Compiled WITHOUT -include horizon.h: hz_* directly.
- *
- * Connection model: there is no master socket in the filesystem. horizon_server_start makes an
- * hzposix pipe and starts the server thread, whose open_master_socket (server/request.c,
- * __horizon__) watches the pipe's read end. horizon_server_connect makes an hzposix socketpair,
- * writes the server's end (a process-wide fd number) into the pipe, where the server takes it as
- * an accepted connection, and returns the client's end to ntdll's server_connect. */
+/* The wineserver as a thread of the game's process. No master socket: clients arrive through a pipe.
+ * Build without -include horizon.h. */
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -23,7 +15,6 @@ static pthread_once_t start_once = PTHREAD_ONCE_INIT;
 static int start_error;
 static pthread_t server_thread;
 
-/* read end of the connection pipe, for the server's open_master_socket */
 int horizon_server_master_fd(void)
 {
     return conn[0];
@@ -38,19 +29,13 @@ static void *server_main( void *arg )
 
     (void)arg;
     hz_thread_attach();
-    /* main_loop returns when horizon_server_stop asks it to (patch 0024), or when the last user
-     * is gone */
     horizon_wineserver_main( 2, argv );
     hz_thread_detach();
     __atomic_store_n( &server_done, 1, __ATOMIC_RELEASE );
     return NULL;
 }
 
-/* The server's own exit() calls (horizon/build.sh renames them in server.o to this): on Linux they end
- * the wineserver process; here they would end the game's, from the server thread. close_socket_timeout
- * did, once the last Wine process was gone (boot 31: the server thread ran the process exit and
- * returned to hbloader while the main thread still waited for it in horizon_server_stop). End only
- * the server thread. */
+/* build.sh renames the server's exit() to this: a real exit would end the game too. Ends only the server thread. */
 void horizon_server_exit( int status ) __attribute__((noreturn));
 void horizon_server_exit( int status )
 {
@@ -61,10 +46,8 @@ void horizon_server_exit( int status )
     pthread_exit( NULL );
 }
 
-/* atexit: the process is exiting (ntdll's process_exit_wrapper closed its server socket and called
- * exit). Stop the server thread before libnx's exit unmounts sdmc: the server would otherwise go on
- * closing the dead process's files (kill_process -> fd_destroy -> close) on a device that is gone
- * (crash 2168-0002 in _close_r, boot 19). Waits at most 2 s; past that, exit goes on anyway. */
+/* atexit: stop the server before libnx unmounts sdmc, or it closes files on a device that is gone.
+ * Waits at most 2 s. */
 static void horizon_server_stop(void)
 {
     static const int stop = -1;
@@ -88,7 +71,7 @@ static void start(void)
         start_error = errno;
         return;
     }
-    /* TODO: a priority above the game's threads (horizon/README.md); libounce's default for now */
+    /* TODO: a priority above the game's threads */
     if ((start_error = pthread_create( &server_thread, NULL, server_main, NULL )))
     {
         hz_close( conn[0] );
@@ -99,8 +82,7 @@ static void start(void)
     atexit( horizon_server_stop );
 }
 
-/* Start the server thread (once). The NRO may call it before __wine_main; otherwise the first
- * server_connect does. 0, or -1 with errno. */
+/* Runs once; the first server_connect calls it if the NRO didn't. 0, or -1 with errno. */
 int horizon_server_start(void)
 {
     pthread_once( &start_once, start );
@@ -129,10 +111,8 @@ int horizon_server_connect(void)
     return sv[0];
 }
 
-/* KUSER_SHARED_DATA: one fixed RW region at 0x7ffe0000, made by whichever of ntdll
- * (virtual_alloc_first_teb) and the server (create_user_data_mapping) asks first. The server
- * writes the time fields, Windows code reads them at the absolute address. NULL if the address
- * cannot be had (e.g. this run's stack region covers it): ntdll then stops with an error. */
+/* KUSER_SHARED_DATA: Windows code reads it at this fixed address. Made by whoever asks first,
+ * ntdll or the server. NULL if the address is taken. */
 #define USD_ADDRESS ((void *)0x7ffe0000)
 #define USD_SIZE    0x10000
 

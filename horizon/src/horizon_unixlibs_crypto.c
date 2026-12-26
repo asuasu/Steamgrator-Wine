@@ -1,12 +1,5 @@
-/* horizon_unixlibs_crypto.c: the crypto unixlibs linked into the NRO (bcrypt, crypt32, secur32), their
- * mbedTLS implementations in horizon/crypto (stage crypto in horizon/build.sh), and the random source
- * they share.
- *
- * Each module's __wine_unix_call_funcs / __wine_unix_call_wow64_funcs is renamed by objcopy in stage nro
- * (one NRO, one global name), so Wine finds them here by the basename it dlopens: the UNIXLIB of the
- * module's Makefile.in ("bcrypt.so", "crypt32.so", "secur32.so").
- *
- * Compiled by stage horizon WITHOUT -include horizon.h (like nro_main.c): libnx/libounce directly. */
+/* Registers the crypto unixlibs, whose tables stage nro renames (one NRO, one global name).
+ * Build without -include horizon.h. */
 #include <stddef.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -16,9 +9,9 @@
 int horizon_crypto_random( void *buf, size_t len );
 int horizon_register_crypto_unixlibs( void );
 
-extern const void *bcrypt_unix_call_funcs[], *bcrypt_unix_call_wow64_funcs[];    /* crypto/bcrypt_mbedtls.c */
-extern const void *crypt32_unix_call_funcs[], *crypt32_unix_call_wow64_funcs[];  /* crypto/crypt32_mbedtls.c */
-extern const void *secur32_unix_call_funcs[], *secur32_unix_call_wow64_funcs[];  /* crypto/schannel_mbedtls.c */
+extern const void *bcrypt_unix_call_funcs[], *bcrypt_unix_call_wow64_funcs[];
+extern const void *crypt32_unix_call_funcs[], *crypt32_unix_call_wow64_funcs[];
+extern const void *secur32_unix_call_funcs[], *secur32_unix_call_wow64_funcs[];
 
 static const hz_dl_sym bcrypt_syms[] = { { "__wine_unix_call_funcs", (void *)bcrypt_unix_call_funcs },
                                          { "__wine_unix_call_wow64_funcs", (void *)bcrypt_unix_call_wow64_funcs },
@@ -30,7 +23,7 @@ static const hz_dl_sym secur32_syms[] = { { "__wine_unix_call_funcs", (void *)se
                                           { "__wine_unix_call_wow64_funcs", (void *)secur32_unix_call_wow64_funcs },
                                           { NULL, NULL } };
 
-/* 0 on success, -1 if one of them could not be registered (the static registry is full) */
+/* -1 if the static registry is full */
 int horizon_register_crypto_unixlibs( void )
 {
     if (hz_dl_register( "bcrypt.so", bcrypt_syms ) || hz_dl_register( "crypt32.so", crypt32_syms ) ||
@@ -42,9 +35,7 @@ int horizon_register_crypto_unixlibs( void )
     return 0;
 }
 
-/* ---- randomness: the csrng service (spl:/csrng, the kernel's CSPRNG) ---------------------------
- * The seed of every mbedTLS DRBG in the crypto unixlibs (horizon/crypto/hz_mbedtls_rng.h).
- * Nothing weaker is ever substituted: when csrng is unavailable this fails and the caller fails. */
+/* Seeds every mbedTLS DRBG. No weaker fallback: when csrng is unavailable the caller fails. */
 static pthread_mutex_t csrng_lock = PTHREAD_MUTEX_INITIALIZER;
 static int csrng_state;  /* 0 not tried, 1 up, -1 failed */
 

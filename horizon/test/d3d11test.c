@@ -1,12 +1,5 @@
-/* d3d11test.exe: first Direct3D 11 test (x86-64, runs under FEX), through DXVK (ARM64EC) to Vulkan.
- *
- * A full-screen window; for about 10 seconds a red/green/blue triangle spins on a dark blue background.
- * The shaders are HLSL compiled at run time by d3dcompiler_47 (Wine's), no vertex buffer (SV_VertexID),
- * the angle in a constant buffer. Without a shader compiler it still clears the screen every frame.
- * Every step goes to stdout (wine.log); DXVK writes its own log next to the exe.
- *
+/* Direct3D 11 through DXVK. Steps go to wine.log, DXVK logs next to the exe.
  *   x86_64-w64-mingw32-clang -O2 -Wall -nostdlib -e entry -o d3d11test.exe d3d11test.c -luser32 -lkernel32
- *
  * Needs DXVK's dxgi/d3d11 in the prefix's system32 and WINEDLLOVERRIDES=dxgi,d3d11=n. */
 #define COBJMACROS
 #define INITGUID

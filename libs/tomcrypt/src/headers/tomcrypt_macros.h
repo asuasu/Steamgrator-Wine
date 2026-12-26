@@ -8,7 +8,7 @@
  */
 
 /* ---- HELPER MACROS ---- */
-/* ARM64EC: clang defines __x86_64__ but the code is ARM; no x86 inline asm. */
+/* clang defines __x86_64__ for ARM64EC but the code is ARM: no x86 inline asm */
 #ifdef __arm64ec__
 #define LTC_NO_ASM
 #define LTC_NO_BSWAP

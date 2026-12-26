@@ -1,6 +1,4 @@
-/* <sys/uio.h> for the Horizon GStreamer build (gst/compat): libounce has struct iovec but no header
- * for readv/writev. writev is horizon.h's horizon_writev (Wine's fd dispatcher); readv loops over
- * read() (gst/compat/uio.c). */
+/* libounce has struct iovec but no header for readv/writev. */
 #ifndef HZ_COMPAT_SYS_UIO_H
 #define HZ_COMPAT_SYS_UIO_H
 

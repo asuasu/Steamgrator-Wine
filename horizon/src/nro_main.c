@@ -1,12 +1,8 @@
-/* nro_main.c: entry of the Wine test NRO. Everything is linked into this one
- * NRO, so "loading" a unixlib is finding its table in the hzposix static registry by basename
- * (hz_dl_register). Then __wine_main runs Wine as the wine loader would.
- *
- *   wine.nro [program.exe args...]   default program: the first line of /steamgrator/wine/run.txt,
- *                                    else /steamgrator/wine/hello.exe (hbmenu passes no arguments)
- *
- * stdout/stderr (fds 1 and 2) go to sdmc:/steamgrator/wine.log (no console on Horizon).
- * Compiled WITHOUT -include horizon.h: hz_* directly. Not part of stage linkcheck (not horizon_*). */
+/* Entry of the Wine NRO. Every unixlib is linked in and found by basename (hz_dl_register).
+ * 
+ *   wine.nro [program.exe args...]   default: first line of /steamgrator/wine/run.txt, else hello.exe
+ * 
+ * stdout/stderr go to sdmc:/steamgrator/wine.log. Build without -include horizon.h. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,25 +12,23 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <sys/iosupport.h>  /* __get_handle: the log file behind fds 1/2 and their dups */
-#include <switch.h>  /* socketInitializeDefault: ws2_32 runs on libnx BSD sockets */
+#include <sys/iosupport.h>  /* __get_handle */
+#include <switch.h>  /* socketInitializeDefault */
 #include <hzposix.h>
 
 extern void __wine_main( int argc, char *argv[] );        /* dlls/ntdll/unix/loader.c */
 extern int horizon_dosdevices_init( const char *prefix );  /* horizon_dosdev.c */
-extern int horizon_identity_init(void);                    /* horizon_ident.c */
-extern int horizon_remote_start(void);                     /* horizon_remote.c */
+extern int horizon_identity_init(void);
+extern int horizon_remote_start(void);
 extern void horizon_remote_shutdown(void);
 extern void horizon_accel_startup(void);                   /* horizon_accel.c */
 extern int horizon_register_net_unixlibs(void);            /* horizon_unixlibs_net.c */
 extern int horizon_register_crypto_unixlibs(void);         /* horizon_unixlibs_crypto.c */
 extern const void *fex_unix_call_funcs[];                  /* fex_unixlib.c */
 
-/* Wine reads the unixlib table under this name (get_unixlib_funcs); only the C symbol is renamed
- * (fex_unixlib.c, and objcopy --redefine-sym for Wine's own modules in stage nro). */
+/* Wine looks the table up by this name, only the C symbol is renamed */
 static const hz_dl_sym fex_syms[] = { { "__wine_unix_call_funcs", (void *)fex_unix_call_funcs }, { NULL, NULL } };
-/* A 32-bit (WoW64) process asks for __wine_unix_call_wow64_funcs instead: the thunks that convert
- * the 32-bit parameter structs (boot 49: i386 opengl32 failed with 0xc0000139 without it). */
+/* 32-bit processes ask for the wow64 table, without it the load fails with 0xc0000139 */
 extern const void *ws2_32_unix_call_funcs[], *ws2_32_unix_call_wow64_funcs[];  /* dlls/ws2_32/unixlib.o, renamed in stage nro */
 static const hz_dl_sym ws2_32_syms[] = { { "__wine_unix_call_funcs", (void *)ws2_32_unix_call_funcs },
                                          { "__wine_unix_call_wow64_funcs", (void *)ws2_32_unix_call_wow64_funcs }, { NULL, NULL } };
@@ -52,13 +46,10 @@ static const hz_dl_sym wineoss_syms[] = { { "__wine_unix_call_funcs", (void *)wi
 extern const void *winegstreamer_unix_call_funcs[], *winegstreamer_unix_call_wow64_funcs[];  /* dlls/winegstreamer unix side (stage gst), renamed in stage nro */
 static const hz_dl_sym winegstreamer_syms[] = { { "__wine_unix_call_funcs", (void *)winegstreamer_unix_call_funcs },
                                                 { "__wine_unix_call_wow64_funcs", (void *)winegstreamer_unix_call_wow64_funcs }, { NULL, NULL } };
-/* OunceVK (libvulkan.a), what win32u's vulkan.c dlsyms from SONAME_LIBVULKAN. Declared without the
- * Vulkan headers: only their addresses are taken. */
+/* What win32u dlsyms from SONAME_LIBVULKAN. No Vulkan headers, only the addresses matter. */
 extern void vkGetInstanceProcAddr(void);
 extern void vkGetDeviceProcAddr(void);
-/* OunceVK's EGL (libouncevk-gl.a, with Zink: OpenGL over the same Vulkan driver) as "libEGL.so.1": win32u's
- * EGL path (dlls/win32u/opengl.c egl_init) dlsyms these two and takes everything else, GL included, from
- * eglGetProcAddress (EGL_KHR_client_get_all_proc_addresses). */
+/* OunceVK's EGL as libEGL.so.1. win32u dlsyms these two and gets the rest from eglGetProcAddress. */
 extern void eglGetProcAddress(void);
 extern void eglQueryString(void);
 static const hz_dl_sym libegl_syms[] =
@@ -75,8 +66,7 @@ static const hz_dl_sym libvulkan_syms[] =
     { NULL, NULL }
 };
 
-/* FreeType (portlibs/switch libfreetype.a), what win32u's freetype.c dlsyms from SONAME_LIBFREETYPE:
- * GDI text. Addresses only, as for Vulkan. */
+/* What win32u's freetype.c dlsyms from SONAME_LIBFREETYPE. Addresses only. */
 extern void FT_Done_Face(void);
 extern void FT_Get_Char_Index(void);
 extern void FT_Get_First_Char(void);
@@ -151,8 +141,7 @@ extern void horizon_chain_launch_env( const char *line );
 extern void horizon_chain_return_path( const char *path );
 extern void horizon_chain_init( const char *self, const char *program );
 
-/* The program to run when hbmenu gives no arguments: the first line of run.txt (a Unix path on the
- * SD, e.g. /steamgrator/wine/wintest.exe), else hello.exe. */
+/* hbmenu passes no arguments. run.txt has a Unix path on the SD */
 static char *default_program(void)
 {
     static char def_exe[] = WINE_DIR "/hello.exe";
@@ -168,9 +157,8 @@ static char *default_program(void)
     return len ? path : def_exe;
 }
 
-/* Started by the Steamgrator app (its "Jogar"): it leaves its own NRO path in return.txt. Read it once, remove it
- * (an NRO opened from hbmenu later must not come back there) and ask hbloader to start it again when this NRO
- * exits, so the game ends back in Steamgrator instead of hbmenu. */
+/* The app leaves its NRO path in return.txt so the game ends back in it instead of hbmenu.
+ * Read once and removed, a later run from hbmenu must not go there. */
 static void set_return_nro(void)
 {
     static char path[512], args[600];
@@ -189,9 +177,7 @@ static void set_return_nro(void)
     fprintf( stderr, "nro: returns to %s on exit: rc %#x\n", path, envSetNextLoad( path, args ) );
 }
 
-/* A Steam game started by the Steamgrator app: it leaves the game's Steam environment in launch.env (SteamAppId,
- * SteamGameId, STEAMGRATOR_USER/ACCOUNT/TOKEN/PROXY), as the PC launcher sets it (cli/launch.cpp). Wine copies the
- * unix environment into the game's. Read once and removed (it holds the token). */
+/* Steam environment left by the app, Wine copies it into the game's. Read once and removed, it holds the token. */
 static int load_launch_env(void)
 {
     char line[4600];
@@ -216,11 +202,9 @@ static int load_launch_env(void)
     return n;
 }
 
-/* steam_api(64).dll finds the Steam client through HKCU\Software\Valve\Steam\ActiveProcess: SteamClientDll(64) is
- * loaded, pid must be a live process (the game's own: the wineserver gives the first process 0x20) and ActiveUser
- * non-zero. Our steamclient64.dll / steamclient.dll and Valve's original (stubhelper64.dll, for SteamStub's check of
- * the client file) are in /steamgrator/wine/steam/. Appended to user.reg before the wineserver loads it: a later
- * section of the same key overrides the values, and the server rewrites the file clean. */
+/* steam_api finds the client through HKCU\Software\Valve\Steam\ActiveProcess: pid must be alive
+ * (the first process is 0x20) and ActiveUser non-zero.
+ * Appended to user.reg before the wineserver loads it, a later section of a key wins. */
 static void seed_steam( const char *prefix )
 {
     char path[512];
@@ -250,15 +234,13 @@ static void seed_steam( const char *prefix )
              getenv( "SteamAppId" ), getenv( "STEAMGRATOR_PROXY" ) ? getenv( "STEAMGRATOR_PROXY" ) : "(none)" );
 }
 
-/* horizon/relocgen (librelocgen.a): relocgen.py in C, byte-identical sidecars */
 extern int relocgen_sidecar_name( const char *exe, char *buf, size_t cap );
 extern int relocgen_sidecar( const char *exe_path, const char *out_dir, char *err, size_t errcap );
 extern size_t relocgen_peak_bytes(void);
 extern size_t relocgen_last_count(void);
 
-/* An i386 exe whose linker stripped its relocations can't load at its base (nothing maps below 0x8000000 here):
- * Wine applies /steamgrator/relocs/<TimeDateStamp>-<SizeOfImage>.sgreloc (virtual.c horizon_sidecar_relocs). Made
- * here the first time the game runs, so nothing has to be prepared on a PC; the game's files stay untouched. */
+/* An i386 exe without relocations can't load at its base, nothing maps below 0x8000000.
+ * Make the .sgreloc sidecar on the first run, the game's files stay untouched. */
 static void make_reloc_sidecar( const char *program )
 {
     char exe[600], name[32], out[96], err[256];
@@ -280,7 +262,6 @@ static void make_reloc_sidecar( const char *program )
              (unsigned long)(relocgen_peak_bytes() >> 10), rc < 0 ? ": " : "", rc < 0 ? err : "" );
 }
 
-/* 1 if the program (a Unix path on the SD) is an i386 PE: Wine runs it under WoW64. */
 static int is_i386_program( const char *path )
 {
     char sd[600];
@@ -303,10 +284,8 @@ static int is_i386_program( const char *path )
     return ret;
 }
 
-/* WoW64: the 32-bit side must live below 2 GiB (4 GiB if large address aware), and on Horizon nothing
- * maps below 0x8000000 (boot 42). Put the whole hzposix arena there, so every allocation Wine limits
- * to 2/4 GiB is served from it (virtual.c then skips its separate low area). The .exe has no room at
- * 0x400000: it is relocated (horizon/relocgen). Must run before the first mmap. */
+/* WoW64: the 32-bit side must live below 2 GiB (4 GiB if large address aware), so put the whole arena there.
+ * Must run before the first mmap. */
 static void setup_wow64_arena( const char *program )
 {
     static const uintptr_t bases[] = { 0x10000000, 0x20000000, 0x30000000 };
@@ -324,9 +303,8 @@ static void setup_wow64_arena( const char *program )
     fprintf( stderr, "nro: i386 program but no WoW64 arena below 2 GiB (errno %d)\n", errno );
 }
 
-/* The kernel places the alias, heap and stack regions at random for each launch of the game
- * process; when one covers the low addresses Wine needs fixed (arena at 0x200000000, .exe at
- * 0x140000000, USD at 0x7ffe0000) RO refuses them (0xdc01, boot 37). Log the layout of this run. */
+/* The kernel places alias, heap and stack at random. If one covers an address Wine needs fixed,
+ * RO fails with 0xdc01. Log this run's layout. */
 static void log_address_space(void)
 {
     static const struct { const char *name; u32 addr, size; } regions[] =
@@ -348,10 +326,8 @@ static void log_address_space(void)
     }
 }
 
-/* For ntdll's virtual.c (horizon_native_image_view): the first address >= a, 64 KiB aligned, where
- * [a, a + size) misses the kernel's alias, heap and stack regions. They move on every launch (the alias
- * region was at 0x9c200000-0x209c200000 on boot 44, over everything a fixed map could use above 4 GiB),
- * and a fixed map inside one is refused (0xdc01), so skip them instead of probing 64 KiB at a time. */
+/* First 64 KiB aligned address >= a that misses the kernel's alias, heap and stack regions.
+ * Fixed maps inside them are refused (0xdc01). */
 uintptr_t horizon_skip_kernel_regions( uintptr_t a, size_t size )
 {
     static const u32 kinds[][2] = {
@@ -380,8 +356,7 @@ uintptr_t horizon_skip_kernel_regions( uintptr_t a, size_t size )
     return a;
 }
 
-/* HZ_PROBE_LOW=1 (env.txt): what the kernel says about the low 4 GB, where 32-bit (WoW64) programs
- * need their memory, and whether a fixed map at a 32-bit exe's usual base (0x400000) works. */
+/* HZ_PROBE_LOW=1: log the low 4 GB and whether a fixed map at 0x400000 works */
 static void probe_low_memory(void)
 {
     static const u64 addrs[] = { 0x0, 0x10000, 0x400000, 0x1000000, 0x7ff0000, 0x8000000, 0x10000000,
@@ -409,9 +384,8 @@ static void probe_low_memory(void)
     }
 }
 
-/* Optional overrides without a rebuild: sdmc:/steamgrator/wine/env.txt, one KEY=VALUE per line
- * ('#' comments). Applied before the defaults below, which never overwrite (e.g. WINEDEBUG,
- * FEX_GUESTNULLCHECKS=0 to measure the cost of the null checks). */
+/* sdmc:/steamgrator/wine/env.txt, one KEY=VALUE per line, '#' comments.
+ * Loaded before the defaults below, which never overwrite. */
 static void load_env_file(void)
 {
     char line[512];
@@ -432,18 +406,14 @@ static void load_env_file(void)
     fclose( f );
 }
 
-/* ---- exit ------------------------------------------------------------------------------------
- * The way out of an NRO is back to hbloader: exit -> atexit handlers -> __libnx_exit -> hbloader,
- * which then reuses the heap for the next NRO. So nothing this process mapped may outlive it: the
- * kaiHEN JIT regions and RO maps (sealed PE images, the low arena) are heap pages mapped away, and
- * the heap arena is Perm_None. Leaving them is what made every exit crash. And no other thread may
- * keep running on that memory: Horizon cannot kill another thread, so they are paused for good. */
+/* hbloader reuses the heap for the next NRO, so nothing mapped here may outlive the exit
+ * and no other thread may keep running on that memory. */
 extern int FEXUnixLib_HorizonJitReleaseAll(void);  /* fex/src/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp */
-extern void horizon_vulkan_release_host_memory(void);  /* win32u/vulkan.c: GPU imports of arena pages */
-extern void horizon_audio_shutdown(void);  /* horizon_audio.c: the mixer thread and the audio out */
+extern void horizon_vulkan_release_host_memory(void);
+extern void horizon_audio_shutdown(void);
 extern void __malloc_lock( struct _reent *r );
 
-/* write(2) only: another thread may have been paused holding the stderr lock */
+/* write(2) only: a paused thread may hold the stderr lock */
 static void exit_log( const char *line )
 {
     write( 2, line, strlen( line ) );
@@ -451,53 +421,45 @@ static void exit_log( const char *line )
 }
 
 static void exit_drivers(void);
-static Thread exit_watchdog_thread;  /* tentative definitions: the watchdog is below */
+static Thread exit_watchdog_thread;
 static int exit_watchdog_started;
 static UEvent exit_watchdog_done;
 
-/* atexit, registered first so it runs last: after the wineserver stops and sockets close */
+/* registered first so it runs last, after the wineserver stops and sockets close */
 static void release_process_memory(void)
 {
     char line[160];
     int paused, jits, mem, ended;
 
-    /* first, while the driver's own threads can still take their locks: pages the GPU maps can't be
-     * unmapped from the arena (boot 115) */
+    /* first, while the driver's threads can still take their locks:
+     * pages the GPU maps can't be unmapped from the arena */
     horizon_audio_shutdown();
     horizon_vulkan_release_host_memory();
-    /* then the GPU driver and the default window, which libounce would close only after this, with NVK's
-     * own threads already ended here (boot 117: hbmenu came back without a picture) */
+    /* libounce would close these after NVK's own threads have ended, and hbmenu comes back without a picture */
     exit_drivers();
     __malloc_lock( _REENT );  /* kept: a paused thread may have been inside malloc (recursive for us) */
     hz_set_log( exit_log );
     paused = hz_thread_pause_others();
     jits = FEXUnixLib_HorizonJitReleaseAll();
     mem = hz_mmap_shutdown();
-    /* hbloader parks leftover threads by pausing them itself; one we left paused makes it end the
-     * whole process (boot 29), one we resume runs into the released images (boot 30): end them */
+    /* end them: one left paused makes hbloader end the whole process, one resumed runs into freed images */
     ended = hz_thread_end_others();
     snprintf( line, sizeof(line), "nro: exit: paused %d threads (%d ended), closed %d JIT regions, mappings %s",
               paused, ended, jits, mem ? "NOT all released" : "released" );
     exit_log( line );
-    /* A thread still alive (boots 112-113: GStreamer waiters that never came back from their condvar)
-     * keeps running or stays paused on memory hbloader is about to reuse, and the homebrew never
-     * closed. Ending the process instead takes every thread and mapping with it: back to HOME. */
-    /* the exit watchdog is a plain libnx thread too: wake it to leave, and wait (boot 121 notes) */
+    /* a plain libnx thread too: wake it and wait */
     if (exit_watchdog_started)
     {
         ueventSignal( &exit_watchdog_done );
         threadWaitForExit( &exit_watchdog_thread );
         threadClose( &exit_watchdog_thread );
     }
-    /* svcExitProcess here crashed the console (boot 114): the threads have to end instead */
+    /* svcExitProcess here crashes the console, so the threads have to end */
     if (ended < paused) exit_log( "nro: exit: threads left behind, hbloader may hang" );
 }
 
-/* libounce's exit closes the GPU driver (OunceVK retires its device, even with objects left alive) and
- * then the default window, before the services go and the NRO returns to hbloader. Boot 116 came back to
- * hbmenu with a black screen and nothing in the log past release_process_memory: these say whether both
- * ran and how long they took (the SD is still mounted here; it goes right after). Linked with
- * --wrap=__nx_gpu_exit --wrap=__nx_win_exit (stage nro). */
+/* Log whether the GPU driver and window close and how long they take. The SD is still mounted here.
+ * Linked with --wrap=__nx_gpu_exit --wrap=__nx_win_exit. */
 extern void __real___nx_gpu_exit(void);
 extern void __real___nx_win_exit(void);
 
@@ -513,8 +475,7 @@ static void exit_step( const char *what, void (*fn)(void) )
     exit_log( line );
 }
 
-/* release_process_memory closes both early, while the driver's threads still run; libounce's own calls
- * later (after stdio is closed, so they could not log) then do nothing */
+/* release_process_memory closes both early, libounce's later calls then do nothing */
 static int drivers_closed;
 
 static void exit_drivers(void)
@@ -527,10 +488,8 @@ static void exit_drivers(void)
 void __wrap___nx_gpu_exit(void) { exit_drivers(); }
 void __wrap___nx_win_exit(void) { exit_drivers(); }
 
-/* Every libnx condvar wait in the NRO (linked with --wrap=condvarWaitTimeout, stage nro): which condvar
- * and mutex each thread waits on, by thread handle. At exit hzposix wakes the waiters to end them, and
- * a thread inside the svc only shows x19 (the mutex) to svcGetThreadContext3; the condvar was in x1,
- * read back as 0, so the wake signalled nothing (boots 113-114). Slots are claimed once per handle. */
+/* Which condvar and mutex each thread waits on, so the exit can wake it: svcGetThreadContext3 loses the condvar.
+ * Linked with --wrap=condvarWaitTimeout. Slots are claimed once per handle. */
 static struct { u32 handle; uintptr_t cv, mutex; } cond_waits[256];
 
 extern Result __real_condvarWaitTimeout( CondVar *c, Mutex *m, u64 timeout );
@@ -577,11 +536,9 @@ int hz_cond_wait_lookup( uintptr_t handle, uintptr_t *cv, uintptr_t *mutex )
     return 0;
 }
 
-/* Every pthread_create in the NRO (linked with --wrap=pthread_create, stage nro): GLib's and
- * GStreamer's threads (worker, pipeline tasks, clock) and FFmpeg's decoder threads come from newlib's
- * pthreads, outside hzposix's list, so release_process_memory neither paused nor ended them and they
- * kept running on released memory: the exit never got back to hbloader (boot 79). The trampoline
- * attaches them; Wine's threads attach again (idempotent) and detach themselves. */
+/* GLib, GStreamer and FFmpeg threads come from newlib's pthreads, outside hzposix's list.
+ * Attach them so the exit can end them too. Wine's threads attach again, harmless.
+ * Linked with --wrap=pthread_create. */
 struct hz_pthread_start { void *(*func)(void *); void *arg; };
 
 extern int __real_pthread_create( pthread_t *thread, const pthread_attr_t *attr, void *(*func)(void *), void *arg );
@@ -610,16 +567,14 @@ int __wrap_pthread_create( pthread_t *thread, const pthread_attr_t *attr, void *
     return ret;
 }
 
-/* Wine's process exit (patch 0030, process_exit_wrapper). Wine calls it on its kernel stack, which
- * lives in the arena release_process_memory unmaps: move to a stack in .bss first, then exit as
- * usual. Shortcut: an exit from a thread other than main returns to hbloader on that thread, with
- * main paused for good; it is logged. */
+/* Wine calls this on its kernel stack, which release_process_memory unmaps: move to a .bss stack first.
+ * Off the main thread it returns to hbloader on that thread, with main paused for good. */
 static char exit_stack[256 * 1024] __attribute__((aligned(16)));
 
 void horizon_exit( int status ) __attribute__((noreturn));
 void horizon_exit( int status )
 {
-    static u32 exiting;  /* the thread that exits: there is one exit_stack */
+    static u32 exiting;  /* the thread that exits, there is only one exit_stack */
     u32 self = threadGetCurHandle(), other = 0;
 
     if (!__atomic_compare_exchange_n( &exiting, &other, self, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) && other != self)
@@ -634,9 +589,8 @@ void horizon_exit( int status )
     __builtin_unreachable();
 }
 
-/* HZ_WATCHDOG=<seconds> (env.txt): a plain libnx thread, outside hzposix's thread list, that logs
- * where every thread stands after that many seconds and twice more 5 s apart (boot 40: a hang in
- * ExitProcess with no log). The NRO's load address maps the pcs to wine.elf (wine.map). */
+/* HZ_WATCHDOG=<seconds>: logs where every thread stands after that long, then twice more 5 s apart.
+ * Plain libnx thread, outside hzposix's list. Map the pcs with wine.map. */
 static Thread watchdog_thread;
 
 static void watchdog( void *arg )
@@ -651,11 +605,10 @@ static void watchdog( void *arg )
     }
 }
 
-/* NtTerminateProcess (ntdll unix/process.c) calls this as the process starts to exit: if the exit has
- * not ended 6 s later, dump every thread (boot 83: it hung after RtlExitUserProcess). */
+/* dumps every thread if the exit takes over 6 s */
 static Thread exit_watchdog_thread;
 static int exit_watchdog_started;
-static UEvent exit_watchdog_done;  /* signalled when the cleanup ends: the watchdog leaves before the NRO does */
+static UEvent exit_watchdog_done;  /* the watchdog must leave before the NRO does */
 
 static void exit_watchdog( void *arg )
 {
@@ -679,16 +632,16 @@ void horizon_exit_watchdog(void)
     fprintf( stderr, "nro: exit watchdog armed: %#x\n", rc );
 }
 
-/* The malloc heap's lowest free point (heapGetFreeSize: free heap pages + free mimalloc slices), sampled
- * every 200 ms by a plain libnx thread: how much of LAZY_HEAP_KEEP (hzposix) the GPU driver, FEX and Wine
- * really need at their peak (boot 1218a: 1074 MiB still free when the lazy pool ran out). Logged each
- * time it falls 128 MiB below the last report, and in horizon_dump_views. */
+/* Logs the heap's lowest free point, to size LAZY_HEAP_KEEP. Sampled every 200 ms, logged per 128 MiB drop.
+ * Every 30 s also what is free and what the video libraries hold, to spot slow leaks. */
+extern void hz_media_stats( long *heap, long *lazy, int *lazy_blocks );
 static Thread heap_sampler_thread;
 unsigned long horizon_heap_low_water = ~0ul;
 
 static void heap_sampler( void *arg )
 {
     unsigned long reported = ~0ul;
+    unsigned int ticks = 0;
     (void)arg;
     for (;;)
     {
@@ -699,38 +652,41 @@ static void heap_sampler( void *arg )
             reported = free_now;
             fprintf( stderr, "nro: heap low-water %lu MiB\n", free_now >> 20 );
         }
+        if (++ticks % 150 == 0)
+        {
+            long heap, lazy;
+            int blocks;
+            hz_media_stats( &heap, &lazy, &blocks );
+            fprintf( stderr, "nro: heap %lu MiB free (lowest %lu); video: %ld KB in the heap, %ld KB in %d lazy blocks\n",
+                     free_now >> 20, horizon_heap_low_water >> 20, heap >> 10, lazy >> 10, blocks );
+        }
         svcSleepThread( 200000000LL );
     }
 }
 
 static void start_heap_sampler(void)
 {
-    Result rc = threadCreate( &heap_sampler_thread, heap_sampler, NULL, NULL, 0x4000, 0x2c, -2 );
+    Result rc = threadCreate( &heap_sampler_thread, heap_sampler, NULL, NULL, 0x8000, 0x2c, -2 );
     if (R_SUCCEEDED( rc )) rc = threadStart( &heap_sampler_thread );
     if (R_FAILED( rc )) fprintf( stderr, "nro: heap sampler failed: %#x\n", rc );
 }
 
-/* HZ_PROFILE=<seconds> (env.txt): a sampling profiler (boot 1218x: DS3 at 1-2 fps with the GPU idle and
- * the game's audio at normal speed). After that many seconds it samples every attached thread every 10 ms;
- * every 20 s it logs, per thread (Wine tid from the TEB), how often it ran, waited on a mutex
- * (svcArbitrateLock) or waited otherwise, then the hottest 256-byte spots of the running samples and the
- * three callers above mutexLock of the mutex waits. A blocked thread's pc is its svc instruction (boot
- * 1218y). Offline: wine.nro's base is "profiler at" minus hz_profile_report's address in wine.map. */
+/* HZ_PROFILE=<seconds>: sampling profiler, starts after that long. 10 ms samples, a report every 20 s.
+ * A blocked thread's pc is its svc instruction.
+ * wine.nro's base = "profiler at" minus hz_profile_report's address in wine.map. */
 static Thread profile_thread;
 static int prof_spot_dump; /* HZ_PROFILE_SPOTS */
 
 #define PROF_SPOTS 8192
 #define PROF_THREADS 128
 static struct { uintptr_t key, pc, lr, c2, c3; uint32_t n; } prof_spot[PROF_SPOTS], prof_lock[1024];
-/* the same running spots keyed by thread too (c2 = the thread's index), for the busiest threads' own lists
- * (boot 1219h: one thread ran ~90% of the time and the global list could not say what it was) */
+/* running spots per thread, c2 = the thread's index */
 static typeof(prof_spot[0]) prof_tspot[PROF_SPOTS];
-/* waits keyed by thread and callers: pc = first caller | svc << 56, lr and c2 = the first two callers outside
- * the NRO, c3 = the thread's index */
+/* waits per thread. pc = first caller | svc << 56, lr and c2 = first two callers outside the NRO, c3 = thread
+ * index */
 static typeof(prof_spot[0]) prof_twait[PROF_SPOTS];
-/* wineserver calls by request name and Windows thread, with the round-trip time (ntdll's
- * server_call_unlocked, patch 0040; boot 1219j: the game's main thread waited mostly on the server
- * socket). Key = name pointer | tid << 40; lock-free, cleared by each report. */
+/* wineserver calls by request name and thread, with round-trip time.
+ * Key = name pointer | tid << 40. Lock-free, cleared by each report. */
 #define SRV_SLOTS 256
 static struct { uint64_t key, n, ticks; } srv_calls[SRV_SLOTS];
 
@@ -761,7 +717,7 @@ static void srv_report( void )
 {
     uint64_t calls = 0, ticks = 0;
     unsigned i, k;
-    /* a copy: the counts keep growing while this prints (boot 1219n listed one slot many times) */
+    /* copy: the counts keep growing while this prints */
     memcpy( srv_snap, srv_calls, sizeof(srv_calls) );
     memset( srv_calls, 0, sizeof(srv_calls) );
 #define srv_calls srv_snap
@@ -784,8 +740,8 @@ static void srv_report( void )
 #undef srv_calls
 }
 static struct { uint64_t tid; unsigned long wtid; uint32_t run, mutex, wait; } prof_thr[PROF_THREADS];
-/* CPU time per thread from the kernel (ThreadTickCount): a sample "running" may be a thread that is ready but has
- * no core; the ticks say how long it really ran. last = ticks at the previous report, delta = this report's. */
+/* Kernel CPU time: a "running" sample may only be ready, without a core.
+ * last = ticks at the previous report, delta = this report's. */
 static struct { uint64_t tid, last, delta; } prof_cpu[256];
 static uint64_t prof_report_tick;
 
@@ -810,7 +766,7 @@ static unsigned prof_cpu_ms( uint64_t tid )
 static uint32_t prof_total, prof_svc[0x80];
 static uintptr_t prof_text_lo, prof_text_hi;
 
-/* A load the profiler may make: mapped and readable (Horizon cannot catch a fault). */
+/* Horizon can't catch a fault, so check before loading */
 static int prof_readable( uintptr_t a, size_t n )
 {
     MemoryInfo mi;
@@ -830,9 +786,8 @@ static void prof_add( typeof(prof_spot[0]) *tab, unsigned size, uintptr_t key, u
 }
 
 
-/* HZ_PROFILE_SPOTS=1 also: the kind of A64 instruction at the pc (and the one before it, where a stalled
- * instruction often shows) of running samples inside FEX's JIT (a readable executable region of 32 MB or
- * more), per thread: says which translated patterns the time goes to (TSO's acquire/release, barriers...) */
+/* HZ_PROFILE_SPOTS=1: instruction kinds at the pc inside FEX's JIT, per thread.
+ * Also the instruction before it, where a stall often shows. */
 enum { IC_ALU, IC_FLAGS, IC_MULDIV, IC_LOAD, IC_STORE, IC_LDAPR, IC_LDAR, IC_LDAXR, IC_STREL, IC_ATOMIC, IC_BARRIER,
        IC_BDIRECT, IC_BCOND, IC_BINDIRECT, IC_FP, IC_FPMEM, IC_MSRNZCV, IC_MRSNZCV, IC_CFINV, IC_HINT, IC_MSR, IC_MRS,
        IC_COUNT };
@@ -873,7 +828,7 @@ static int prof_iclass( uint32_t i )
     }
     if ((i & 0x0e000000) == 0x0e000000) return IC_FP;
     if ((i & 0x1f000000) == 0x1b000000 || (i & 0x7fe0f800) == 0x1ac00800) return IC_MULDIV;
-    /* flag-setting integer ops: adds/subs (imm, shifted, extended), ands, adcs/sbcs, ccmp/ccmn, rmif, setf */
+    /* flag-setting: adds/subs, ands, adcs/sbcs, ccmp/ccmn, rmif, setf */
     if (((i & 0x1f000000) == 0x11000000 || (i & 0x1f000000) == 0x0b000000) && (i & (1u << 29))) return IC_FLAGS;
     if (((i & 0x1f800000) == 0x12000000 || (i & 0x1f000000) == 0x0a000000) && ((i >> 29) & 3) == 3) return IC_FLAGS;
     if ((i & 0x1fe00000) == 0x1a000000 && (i & (1u << 29))) return IC_FLAGS;
@@ -894,9 +849,7 @@ static void prof_jit_insn( int t, uintptr_t pc )
     if (pc - 4 >= mi.addr) prof_icls[t][prof_iclass( *(const volatile uint32_t *)(pc - 4) )][1]++;
 }
 
-/* HZ_PROFILE_SPOTS=2 also: the exact pc of every running sample of every thread, logged by each report as
- * "nro: profile: pcs <thread id> pc:n ...". With FEX_TRACECOMPILE=1 (the "fexjit" lines) and WINEDEBUG=+loaddll,
- * A script on the PC splits the CPU time by module and finds the code Mono's JIT made (horizon/README.md). */
+/* HZ_PROFILE_SPOTS=2 also logs the exact pc of every running sample: "nro: profile: pcs <thread id> pc:n ..." */
 #define PROF_PCS 65536
 static struct { uint64_t key; uint32_t n; } *prof_pcs;  /* key = pc | (thread index + 1) << 48 */
 static uint32_t prof_pcs_used, prof_pcs_lost;
@@ -965,9 +918,7 @@ static void prof_sample( uint64_t tid, const uintptr_t regs[4], void *arg )
         return;
     }
     prof_svc[svc]++;
-    /* where this thread waits (boot 1219i: the game's main thread ran 37-65% and nothing said what it waited
-     * for the rest): the first caller, then the first two frames outside the NRO (the PE side: ntdll, DXVK,
-     * FEX), from the frame-pointer chain, up to 16 frames */
+    /* where this thread waits: first caller, then the first two frames outside the NRO */
     if (i < PROF_THREADS)
     {
         uintptr_t c[3] = { 0, 0, 0 }, f = fp;
@@ -1031,8 +982,7 @@ void hz_profile_report(void)
                  (double)cpu_total / (double)(now - prof_report_tick), (unsigned long long)mask );
     prof_report_tick = now;
     {
-        /* Clocks, to check the counter frequency that QueryPerformanceCounter assumes (8 * cntpct / 25, i.e. 31.25 MHz)
-         * against the hardware's (cntfrq_el0) and the system clock service (CLOCK_REALTIME, not from the counter). */
+        /* check the frequency QueryPerformanceCounter assumes (31.25 MHz) against cntfrq_el0 and the system clock */
         struct timespec mono, real;
         uint64_t frq, pct;
         __asm__ __volatile__( "mrs %0, cntfrq_el0" : "=r" (frq) );
@@ -1052,7 +1002,7 @@ void hz_profile_report(void)
                      (unsigned long long)prof_thr[i].tid, prof_thr[i].wtid, prof_thr[i].run, prof_thr[i].mutex,
                      prof_thr[i].wait, prof_cpu_ms( prof_thr[i].tid ) );
     if (prof_pcs) prof_pcs_report();
-    /* the four busiest threads (at least a quarter of their samples running): their own hottest spots */
+    /* hottest spots of the four busiest threads (at least 1/4 of their samples running) */
     for (int t = 0; t < 4; t++)
     {
         int best = -1, k;
@@ -1071,9 +1021,7 @@ void hz_profile_report(void)
                     top = j;
             if (top == PROF_SPOTS) break;
             {
-                /* the kernel's view of the spot's memory: its region (base, size) and type, so a spot outside
-                 * every logged image (boot 1219q: ~49% at 0xfb...) can be told apart, e.g. FEX's JIT alias
-                 * (code memory) from a PE image */
+                /* region and type tell FEX's JIT alias from a PE image when no logged image matches */
                 MemoryInfo mi = {0};
                 u32 page = 0;
                 if (R_FAILED( svcQueryMemory( &mi, &page, prof_tspot[top].pc ) )) memset( &mi, 0, sizeof(mi) );
@@ -1083,8 +1031,7 @@ void hz_profile_report(void)
             }
             prof_tspot[top].n = 0;
         }
-        /* HZ_PROFILE_SPOTS=1: every other 256-byte spot of the busiest thread with 2+ samples, 12 per line
-         * ("pc:n"), so code spread thin over many spots (FEX's JIT) can be mapped offline to guest code */
+        /* HZ_PROFILE_SPOTS=1: the other spots of the busiest thread too, FEX's JIT spreads over many */
         if (!t && prof_spot_dump)
         {
             unsigned j, col = 0;
@@ -1118,7 +1065,7 @@ void hz_profile_report(void)
                      (void *)prof_twait[top].lr, (void *)prof_twait[top].c2 );
             prof_twait[top].n = 0;
         }
-        prof_thr[best].run = 0;  /* not picked again; the table is cleared below */
+        prof_thr[best].run = 0;  /* not picked again, the table is cleared below */
     }
     memset( prof_tspot, 0, sizeof(prof_tspot) );
     memset( prof_twait, 0, sizeof(prof_twait) );
@@ -1181,13 +1128,10 @@ static void start_watchdog(void)
     fprintf( stderr, "nro: watchdog in %ld s: %#x\n", secs, rc );
 }
 
-/* DirectShow's filter mapper data, as quartz's and devenum's DllRegisterServer write it (wineboot never
- * runs here, see seed_registry). IGraphBuilder::Render/RenderFile find decoders and renderers through
- * IFilterMapper2::EnumMatchingFilters: categories under CLSID\{ActiveMovieCategories}\Instance (with a
- * Merit), filters under CLSID\{category}\Instance\{clsid} with a FilterData blob. The blob is
- * quartz/filtermapper.c's FM2_WriteFilterData: REG_RF, then per pin REG_RFP and its REG_TYPEs, then the
- * distinct GUIDs they point at (offsets from the blob start). The tables are quartz/main.c's and
- * winegstreamer/main.c's REGFILTER2s. */
+/* DirectShow's filter mapper data. quartz's and devenum's DllRegisterServer write it, but wineboot never runs
+ * here.
+ * Tables from quartz/main.c and winegstreamer/main.c, blob format from FM2_WriteFilterData in
+ * quartz/filtermapper.c. */
 #define DS_PIN_ZERO      0x1
 #define DS_PIN_RENDERER  0x2
 #define DS_PIN_OUTPUT    0x8
@@ -1261,7 +1205,7 @@ static const struct ds_filter ds_filters[] =
       DS_PINS( DS_PIN( 0, ds_stream_any ), DS_PIN( DS_PIN_OUTPUT, ds_audio_any ), DS_PIN( DS_PIN_OUTPUT, ds_video_any ) ) },
 };
 
-/* devenum's DllRegisterServer: the categories EnumMatchingFilters walks (merit >= MERIT_NORMAL) */
+/* the categories EnumMatchingFilters walks (merit >= MERIT_NORMAL) */
 static const struct { const char *clsid, *name; } ds_categories[] =
 {
     { "{083863F1-70DE-11D0-BD40-00A0C911CE86}", "DirectShow Filters" },
@@ -1285,7 +1229,7 @@ static void ds_put32( unsigned char *p, unsigned int v )
     p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
 }
 
-/* FM2_WriteFilterData; returns the blob's size, 0 if it doesn't fit */
+/* like FM2_WriteFilterData. Returns the blob's size, 0 if it doesn't fit */
 static unsigned int ds_filter_data( const struct ds_filter *flt, unsigned char *out, unsigned int max )
 {
     unsigned char guids[32][16];
@@ -1304,7 +1248,7 @@ static unsigned int ds_filter_data( const struct ds_filter *flt, unsigned char *
 
         ds_put32( out + pos, ('0' + i) | ('p' << 8) | ('i' << 16) | ('3' << 24) );
         ds_put32( out + pos + 4, pin->flags );
-        ds_put32( out + pos + 8, 0 );           /* cInstances: quartz's tables leave it 0 */
+        ds_put32( out + pos + 8, 0 );           /* cInstances, 0 in quartz's tables */
         ds_put32( out + pos + 12, pin->ntypes );
         ds_put32( out + pos + 16, 0 );          /* no mediums */
         ds_put32( out + pos + 20, 0 );          /* no pin category */
@@ -1340,7 +1284,7 @@ static unsigned int ds_filter_data( const struct ds_filter *flt, unsigned char *
     return size + nguids * 16;
 }
 
-/* Appends the categories and filters not yet in system.reg (text: its contents) to f, both views */
+/* text = system.reg's contents. Both 32 and 64-bit views */
 static unsigned int seed_directshow( FILE *f, const char *text, const char *const views[2] )
 {
     unsigned char blob[1024];
@@ -1379,14 +1323,9 @@ static unsigned int seed_directshow( FILE *f, const char *text, const char *cons
     return added;
 }
 
-/* The COM classes games create by CLSID. Wine registers them while wineboot installs wine.inf
- * (DllRegisterServer of every module), which the one-process NRO never runs (patch 0017): boot 69,
- * dsound's CoCreateInstance(MMDeviceEnumerator) failed with REGDB_E_CLASSNOTREG and the game quit.
- * Appended to the prefix's system.reg before the wineserver loads it, for both views (64-bit and
- * Wow6432Node); the server saves them back with the rest. */
-/* The CSPs rsaenh's DllRegisterServer registers (dlls/rsaenh/rsaenh.rgs; wineboot never runs here, see
- * seed_registry). Without them CryptAcquireContext fails, and so does every CryptGenRandom user: mbedTLS in
- * Steamgrator's steamclient ("TLS setup failed": no entropy), and games. */
+/* COM classes games create by CLSID. wineboot would register them but never runs here.
+ * Appended to system.reg before the wineserver loads it, for both views. */
+/* rsaenh's CSPs, also normally registered by wineboot. Without them CryptGenRandom fails, and TLS with it. */
 static unsigned int seed_crypto( FILE *f, const char *text )
 {
     static const struct { const char *name; unsigned int type; } provs[] =
@@ -1407,8 +1346,8 @@ static unsigned int seed_crypto( FILE *f, const char *text )
     static const char *const views[] = { "Software\\\\Microsoft", "Software\\\\Wow6432Node\\\\Microsoft" };
     unsigned int i, v;
 
-    /* a bare name like Windows ("C:\windows\system32\rsaenh.dll" of the first version: no file there without
-     * wineboot, and the loader does not fall back to the builtin for it); a later key overrides the earlier one */
+    /* must be a bare name: system32 has no file and a full path doesn't fall back to the builtin.
+     * A later key overrides an old full path. */
     if (text && strstr( text, "\"Image Path\"=\"rsaenh.dll\"" )) return 0;
     for (v = 0; v < 2; v++)
     {
@@ -1425,11 +1364,8 @@ static unsigned int seed_crypto( FILE *f, const char *text )
     return sizeof(provs) / sizeof(provs[0]);
 }
 
-/* The Visual C++ 2015-2022 runtime as installed: wine.inf writes these keys, but wineboot never runs here. The DLLs
- * are Wine's own, ARM64EC code in lib/wine. Unreal's launcher (BootstrapPackagedGame) looks at the arm64 key (the
- * native machine), then at the file version of msvcp140_2.dll and vcruntime140_1.dll; Unreal 5.8 wants 14.50.35719.
- * Without them it runs vc_redist.x64.exe, which can't work here (one process). Keep the version equal to the
- * version.rc of those DLLs (patch 0050). */
+/* Say the VC++ runtime is installed, else Unreal's launcher runs vc_redist.x64.exe, which can't work here.
+ * It checks the arm64 key and the DLL versions. Keep the version equal to those DLLs' version.rc. */
 static unsigned int seed_vcruntime( FILE *f, const char *text )
 {
     static const char *const views[] = { "Software\\\\Microsoft", "Software\\\\Wow6432Node\\\\Microsoft" };
@@ -1447,7 +1383,7 @@ static unsigned int seed_vcruntime( FILE *f, const char *text )
     return 1;
 }
 
-/* Copies src over dst through a temporary file, so a cut copy never looks like a finished one. */
+/* through a temp file, so a cut copy never looks finished */
 static int copy_file( const char *src, const char *dst )
 {
     static char buf[256 * 1024];
@@ -1476,9 +1412,7 @@ static int copy_file( const char *src, const char *dst )
     return ok;
 }
 
-/* The runtime's DLLs as files of the prefix. By bare name the loader takes them from lib/wine, but whoever asks for
- * C:\windows\system32\msvcp140_2.dll (Unreal's launcher, for its version) needs the file: neither the loader nor
- * GetFileVersionInfo falls back to the builtin for a full path. */
+/* Unreal's launcher asks for these by full path, which doesn't fall back to the builtin */
 static void seed_vcruntime_files( const char *prefix, const char *lib )
 {
     static const char *const names[] =
@@ -1492,7 +1426,7 @@ static void seed_vcruntime_files( const char *prefix, const char *lib )
     struct stat from, to;
 
     snprintf( dst, sizeof(dst), "%s/drive_c/windows", prefix );
-    if (stat( dst, &to )) return;  /* no windows directory yet: the next start does it */
+    if (stat( dst, &to )) return;  /* no windows directory yet, the next start does it */
     for (d = 0; d < 2; d++)
     {
         snprintf( dst, sizeof(dst), "%s/drive_c/windows/%s", prefix, dirs[d][1] );
@@ -1502,7 +1436,7 @@ static void seed_vcruntime_files( const char *prefix, const char *lib )
             snprintf( src, sizeof(src), "%s/%s/%s.dll", lib, dirs[d][0], names[i] );
             snprintf( dst, sizeof(dst), "%s/drive_c/windows/%s/%s.dll", prefix, dirs[d][1], names[i] );
             if (stat( src, &from )) continue;  /* vcruntime140_1 has no i386 version */
-            /* a rebuilt DLL often keeps its size (64 KB sections): the date tells it apart */
+            /* a rebuilt DLL often keeps its size, so compare the date too */
             if (!stat( dst, &to ) && to.st_size == from.st_size && to.st_mtime >= from.st_mtime) continue;
             if (copy_file( src, dst )) copied++;
             else fprintf( stderr, "nro: can't copy %s to %s: %s\n", src, dst, strerror( errno ) );
@@ -1511,19 +1445,18 @@ static void seed_vcruntime_files( const char *prefix, const char *lib )
     if (copied) fprintf( stderr, "nro: %u Visual C++ runtime DLLs copied to the prefix\n", copied );
 }
 
-/* Media Foundation's transforms, as each DLL's DllRegisterServer writes them with MFTRegister (mfplat/main.c):
- * the source reader finds decoders and converters only in this list (MFTEnumEx). A type is a subtype of the
- * major type: a FOURCC, "#<D3DFORMAT or wave format tag>" or a whole GUID. */
+/* Media Foundation transforms, normally written by each DLL's DllRegisterServer. MFTEnumEx only looks here.
+ * A type is a FOURCC, "#<D3DFORMAT or wave format tag>" or a whole GUID. */
 #define MF_VIDEO "73646976"
 #define MF_AUDIO "73647561"
 #define MF_BASE  "-0000-0010-8000-00aa00389b71}"
-/* the RGB subtypes the DMOs register: Media Foundation's own ids and DirectShow's MEDIASUBTYPE_RGB* */
+/* MF's own ids and DirectShow's MEDIASUBTYPE_RGB* */
 #define MF_RGB(d3dfmt) "{000000" #d3dfmt "-524f-11ce-9f53-0020af0ba770}"
 #define DS_RGB(n) "{e436eb" #n "-524f-11ce-9f53-0020af0ba770}"
 
 static const struct mf_transform
 {
-    const char *clsid, *category, *name, *major;  /* the ids without braces, in lower case: the key names */
+    const char *clsid, *category, *name, *major;  /* key names: no braces, lower case */
     const char *in[24], *out[24];
 } mf_transforms[] =
 {
@@ -1542,7 +1475,7 @@ static const struct mf_transform
         "I420", "Y216", "v410", "Y41P", "Y41T", "Y42T", "YVYU" } },
     { "f447b69e-1884-4a7e-8055-346f74d6edb3", "11064c48-3648-4ed0-932e-05ce8ac811b7" /* audio effect */,
       "Resampler MFT", MF_AUDIO, { "#1", "#3" }, { "#1", "#3" } },
-    /* the DMOs' Media Foundation side (DllRegisterServer of wmvdecod, wmadmod, mp3dmod and colorcnv) */
+    /* Media Foundation side of wmvdecod, wmadmod, mp3dmod and colorcnv */
     { "82d353df-90bd-4382-8bc2-3f6192b76e34", "d6c02d4b-6833-45b4-971a-05a4b04bab91",
       "WMVideo Decoder MFT", MF_VIDEO, { "WMV1", "WMV2", "WMV3", "WMVP", "WVP2", "WMVR", "WMVA", "WVC1", "VC1S", "theo", "AV01", "VP90" },
       { "YV12", "YUY2", "UYVY", "YVYU", "NV11", "NV12", MF_RGB( 16 ), MF_RGB( 14 ), MF_RGB( 17 ), MF_RGB( 18 ), MF_RGB( 29 ) } },
@@ -1558,7 +1491,7 @@ static const struct mf_transform
         "V216", "V410", "NV11" } },
 };
 
-/* the same DMOs for DirectShow (msdmo's DMORegister): devenum lists them among the decoders */
+/* same DMOs for DirectShow, devenum lists them among the decoders */
 static const struct mf_transform dmos[] =
 {
     { "82D353DF-90BD-4382-8BC2-3F6192B76E34", "4A69B442-28BE-4991-969C-B500ADF5D8A8" /* video decoder */,
@@ -1578,7 +1511,7 @@ static const struct mf_transform dmos[] =
       "Resampler DMO", MF_AUDIO, { "#1", "#3" }, { "#1", "#3" } },
 };
 
-/* one InputTypes/OutputTypes value: an array of MFT_REGISTER_TYPE_INFO (major type, subtype) */
+/* value is an array of MFT_REGISTER_TYPE_INFO */
 static int seed_mf_types( FILE *f, const char *value, const char *major, const char *const types[24] )
 {
     unsigned char bin[32];
@@ -1628,8 +1561,7 @@ static unsigned int seed_mf_transforms( FILE *f, const char *text )
     return added;
 }
 
-/* msdmo's registry, for DirectShow: MediaObjects\\<clsid> with its types (DMO_PARTIAL_MEDIATYPE, laid out as Media
- * Foundation's pairs) and MediaObjects\\Categories\\<category>\\<clsid> */
+/* msdmo's keys, for DirectShow. Types are laid out like Media Foundation's pairs */
 static unsigned int seed_dmos( FILE *f, const char *text )
 {
     static const char *const roots[] = { "Software\\\\Classes", "Software\\\\Classes\\\\Wow6432Node" };
@@ -1655,9 +1587,7 @@ static unsigned int seed_dmos( FILE *f, const char *text )
     return added;
 }
 
-/* MCI (winmm): which driver plays a file, by its extension (wine.inf's [MCI]). Without these mciSendString
- * "open x.mp3" and "open x.avi" fail, and MCIWnd too: the usual way of old games to play music and movies.
- * No cdaudio: there is no CD drive. */
+/* wine.inf's [MCI]. Old games play music and movies with mciSendString. No cdaudio: there is no CD drive. */
 static unsigned int seed_mci( FILE *f, const char *text )
 {
     static const char *const roots[] = { "Software", "Software\\\\Wow6432Node" };
@@ -1684,10 +1614,8 @@ static unsigned int seed_mci( FILE *f, const char *text )
     return 1;
 }
 
-/* C:\\windows\\system.ini, where msacm32 and msvfw32 find the ACM (ADPCM, MP3, GSM, G.711) and Video for Windows
- * (Cinepak, RLE, Video 1) codecs, as wine.inf writes it. The registry's Drivers32 won't do: msacm32's loop over
- * its values keeps the length of the last name and stops at the first longer one. No vidc.IV50: this Wine
- * doesn't build ir50_32 (Indeo 5 in an .avi goes through GStreamer). An existing file is left alone. */
+/* Codecs for msacm32 and msvfw32, from wine.inf. In system.ini because msacm32's Drivers32 loop
+ * stops at the first longer value name. No vidc.IV50, ir50_32 isn't built. */
 static int seed_system_ini( const char *prefix )
 {
     static const char ini[] =
@@ -1702,7 +1630,7 @@ static int seed_system_ini( const char *prefix )
 
     snprintf( path, sizeof(path), "%s/drive_c/windows/system.ini", prefix );
     if (!stat( path, &st ) && st.st_size) return 0;
-    if (!(f = fopen( path, "wb" )))  /* no windows directory yet: the next start writes it */
+    if (!(f = fopen( path, "wb" )))  /* no windows directory yet, the next start writes it */
     {
         fprintf( stderr, "nro: can't write %s\n", path );
         return 0;
@@ -1713,11 +1641,8 @@ static int seed_system_ini( const char *prefix )
     return ok;
 }
 
-/* HKLM\Software\Wow6432Node\Classes: a link to Software\Classes\Wow6432Node (wine.inf makes it; wineboot never
- * runs here). The 32-bit view of HKCR goes through it: Software -> Software\Wow6432Node (there for the crypto
- * seed), then Classes. Without the link a plain empty key stood there (logs71, Ley-Line: dsound's
- * CoCreateInstance(MMDeviceEnumerator) "class not registered", 80040154, though Classes\Wow6432Node\CLSID has
- * it). A second section for the same key sets #link on it when the server loads the file. */
+/* Link to Software\Classes\Wow6432Node, normally made by wine.inf. Without it 32-bit games find no classes.
+ * A second section for the same key sets #link on it when the server loads the file. */
 static void seed_wow64_classes_link( FILE *f, const char *text )
 {
     static const char key[] = "[Software\\\\Wow6432Node\\\\Classes]";
@@ -1729,7 +1654,7 @@ static void seed_wow64_classes_link( FILE *f, const char *text )
     {
         const char *line = strchr( p, '\n' );
         while (line && line[1] == '#' && strncmp( line + 1, "#link", 5 )) line = strchr( line + 1, '\n' );
-        if (line && !strncmp( line + 1, "#link", 5 )) return; /* a link already */
+        if (line && !strncmp( line + 1, "#link", 5 )) return; /* already a link */
         p += sizeof(key) - 1;
     }
     fprintf( f, "\n%s 1797183057\n#link\n\"SymbolicLinkValue\"=hex(6):", key );
@@ -1738,10 +1663,8 @@ static void seed_wow64_classes_link( FILE *f, const char *text )
     fprintf( stderr, "nro: registry seed: Software\\Wow6432Node\\Classes linked to Software\\Classes\\Wow6432Node\n" );
 }
 
-/* The profile folders wineboot makes on a new prefix (shell32's known folders); wineboot never runs here, so only
- * AppData existed (made on demand). Games write under them without asking for their creation: NieR:Automata stayed
- * on "creating system data", as Documents/My Games/NieR_Automata cannot be made without Documents (logs nier1).
- * The profile is "steamuser" (advapi32 GetUserName, as in Proton). */
+/* Folders wineboot would make. Games write under Documents without creating it, NieR hangs without it.
+ * The user is "steamuser", as in Proton. */
 static void create_profile_folders( const char *prefix )
 {
     static const char *const dirs[] =
@@ -1771,9 +1694,8 @@ static void create_profile_folders( const char *prefix )
     if (made) fprintf( stderr, "nro: %u profile folders made\n", made );
 }
 
-/* The console pad's HID device (ntdll unix/hidpad.c, patch 0043): the keys plug and play would make for a wired
- * Xbox 360 pad, read by setupapi (SetupDiGetClassDevs) and win32u (raw input device list). The device answers
- * only when WINE_HORIZON_HID_PAD=1 (input.hid_pad); otherwise opening it fails and win32u leaves it out. */
+/* Keys plug and play would make for a wired Xbox 360 pad, read by setupapi and win32u.
+ * The device only opens with WINE_HORIZON_HID_PAD=1. */
 static void seed_hidpad( FILE *f, const char *text )
 {
 #define HIDPAD_INSTANCE "VID_045E&PID_028E&IG_00\\\\7&HORIZON&0&0000"
@@ -1813,9 +1735,7 @@ static void seed_registry( const char *prefix )
         { "{25E609E5-B259-11CF-BFC7-444553540000}", "DirectInputDevice8 Object", "dinput8.dll" },
         { "{5A508685-A254-4FBA-9B82-9A24B00306AF}", "XAudio2.7 Class", "xaudio2_7.dll" },
         { "{DB05EA35-0329-4D4B-A53A-6DEAD03D3852}", "XAudio2.7 Debug Class", "xaudio2_7.dll" },
-        /* the older XAudio2 runtimes (include/xaudio2.idl, XAUDIO2_VER 0-6) and XACT's engines
-         * (dlls/xactengine3_7/xact_classes.idl): logs nep4, Neptunia Re;Birth1's music and effects are XACT 3.7
-         * ("class {bcc782bc-...} not registered"), only its Bink movies had sound (through dsound) */
+        /* older XAudio2 (2.0 to 2.6) and XACT engines */
         { "{FAC23F48-31F5-45A8-B49B-5225D61401AA}", "XAudio2.0 Class", "xaudio2_0.dll" },
         { "{FAC23F48-31F5-45A8-B49B-5225D61401DB}", "XAudio2.0 Debug Class", "xaudio2_0.dll" },
         { "{E21A7345-EB21-468E-BE50-804DB97CF708}", "XAudio2.1 Class", "xaudio2_1.dll" },
@@ -1842,10 +1762,7 @@ static void seed_registry( const char *prefix )
         { "{074B110F-7F58-4743-AEA5-12F15B5074ED}", "XACT Engine 3.5", "xactengine3_5.dll" },
         { "{248D8A3B-6256-44D3-A018-2AC96C459F47}", "XACT Engine 3.6", "xactengine3_6.dll" },
         { "{BCC782BC-6492-4C22-8C35-F5D72FE73C6E}", "XACT Engine 3.7", "xactengine3_7.dll" },
-        /* DirectShow (quartz, devenum). Boot 75: LeyLine's Pal.dll plays its .mpg movies through
-         * CoCreateInstance(FilterGraph), doesn't check the result and called IMediaControl::GetState on
-         * NULL. There is no MPEG-1 splitter/decoder here (winegstreamer needs GStreamer), so RenderFile
-         * fails and the graph reports State_Stopped: the movie is skipped instead of crashing. */
+        /* DirectShow. Some games don't check CoCreateInstance(FilterGraph) and crash on NULL. */
         { "{E436EBB3-524F-11CE-9F53-0020AF0BA770}", "Filter Graph", "quartz.dll" },
         { "{E436EBB8-524F-11CE-9F53-0020AF0BA770}", "Filter Graph no thread", "quartz.dll" },
         { "{E436EBB2-524F-11CE-9F53-0020AF0BA770}", "Filter Mapper", "quartz.dll" },
@@ -1862,24 +1779,21 @@ static void seed_registry( const char *prefix )
         { "{B87BEB7B-8D29-423F-AE4D-6582C10175AC}", "Video Mixing Renderer", "quartz.dll" },
         { "{51B4ABF3-748F-4E3B-A276-C828330E926A}", "Video Mixing Renderer 9", "quartz.dll" },
         { "{62BE5D10-60EB-11D0-BD3B-00A0C911CE86}", "System Device Enum", "devenum.dll" },
-        /* boot 110: the graph parsed "@device:..." monikers and asked 42k times for this one */
+        /* the graph asks for it to parse "@device:..." monikers */
         { "{4315D437-5B8C-11D0-BD3B-00A0C911CE86}", "Device Moniker", "devenum.dll" },
-        /* the movies themselves (boot 78+): quartz's parsers and decoders wrap winegstreamer's, which
-         * decodes through GStreamer (gst/build.sh, linked into this NRO); qasf's ASF reader (.wmv) reads
-         * through wmvcore's reader, also winegstreamer's */
+        /* parsers and decoders, all end up in winegstreamer */
         { "{1B544C20-FD0B-11CE-8C63-00AA0044B51E}", "AVI Splitter", "quartz.dll" },
         { "{336475D0-942A-11CE-A870-00AA002FEAB5}", "MPEG-I Stream Splitter", "quartz.dll" },
         { "{D51BD5A1-7548-11CF-A520-0080C77EF58A}", "Wave Parser", "quartz.dll" },
         { "{4A2286E0-7BEF-11CE-9BD9-0000E202599C}", "MPEG Audio Decoder", "quartz.dll" },
         { "{FEB50740-7BEF-11CE-9BD9-0000E202599C}", "MPEG Video Decoder", "quartz.dll" },
-        /* Color Space Converter: quartz/parser.c colour_create (boot 81: Pal.dll inserts it itself) */
+        /* quartz/parser.c colour_create, some games insert it themselves */
         { "{1643E180-90F5-11CE-97D5-00AA0055595A}", "Color Space Converter", "quartz.dll" },
         { "{060AF76C-68DD-11D0-8FC1-00C04FD9189D}", "Seeking", "quartz.dll" },
         { "{99D54F63-1A69-41AE-AA4D-C976EB3F0713}", "Allocator / Presenter", "quartz.dll" },
         { "{187463A0-5BB7-11D3-ACBE-0080C75E246E}", "WM ASF Reader", "qasf.dll" },
         { "{94297043-BD82-4DFD-B0DE-8177739C6D20}", "DMO Wrapper Filter", "qasf.dll" },
-        /* the DMOs the wrapper loads (boot 79: the .wmv's WMA audio asked for WMADecMediaObject); each
-         * DLL forwards to its winegstreamer transform */
+        /* DMOs the wrapper loads, each forwards to its winegstreamer transform */
         { "{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}", "WMA Decoder DMO", "wmadmod.dll" },
         { "{82D353DF-90BD-4382-8BC2-3F6192B76E34}", "WMV Decoder MFT", "wmvdecod.dll" },
         { "{98230571-0087-4204-B020-3282538E57D3}", "Color Converter DMO", "colorcnv.dll" },
@@ -1887,15 +1801,10 @@ static void seed_registry( const char *prefix )
         { "{BBEEA841-0A63-4F52-A7AB-A9B3A84ED38A}", "MP3 Decoder DMO", "mp3dmod.dll" },
         { "{88753B26-5B24-49BD-B2E7-0C445C78C982}", "Video Processor MFT", "msvproc.dll" },
         { "{62CE7E72-4C71-4D20-B15D-452831A87D9D}", "H264 Decoder MFT", "msmpeg2vdec.dll" },
-        /* Media Foundation's .mp4 source (mfplat's resolver asks for it by CLSID). logs hang1, The Stanley Parable
-         * UD: Unity's VideoPlayer got "class {271c3902-...} not registered" for its intro.mp4 and retried it from a
-         * dozen threads without end, ~14 file opens a second; after ~3 minutes of that the wineserver failed to
-         * pass a file ("Protocol error ... sendmsg: Bad file number") and the game froze (cause not proven) */
+        /* .mp4 source, mfplat asks for it by CLSID. Without it Unity's VideoPlayer retries forever and leaks
+         * files. */
         { "{271C3902-6095-4C45-A22F-20091816EE9E}", "MPEG4 Byte Stream Handler", "mfmp4srcsnk.dll" },
-        /* what that handler and the decoders forward to: winedmo (FFmpeg) has no unix side here, so mfmp4srcsnk asks
-         * for the GStreamer handler, which gives the decoded pictures and sound. Logs of 2026-12-25: without it
-         * intro.mp4 was black (0xc00d36c4) and the retries, 424 of them with a file left open each, ended in that
-         * "Bad file number" */
+        /* mfmp4srcsnk falls back to this one, winedmo has no unix side here */
         { "{317DF618-5E5A-468A-9F15-D827A9A08162}", "Generic Decodebin Byte Stream Handler", "winegstreamer.dll" },
         { "{587EEB6A-7336-4EBD-A4F2-91C948DE622C}", "GStreamer scheme handler", "winegstreamer.dll" },
         { "{480B1517-C8E9-4EAE-B006-E6300718D85D}", "GStreamer audio decoder", "winegstreamer.dll" },
@@ -1903,8 +1812,7 @@ static void seed_registry( const char *prefix )
         { "{1F1E273D-12C0-4B3A-8E9B-1933C2498AEA}", "Wine H264 decoder", "winegstreamer.dll" },
         { "{32D186A7-218F-4C75-8876-DD77273A8999}", "AAC Decoder MFT", "msauddecmft.dll" },
         { "{480B1517-C8E9-4EAF-B006-E6300718D85D}", "Wine Audio Decoder MFT", "msauddecmft.dll" },
-        /* other players: IMFMediaEngine, the source reader by CLSID, Windows Media Player's control and the MP3
-         * decoder filter (mfmediaengine, mfreadwrite, wmp, l3codecx.ax) */
+        /* IMFMediaEngine, source reader by CLSID, WMP control, MP3 decoder filter */
         { "{B44392DA-499B-446B-A4CB-005FEAD0E6D5}", "MediaEngineClassFactory", "mfmediaengine.dll" },
         { "{48E2ED0F-98C2-4A37-BED5-166312DDD83F}", "MFReadWrite Class Factory", "mfreadwrite.dll" },
         { "{6BF52A52-394A-11D3-B153-00C04F79FAA6}", "Windows Media Player", "wmp.dll" },
@@ -1922,14 +1830,16 @@ static void seed_registry( const char *prefix )
         { "{62EE5DDB-4F52-48E2-8928-787B0253A0BC}", "Wine WMV decoder", "winegstreamer.dll" },
         { "{92F35E78-15A5-486B-888E-575F99651CE2}", "Wine resampler", "winegstreamer.dll" },
         { "{F47E2DA5-E370-47B7-903A-078DDD45A5CC}", "Wine color converter", "winegstreamer.dll" },
-        /* Text Services Framework (dlls/msctf/msctf_classes.idl). logs_t9: NieR:Automata's name entry creates
-         * TF_ThreadMgr in WM_CREATE ("class {529a9e6b-...} not registered"); its text box only takes WM_CHAR
-         * while the TfClientId from ITfThreadMgr::Activate is nonzero, so without TSF nothing could be typed */
+        /* Text Services Framework. NieR's name entry takes no text without it. */
         { "{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}", "TF_ThreadMgr", "msctf.dll" },
         { "{33C53A50-F456-4884-B049-85FD643ECFED}", "TF_InputProcessorProfiles", "msctf.dll" },
         { "{A4B544A1-438D-4B41-9325-869523E2D6C7}", "TF_CategoryMgr", "msctf.dll" },
         { "{EBB08C45-6C4A-4FDC-AE53-4EB8C4C7DB8E}", "TF_LangBarMgr", "msctf.dll" },
         { "{3CE74DE4-53D3-4D74-8B83-431B3828BA53}", "TF_DisplayAttributeMgr", "msctf.dll" },
+        /* Factories only, windowscodecs registers its codecs on first use. Some games don't check for NULL. */
+        { "{CACAF262-9370-4615-A13B-9F5539DA4C0A}", "WIC Imaging Factory", "windowscodecs.dll" },
+        { "{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}", "WIC Imaging Factory 2", "windowscodecs.dll" },
+        { "{56FDF344-FD6D-11D0-958A-006097C9A090}", "Task Bar Communication", "explorerframe.dll" },
     };
     static const char *const views[] = { "Software\\\\Classes\\\\CLSID", "Software\\\\Classes\\\\Wow6432Node\\\\CLSID" };
     char path[512], *text = NULL;
@@ -1957,18 +1867,21 @@ static void seed_registry( const char *prefix )
     if (!size) fputs( "WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\\\\Machine\n\n#arch=win64\n", f );
     for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
     {
-        char key[256];
+        int wrote = 0;
 
-        /* the server writes the class's own key with its value: a written one is there */
-        snprintf( key, sizeof(key), "\\\\%s\\\\InprocServer32]", classes[i].clsid );
-        if (text && strstr( text, key )) continue;
         for (v = 0; v < 2; v++)
         {
+            char key[256];
+
+            /* Check each view on its own: a 32-bit game's DllRegisterServer fills only Wow6432Node */
+            snprintf( key, sizeof(key), "[%s\\\\%s\\\\InprocServer32]", views[v], classes[i].clsid );
+            if (text && strstr( text, key )) continue;
             fprintf( f, "\n[%s\\\\%s] 1797183057\n@=\"%s\"\n", views[v], classes[i].clsid, classes[i].name );
             fprintf( f, "\n[%s\\\\%s\\\\InprocServer32] 1797183057\n@=\"%s\"\n\"ThreadingModel\"=\"Both\"\n",
                      views[v], classes[i].clsid, classes[i].dll );
+            wrote = 1;
         }
-        added++;
+        if (wrote) added++;
     }
     ds_added = seed_directshow( f, text, views );
     mf_added = seed_mf_transforms( f, text );
@@ -1986,17 +1899,14 @@ static void seed_registry( const char *prefix )
     if (seed_system_ini( prefix )) fprintf( stderr, "nro: system.ini written (ACM and Video for Windows codecs)\n" );
 }
 
-/* wine.log had lines cut into other lines and holes of stale SD data (binary junk). Two causes, both
- * fixed (boot 99: log clean): fsdev keeps the file offset unlocked, so writes from two threads at once
- * collide; and horizon_posix.c's pwrite (Wine writes its std handles, the DXVK log, with pwrite) moved the
- * offset that every dup of the log shares. Every newlib write ends in _write_r: the link wraps it
- * (--wrap=_write_r in horizon/build.sh) and writes to the log go one at a time; pwrite to the log appends. */
+/* fsdev keeps the file offset unlocked, so two threads writing at once corrupt the log.
+ * Wrap _write_r (--wrap in build.sh) to write one at a time; pwrite to the log appends. */
 _ssize_t __real__write_r( struct _reent *r, int fd, const void *buf, size_t len );
 
-static Mutex log_write_lock;  /* libnx: usable before any thread is attached */
-static void *log_file;  /* the newlib file behind fds 1 and 2: Wine's std handles are dups of them */
+static Mutex log_write_lock;  /* libnx one: usable before any thread is attached */
+static void *log_file;  /* the newlib file behind fds 1 and 2, Wine's std handles are dups of them */
 
-/* fd writes to wine.log (horizon_posix.c: pwrite there becomes an append) */
+/* horizon_posix.c: pwrite to the log becomes an append */
 int horizon_is_log_fd( int fd )
 {
     __handle *handle;
@@ -2006,7 +1916,7 @@ int horizon_is_log_fd( int fd )
     return handle->fileStruct == log_file;
 }
 
-extern volatile int horizon_trace_on;  /* horizon_video.c */
+extern volatile int horizon_trace_on;
 extern void horizon_video_splash_start(void);
 
 _ssize_t __wrap__write_r( struct _reent *r, int fd, const void *buf, size_t len )
@@ -2016,9 +1926,7 @@ _ssize_t __wrap__write_r( struct _reent *r, int fd, const void *buf, size_t len 
 
     if (fd != 1 && fd != 2 && (!log_file || !handle || handle->fileStruct != log_file))
         return __real__write_r( r, fd, buf, len );
-    /* FEX_TRACESYSCALLS lines ("fex: ...") reach the log only while the trace is switched on with R3
-     * (horizon_video.c): writing every syscall to the SD from the start made the game unplayable
-     * (boot 107). Off, the lines cost a call and a compare. */
+    /* dropped unless R3 turned the trace on, writing every syscall to the SD makes games unplayable */
     if (!horizon_trace_on && len >= 5 && !memcmp( buf, "fex: ", 5 )) return len;
     mutexLock( &log_write_lock );
     ret = __real__write_r( r, fd, buf, len );
@@ -2026,15 +1934,14 @@ _ssize_t __wrap__write_r( struct _reent *r, int fd, const void *buf, size_t len 
     return ret;
 }
 
-/* BSD sockets for the wineserver (it creates the Unix side of every Winsock socket). Before
- * the server starts: atexit runs in reverse, so the server stops before socketExit. Without
- * this socket() fails and ws2_32 reports WSAESOCKTNOSUPPORT (wintest, boot 24). */
+/* The wineserver creates the Unix side of every socket, without this ws2_32 gives WSAESOCKTNOSUPPORT.
+ * Call before the server starts: atexit is reversed, so the server stops before socketExit. */
 static void start_sockets( int remote )
 {
     SocketInitConfig config = *socketGetDefaultInitConfig();
     Result rc = 1;
 
-    if (remote)  /* the reads from the PC (horizon_remote.c) wait in calls of their own */
+    if (remote)  /* reads from the PC (horizon_remote.c) wait in calls of their own */
     {
         config.num_bsd_sessions += 3;
         if (R_FAILED( rc = socketInitialize( &config ) ))
@@ -2051,10 +1958,8 @@ int main( int argc, char *argv[] )
     char **wargv, *program;
     int i, n = 0, remote;
 
-    /* one open only: Horizon's FS refuses a second write handle on the same file (the first build
-     * freopen'ed it twice and lost all of stderr). fds 1 and 2 both point at it, for stdio and for
-     * Wine's write(2, ...) debug output. */
-    /* keep the previous run's log: a crash's log was lost to the next launch (boots 1219b/c) */
+    /* open once only: Horizon refuses a second write handle on the same file */
+    /* keep the previous run's log, it may have a crash */
     remove( "sdmc:/steamgrator/wine.prev.log" );
     rename( "sdmc:/steamgrator/wine.log", "sdmc:/steamgrator/wine.prev.log" );
     int log = open( "sdmc:/steamgrator/wine.log", O_WRONLY | O_CREAT | O_TRUNC, 0644 );
@@ -2082,10 +1987,10 @@ int main( int argc, char *argv[] )
     program = argc > 1 ? argv[1] : default_program();
     horizon_chain_init( argc > 0 ? argv[0] : NULL, program );
     remote = getenv( "SG_REMOTE" ) && getenv( "SG_REMOTE" )[0];
-    if (remote)  /* the game's files are on the PC: before anything looks at them */
+    if (remote)  /* game files are on the PC: before anything looks at them */
     {
         start_sockets( 1 );
-        if (horizon_identity_init() || horizon_remote_start() != 1) return 1;  /* back to the app */
+        if (horizon_identity_init() || horizon_remote_start() != 1) return 1;
         atexit( horizon_remote_shutdown );
     }
     make_reloc_sidecar( program );
@@ -2095,46 +2000,45 @@ int main( int argc, char *argv[] )
     start_profiler();
     start_heap_sampler();
     if (!remote) start_sockets( 0 );
-    /* no exec: argv[0] "wine" + WINELOADERNOEXEC skip check_command_line's reexec_loader */
+    /* no exec here: argv[0] "wine" + WINELOADERNOEXEC skip reexec_loader */
     setenv( "WINELOADERNOEXEC", "1", 1 );
     setenv( "WINEPREFIX", "/steamgrator/prefix", 0 );
     setenv( "HOME", "/steamgrator", 0 );
     setenv( "USER", "steamgrator", 0 );
-    /* one process: wineboot never runs (patch 0017), so system32 stays empty and the loader must
-     * take builtins from lib/wine, as Wine does while wineboot bootstraps a prefix */
+    /* wineboot would set these. Some games build the save path from LOCALAPPDATA.
+     * Same folders as create_profile_folders. */
+    setenv( "USERPROFILE", "C:\\users\\steamuser", 0 );
+    setenv( "HOMEDRIVE", "C:", 0 );
+    setenv( "HOMEPATH", "\\users\\steamuser", 0 );
+    setenv( "USERNAME", "steamuser", 0 );
+    setenv( "APPDATA", "C:\\users\\steamuser\\AppData\\Roaming", 0 );
+    setenv( "LOCALAPPDATA", "C:\\users\\steamuser\\AppData\\Local", 0 );
+    /* wineboot never runs, so system32 is empty: makes the loader take builtins from lib/wine */
     setenv( "WINEBOOTSTRAPMODE", "1", 1 );
-    /* bring-up: which DLLs load and how the process ends; a console run sets nothing else */
     setenv( "WINEDEBUG", "err+all,warn+module,+loaddll,+process", 0 );
-    /* FEX on Horizon (horizon/README.md, "FEX"): no fault-driven SMC tracking, guest
-     * accesses below 64 KiB become access violations without touching memory, cooperative suspend.
-     * Without these the default SMC mode relies on write faults, and a null read kills the process
-     * (wintest, boot 23). The ARM64EC frontend reads FEX_* from the environment. */
-    /* first the FEX options chosen in the app's Settings (horizon_accel.c; SMCChecks among them, so
-     * before the default below) and the memory lender's switch */
+    /* Horizon can't catch faults: FEX's default SMC mode relies on write faults, and a null read would kill the
+     * process. */
+    /* the app's FEX options first, SMCChecks among them, so they win over the default below */
     horizon_accel_startup();
     setenv( "FEX_SMCCHECKS", "wxfull", 0 );
     setenv( "FEX_GUESTNULLCHECKS", "1", 0 );
     setenv( "FEX_COOPERATIVESUSPEND", "1", 0 );
-    /* every x86 thread costs ~70 MiB of backed memory in FEX (lookup cache, rpmalloc spans), and DXVK
-     * starts one pipeline compiler per core (9 here): LeyLine's 479 MiB reservation found no gap
-     * (boot 74). Two compilers; env.txt can still set DXVK_CONFIG. */
+    /* each x86 thread costs ~70 MiB in FEX and DXVK starts one compiler per core */
     setenv( "DXVK_CONFIG", "dxvk.numCompilerThreads = 2", 0 );
-    /* OpenGL: win32u uses EGL only when asked (egl_init); WINE_USE_EGL=0 in env.txt turns GL off */
+    /* win32u uses EGL only when asked. WINE_USE_EGL=0 turns GL off */
     setenv( "WINE_USE_EGL", "1", 0 );
-    /* No DXVK shader cache by default (DXVK_SHADER_CACHE_PATH unset: "No path found for shader cache").
-     * With it (wine.nro EF5A8E1A-1AEECC40) Dark Souls III's "checking save data" took ~1 min instead of
-     * 2-3 s: the game's thread creating shaders read each one from the cache file on the SD (0024 waiting
-     * in fsdev_read), and in game the FPS was the same with or without it (8 fps, boots 1219z-1220b).
-     * env.txt can still set it. */
-    /* GStreamer (winegstreamer) warnings and errors in wine.log while the movies are being brought up;
-     * env.txt can override it */
+    /* DXVK is in system32 and syswow64 of the prefix. Without this wined3d would run instead. */
+    setenv( "WINEDLLOVERRIDES", "dxgi,d3d11,d3d10core,d3d9,d3d8=n", 0 );
+    setenv( "WINE_CPU_TOPOLOGY", "4", 0 );
+    /* without the cache every shader is converted again on each run. Z: is the SD card */
+    mkdir( "sdmc:/steamgrator/dxvk-cache", 0777 );
+    setenv( "DXVK_SHADER_CACHE_PATH", "Z:\\steamgrator\\dxvk-cache", 0 );
+    /* warnings and errors */
     setenv( "GST_DEBUG", "2", 0 );
-    /* the game's cover and a moving bar until it shows something. After the setenvs (the GPU driver reads the
-     * environment) and the arena and address checks above */
+    /* after the setenvs (the GPU driver reads the environment) and the arena checks above */
     horizon_video_splash_start();
 
-    /* unixlibs linked into this NRO: FEX, ws2_32, win32u (with the Horizon display driver),
-     * winevulkan, OunceVK as libvulkan.so.1, and opengl32 (no GL driver: wined3d imports it) */
+    /* opengl32 is here because wined3d imports it */
     if (hz_dl_register( "win32u.so", win32u_syms ) || hz_dl_register( "winevulkan.so", winevulkan_syms ) ||
         hz_dl_register( "libvulkan.so.1", libvulkan_syms ) || hz_dl_register( "opengl32.so", opengl32_syms ) ||
         hz_dl_register( "libEGL.so.1", libegl_syms ) ||
@@ -2159,14 +2063,13 @@ int main( int argc, char *argv[] )
         fprintf( stderr, "nro: hz_dl_register ws2_32 failed\n" );
         return 1;
     }
-    /* the same FEX unix side serves the 32-bit frontend (libwow64fex.dll, WoW64 processes) */
+    /* same unix side for the 32-bit frontend */
     if (hz_dl_register( "libarm64ecfex.so", fex_syms ) || hz_dl_register( "libwow64fex.so", fex_syms ))
     {
         fprintf( stderr, "nro: hz_dl_register failed\n" );
         return 1;
     }
-    /* st_dev/st_ino from the path (libnx leaves them 0), then the drive letters as libsysbase
-     * devices (no symlinks on exFAT); the drive devices copy the replaced sdmc device */
+    /* identity first: the drive devices copy the replaced sdmc device */
     if (!remote && horizon_identity_init())
     {
         fprintf( stderr, "nro: horizon_identity_init failed\n" );
@@ -2181,8 +2084,7 @@ int main( int argc, char *argv[] )
     seed_registry( getenv( "WINEPREFIX" ) );
     seed_vcruntime_files( getenv( "WINEPREFIX" ), "/steamgrator/wine/lib/wine" );
     seed_steam( getenv( "WINEPREFIX" ) );
-    /* the wineserver thread starts on ntdll's first server_connect, after setup_config_dir made the
-     * prefix (patch 0016): it loads the registry from the prefix as soon as it starts */
+    /* the wineserver thread starts on ntdll's first server_connect, once the prefix exists */
     fprintf( stderr, "nro: registered libarm64ecfex.so, libwow64fex.so and the C:/Z: devices\n" );
 
     if (!(wargv = calloc( argc + 2, sizeof(*wargv) ))) return 1;
@@ -2191,7 +2093,7 @@ int main( int argc, char *argv[] )
     else wargv[n++] = program;
     wargv[n] = NULL;
 
-    /* Steam starts a game in its own folder; Wine takes the initial directory from getcwd */
+    /* Steam starts a game in its own folder */
     if (wargv[1][0] == '/')
     {
         char dir[512], *slash;
@@ -2200,11 +2102,10 @@ int main( int argc, char *argv[] )
         {
             *slash = 0;
             if (chdir( dir )) fprintf( stderr, "nro: chdir %s failed: errno %d\n", dir, errno );
-            setenv( "PWD", dir, 1 );  /* the cwd moves to the prefix next: ntdll takes the initial directory from PWD */
+            setenv( "PWD", dir, 1 );  /* the cwd moves to the prefix next, ntdll takes the initial directory from PWD */
         }
     }
-    /* the console pad also as a HID device (ntdll unix/hidpad.c): input.hid_pad, or by default for a Unity game
-     * (UnityPlayer.dll next to the exe; its legacy input finds pads only that way: The Stanley Parable UD) */
+    /* also a HID device: input.hid_pad, on by default for Unity, whose legacy input finds pads only that way */
     if (!getenv( "WINE_HORIZON_HID_PAD" ))
     {
         struct stat st;
@@ -2215,6 +2116,6 @@ int main( int argc, char *argv[] )
     else fprintf( stderr, "nro: HID pad %s (input.hid_pad / env.txt)\n",
                   getenv( "WINE_HORIZON_HID_PAD" )[0] == '1' ? "on" : "off" );
     fprintf( stderr, "nro: __wine_main %s\n", wargv[1] );
-    __wine_main( n, wargv );  /* does not return: the main thread becomes the Windows main thread */
+    __wine_main( n, wargv );
     return 0;
 }

@@ -5,11 +5,11 @@ static volatile LONG64 counter;
 static volatile int stop, taken_which;
 static volatile uint64_t taken_x0;
 
-/* The target: spins and checks for a pending context at its "block boundary", as FEX would. */
+/* checks for a pending context at its "block boundary", like FEX */
 static void *spinner(void *arg)
 {
     (void)arg;
-    assert(hz_thread_attach() == 0 && hz_thread_attach() == 0); /* idempotent */
+    assert(hz_thread_attach() == 0 && hz_thread_attach() == 0);
     const volatile uint32_t *flag = hz_thread_pending_flag();
     assert(flag && *flag == 0);
     spin_tid = hz_thread_self();
@@ -62,7 +62,7 @@ int main(void)
     hz_thread_context req;
     memset(&req, 0, sizeof(req));
     req.regs[0] = 0xfeed;
-    req.pc = 0xbad; /* not in `which`: must not be applied */
+    req.pc = 0xbad; /* not in `which`, must not be applied */
     errno = 0;
     assert(hz_thread_set_context(tid, &req, 8) == -1 && errno == EINVAL);
     assert(hz_thread_set_context(tid, &req, HZ_CTX_INTEGER) == 0);
@@ -76,7 +76,6 @@ int main(void)
     assert(hz_thread_resume(tid) == 0); /* not suspended: 0, nothing happens */
     PASS("cooperative set context at a safe point");
 
-    /* timing, as the console test reports it */
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);

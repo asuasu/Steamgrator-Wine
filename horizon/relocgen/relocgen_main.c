@@ -1,8 +1,5 @@
-/* relocgen <exe> <out.sgreloc|outdir> [--force] [-v]
- *
- * Host test driver for the library. An existing directory as out gets <TimeDateStamp>-<SizeOfImage>.sgreloc
- * inside it, like relocgen.py. --force analyses an image that still has its .reloc as if it had none (to
- * compare with relocgen.py on exes that carry the linker's table). -v prints time and peak memory. */
+/* Usage: relocgen <exe> <out.sgreloc|outdir> [--force] [-v]
+ * --force ignores the .reloc the image still has, -v prints time and peak memory. */
 #include "relocgen.h"
 
 #include <stdio.h>

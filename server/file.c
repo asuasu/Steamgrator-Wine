@@ -815,7 +815,7 @@ void file_set_error(void)
 #endif
     default:
 #ifdef __horizon__
-        /* which request: the cause is not always an obvious call (bring-up diagnostics) */
+        /* say which request, the cause is not always obvious */
         fprintf( stderr, "wineserver: file_set_error() can't map errno %d (%s), request %d\n",
                  errno, strerror( errno ), current ? (int)current->req.request_header.req : -1 );
 #else

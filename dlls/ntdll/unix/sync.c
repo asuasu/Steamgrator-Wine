@@ -88,11 +88,7 @@ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 
 
 #ifdef __horizon__
-/* Horizon: libnx's clock_gettime is the boot time plus the system tick (cntpct_el0, 31.25 MHz, 32 ns
- * a tick) since boot, so in 100 ns units it is floor((8 * cntpct + K) / 25) for one constant K. The PE
- * side's RtlQueryPerformanceCounter computes the same from KUSER_SHARED_DATA.QpcBias (virtual.c) without
- * a syscall: Dark Souls III's main thread spent ~17% of its time in QueryPerformanceCounter's syscall
- * (__wine_syscall_dispatcher + monotonic_counter + clock_gettime, ~300 of 1770 samples per report). */
+/* 100 ns since boot is floor((8 * cntpct + K) / 25). The PE side does the same from QpcBias, without a syscall. */
 static LONGLONG horizon_qpc_k;
 
 static inline ULONGLONG horizon_cntpct(void)
@@ -109,7 +105,6 @@ LONGLONG horizon_qpc_bias(void)
         struct timespec ts;
         ULONGLONG t = horizon_cntpct();
         clock_gettime( CLOCK_MONOTONIC, &ts );
-        /* within one 100 ns unit of clock_gettime's value: the two reads are a few ns apart */
         horizon_qpc_k = 25 * (LONGLONG)(ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100) - 8 * (LONGLONG)t;
     }
     return horizon_qpc_k;
@@ -464,9 +459,8 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     else request = NTSYNC_IOC_WAIT_ALL;
 
 #ifdef __horizon__
-    /* Horizon: no signals, so no SIGUSR1 handler fetches system APCs (async I/O completions) or
-     * suspends. The server interrupts the wait instead (hz_ntsync_interrupt, server/thread.c
-     * queue_apc): do here what usr1_handler's server select does on Linux, then wait again. */
+    /* No signals here, so no SIGUSR1 handler fetches system APCs. The server interrupts the wait instead
+     * (hz_ntsync_interrupt): do what usr1_handler does, then wait again. */
     for (;;)
     {
         static LONG logged;
@@ -474,7 +468,7 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
         if (ret >= 0 || errno != EINTR) break;
         if (!InterlockedExchange( &logged, 1 ))
             fprintf( stderr, "ntsync: interrupted for system APCs (first time): fetching them from the server\n" );
-        /* also a suspend: the server interrupts the wait for it too (stop_thread) */
+        /* the server interrupts the wait for suspends too */
         horizon_suspend_in_syscall( FALSE );
     }
 #else
@@ -2379,21 +2373,20 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
 
 
 #ifdef __horizon__
-extern int horizon_chain_pending(void);  /* horizon_chain.c */
+extern int horizon_chain_pending(void);
 extern int horizon_chain_due(void);
 extern unsigned int horizon_chain_wait_ms( const long long *timeout );
 extern BOOL horizon_chain_is_handle( HANDLE handle );  /* process.c */
 
-/* as ExitProcess does, without the DLLs' detach */
+/* like ExitProcess, without the DLL detach */
 static void horizon_chain_end(void)
 {
     NtTerminateProcess( 0, 0 );
     NtTerminateProcess( GetCurrentProcess(), 0 );
 }
 
-/* The program started another one, which only runs once this one ends (horizon_chain.c). One that waits for the
- * other's end would wait for ever (Unreal's launcher): its wait is cut short, and then the program ends. Returns
- * whether the wait was cut short: *timeout is then the new one, and STATUS_TIMEOUT means the end. */
+/* The next program only runs once this one ends, so waiting for its end would hang: cut the wait short.
+ * TRUE if cut: *timeout is the new one and STATUS_TIMEOUT means the end. */
 static BOOL horizon_chain_cut_wait( DWORD count, const HANDLE *handles, const LARGE_INTEGER **timeout,
                                     LARGE_INTEGER *cut )
 {
@@ -2531,7 +2524,7 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 NTSTATUS WINAPI NtYieldExecution(void)
 {
 #ifdef __horizon__
-    /* FEX leaving simulation with the suspend doorbell rung comes here (ExitFunctionCooperativeSuspend) */
+    /* FEX comes here when it leaves simulation with the suspend doorbell rung */
     horizon_suspend_in_syscall( TRUE );
 #endif
 #ifdef HAVE_SCHED_YIELD

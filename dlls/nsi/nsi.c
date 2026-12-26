@@ -33,9 +33,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
 static HANDLE nsi_device = INVALID_HANDLE_VALUE;
 static HANDLE nsi_device_async = INVALID_HANDLE_VALUE;
 
-/* Without the \\.\Nsi device (Horizon: one process, so no winedevice.exe to load nsiproxy.sys), call
- * nsiproxy.sys's unixlib from here, emulating the driver's three table ioctls (nsiproxy.sys/device.c)
- * on the same buffers. A 32-bit nsi.dll gets the unixlib's wow64 table. */
+/* Horizon has no winedevice.exe to load nsiproxy.sys, so call its unixlib from here
+ * and emulate the driver's table ioctls. */
 #define NSI_STATUS_SUCCESS           ((NTSTATUS)0x00000000)
 #define NSI_STATUS_BUFFER_OVERFLOW   ((NTSTATUS)0x80000005)
 #define NSI_STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
@@ -62,7 +61,7 @@ static BOOL WINAPI init_nsiproxy_unixlib( INIT_ONCE *once, void *param, void **c
     return TRUE;
 }
 
-/* fails (and is tried again next time) when the unixlib cannot be loaded either */
+/* tried again next time if it fails */
 static BOOL load_nsiproxy_unixlib( void )
 {
     return InitOnceExecuteOnce( &nsiproxy_once, init_nsiproxy_unixlib, NULL, NULL );
@@ -151,8 +150,7 @@ static NTSTATUS nsiproxy_direct( DWORD code, void *in_buf, DWORD in_len, void *o
     return NSI_STATUS_NOT_SUPPORTED;
 }
 
-/* DeviceIoControl on the device, or the unixlib when there is none (device is INVALID_HANDLE_VALUE
- * only after load_nsiproxy_unixlib succeeded); same results, same last error */
+/* device is INVALID_HANDLE_VALUE only after load_nsiproxy_unixlib succeeded */
 static BOOL nsi_ioctl( HANDLE device, DWORD code, void *in_buf, DWORD in_len, void *out_buf, DWORD out_len,
                        DWORD *received )
 {

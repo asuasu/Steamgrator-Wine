@@ -80,13 +80,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(dnsapi);
 #define FALLBACK_TTL    60       /* answers built from getaddrinfo carry no TTL */
 #define MAX_FALLBACK_ADDRS 16
 
-/* servers set by DnsQuery's pServers (resolv_set_serverlist); libresolv keeps them in _res for the
- * rest of the process, and so do we */
+/* set by DnsQuery's pServers; kept for the rest of the process, as libresolv does */
 static pthread_mutex_t override_lock = PTHREAD_MUTEX_INITIALIZER;
-static UINT override_servers[MAX_SERVERS]; /* override_lock, network byte order */
-static UINT override_count;                /* override_lock */
+static UINT override_servers[MAX_SERVERS]; /* needs override_lock, network byte order */
+static UINT override_count;                /* needs override_lock */
 
-/* the servers a query goes to: the override, else nifm's; network byte order */
+/* the override, else nifm's; network byte order */
 static UINT get_servers( UINT *servers )
 {
     struct horizon_net_info info;
@@ -111,7 +110,7 @@ static UINT get_servers( UINT *servers )
 static NTSTATUS resolv_get_searchlist( void *args )
 {
     const struct get_searchlist_params *params = args;
-    DWORD needed = sizeof(WCHAR); /* only the null terminator */
+    DWORD needed = sizeof(WCHAR);
 
     if (!params || !params->len) return ERROR_INVALID_PARAMETER;
     if (!params->list || *params->len < needed)
@@ -124,7 +123,7 @@ static NTSTATUS resolv_get_searchlist( void *args )
     return ERROR_SUCCESS;
 }
 
-/* libresolv.c's resolv_get_serverlist, over our list (IPv4 only: nifm has no IPv6 servers) */
+/* IPv4 only: nifm has no IPv6 servers */
 static NTSTATUS resolv_get_serverlist( void *args )
 {
     const struct get_serverlist_params *params = args;
@@ -186,8 +185,6 @@ static NTSTATUS resolv_set_serverlist( void *args )
     return ERROR_SUCCESS;
 }
 
-/* ---- the DNS message ---------------------------------------------------------------------------- */
-
 static WORD get_word( const BYTE *p )
 {
     return (p[0] << 8) | p[1];
@@ -199,7 +196,6 @@ static void put_word( BYTE *p, WORD w )
     p[1] = w & 0xff;
 }
 
-/* the types dnsapi.dll's record.c extracts without trusting anything but what is checked below */
 static BOOL type_supported( WORD type )
 {
     switch (type)
@@ -218,7 +214,6 @@ static BOOL type_supported( WORD type )
     return FALSE;
 }
 
-/* name in dotted form -> wire form; FALSE when it is not a valid DNS name */
 static BOOL encode_name( const char *name, BYTE *out, UINT *out_len )
 {
     UINT pos = 0, len = 0, label;
@@ -248,8 +243,7 @@ static BOOL encode_name( const char *name, BYTE *out, UINT *out_len )
     return TRUE;
 }
 
-/* A name at *pos: every label inside the message, at most 255 bytes, compression pointers only to
- * earlier offsets (so no loops). *pos moves past the name's in-place bytes. */
+/* compression pointers may only go to earlier offsets, so no loops */
 static BOOL check_name( const BYTE *msg, UINT len, UINT *pos )
 {
     UINT p = *pos, total = 0, jumps = 0;
@@ -290,7 +284,7 @@ static BOOL check_name( const BYTE *msg, UINT len, UINT *pos )
     }
 }
 
-/* a name inside rdata [start, end) whose in-place part must stay inside the record */
+/* the in-place part must stay inside the record */
 static BOOL check_rdata_name( const BYTE *msg, UINT len, UINT *pos, UINT end )
 {
     return check_name( msg, len, pos ) && *pos <= end;
@@ -342,16 +336,14 @@ static BOOL check_rdata( const BYTE *msg, UINT len, WORD type, UINT start, UINT 
         }
         return TRUE;
     case DNS_TYPE_SIG:
-        /* record.c copies the signature from after the signer's name to the record's end without
-         * checking that the name ended inside the record: refuse it */
+        /* record.c copies the signature without checking that the signer's name ended inside the record */
         return FALSE;
     default:
-        /* dnsapi.dll does not parse it (DNS_ERROR_RCODE_NOT_IMPLEMENTED) or only copies rdlen bytes */
+        /* dnsapi.dll doesn't parse it, or only copies rdlen bytes */
         return TRUE;
     }
 }
 
-/* the whole message: header, question, every record of every section */
 static BOOL check_message( const BYTE *msg, UINT len )
 {
     UINT counts[4], pos = 12, i, n;
@@ -379,10 +371,9 @@ static BOOL check_message( const BYTE *msg, UINT len )
             pos += rdlen;
         }
     }
-    return pos == len;  /* record.c wants no trailing bytes */
+    return pos == len;
 }
 
-/* the answer is to our question: same id, a response, the same name (case-insensitively), type, class */
 static BOOL matches_query( const BYTE *ans, UINT ans_len, const BYTE *query, UINT query_len )
 {
     UINT qname_len = query_len - 12 - 4, i;
@@ -401,8 +392,6 @@ static BOOL matches_query( const BYTE *ans, UINT ans_len, const BYTE *query, UIN
     }
     return TRUE;
 }
-
-/* ---- transport ----------------------------------------------------------------------------------- */
 
 static ULONGLONG now_ms( void )
 {
@@ -524,7 +513,7 @@ static int recv_all( int fd, BYTE *buf, UINT len, ULONGLONG deadline )
     return 1;
 }
 
-/* One UDP exchange; the answer (malloc'd) on success. */
+/* returns the malloc'd answer */
 static BYTE *query_udp( UINT server, const BYTE *query, UINT query_len, UINT *ans_len )
 {
     ULONGLONG deadline = now_ms() + UDP_TIMEOUT_MS;
@@ -556,7 +545,7 @@ fail:
     return NULL;
 }
 
-/* One TCP exchange (RFC 1035 4.2.2: two length bytes, then the message). */
+/* RFC 1035 4.2.2: two length bytes, then the message */
 static BYTE *query_tcp( UINT server, const BYTE *query, UINT query_len, UINT *ans_len )
 {
     ULONGLONG deadline = now_ms() + TCP_TIMEOUT_MS;
@@ -588,9 +577,7 @@ fail:
     return NULL;
 }
 
-/* ---- the query ------------------------------------------------------------------------------------ */
-
-/* getaddrinfo's answer as a DNS response to `query`: the question, then one record per address */
+/* getaddrinfo's answer rebuilt as a DNS response */
 static DNS_STATUS query_getaddrinfo( const char *name, WORD type, const BYTE *query, UINT query_len,
                                      BYTE *buf, DWORD *len )
 {
@@ -601,7 +588,7 @@ static DNS_STATUS query_getaddrinfo( const char *name, WORD type, const BYTE *qu
 
     memset( &hints, 0, sizeof(hints) );
     hints.ai_family = (type == DNS_TYPE_A) ? AF_INET : AF_INET6;
-    hints.ai_socktype = SOCK_STREAM;  /* one entry per address */
+    hints.ai_socktype = SOCK_STREAM;
     if ((err = getaddrinfo( name, NULL, &hints, &res )))
     {
         TRACE( "getaddrinfo %s: %d\n", debugstr_a(name), err );
@@ -634,7 +621,7 @@ static DNS_STATUS query_getaddrinfo( const char *name, WORD type, const BYTE *qu
         memcpy( addrs[count++], src, rdlen );
     }
     freeaddrinfo( res );
-    /* no address: libresolv's NO_DATA, which libresolv.c maps to a name error */
+    /* libresolv.c maps NO_DATA to a name error */
     if (!count) return DNS_ERROR_RCODE_NAME_ERROR;
 
     if (query_len + count * (12 + rdlen) > *len) return DNS_ERROR_BAD_PACKET;
@@ -647,7 +634,7 @@ static DNS_STATUS query_getaddrinfo( const char *name, WORD type, const BYTE *qu
     pos = query_len;
     for (i = 0; i < count; i++)
     {
-        put_word( buf + pos, 0xc00c );   /* the question's name */
+        put_word( buf + pos, 0xc00c );
         put_word( buf + pos + 2, type );
         put_word( buf + pos + 4, 1 );    /* IN */
         put_word( buf + pos + 6, 0 );
@@ -708,8 +695,7 @@ static NTSTATUS resolv_query( void *args )
             }
             if (!ans) continue;
 
-            /* res_query's handling: errors in the header become h_errno, mapped as libresolv.c does;
-             * SERVFAIL/NOTIMP/REFUSED/FORMERR move on to the next server, as res_send does */
+            /* errors map as in libresolv.c; SERVFAIL/NOTIMP/REFUSED/FORMERR try the next server, as res_send does */
             rcode = ans[3] & 0x0f;
             switch (rcode)
             {
@@ -743,12 +729,12 @@ static NTSTATUS resolv_query( void *args )
             free( ans );
             responded = TRUE;
         }
-        /* another round only when nobody answered at all (lost datagrams) */
+        /* another round only when nobody answered (lost datagrams) */
         if (responded) break;
     }
     if (answered) return ret;
 
-    /* no server answered (none configured, unreachable, timeouts): addresses as Winsock gets them */
+    /* no server answered: get addresses the way Winsock does */
     if (params->type == DNS_TYPE_A || params->type == DNS_TYPE_AAAA)
     {
         TRACE( "no DNS answer for %s, using getaddrinfo\n", debugstr_a(params->name) );
@@ -768,7 +754,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
 
-/* WoW64 thunks: libresolv.c's */
+/* WoW64 thunks, as in libresolv.c */
 
 typedef ULONG PTR32;
 

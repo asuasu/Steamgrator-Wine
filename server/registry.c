@@ -2215,8 +2215,8 @@ static int save_branch( struct key *key, const char *filename )
     {
         /* if successfully written, rename to final name */
 #ifdef __horizon__
-        /* Horizon's FS refuses to rename over an existing file: move the old one aside first and
-         * put it back if the rename fails, so a failed save never loses the registry file */
+        /* Horizon can't rename over an existing file: move the old one aside and put it back
+         * if the rename fails, so a failed save never loses the registry. */
         if (ret)
         {
             char bak[64];
@@ -2228,8 +2228,8 @@ static int save_branch( struct key *key, const char *filename )
         }
 #else
 #ifdef __horizon__
-        /* Horizon's FS refuses to rename over an existing file: move the old one aside first and
-         * put it back if the rename fails, so a failed save never loses the registry file */
+        /* Horizon can't rename over an existing file: move the old one aside and put it back
+         * if the rename fails, so a failed save never loses the registry. */
         if (ret)
         {
             char bak[64];

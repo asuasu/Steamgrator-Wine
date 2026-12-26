@@ -383,8 +383,8 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
 #if defined(__aarch64__) || defined(__arm64ec__)
-    /* Wine on Horizon (QpcBypassEnabled 0x81, set by the unix side's virtual.c): the counter from
-     * cntpct_el0 with the formula of the unix side's monotonic_counter (sync.c), no syscall */
+    /* Horizon (QpcBypassEnabled 0x81): read cntpct_el0 without a syscall.
+     * Keep the formula equal to monotonic_counter in unix/sync.c. */
     if (user_shared_data->QpcBypassEnabled == 0x81)
     {
         ULONGLONG t;

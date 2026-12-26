@@ -1,5 +1,4 @@
-/* The lazy region (hz_mmap_lazy): memory only for accessible pages. On the host a reservation with a
- * commit budget stands in for the alias region and the Horizon pool (HZ_LAZY=1, HZ_LAZY_MB=8). */
+/* a reservation with a commit budget stands in for the Horizon pool (HZ_LAZY=1, HZ_LAZY_MB=8) */
 #include "test.h"
 
 #define PG HZ_PAGE_SIZE
@@ -8,7 +7,7 @@
 #define FIX (ANON | HZ_MAP_FIXED)
 #define RW (HZ_PROT_READ | HZ_PROT_WRITE)
 
-/* The page has memory (a lent page is decommitted). Asks the OS: never reads the page. */
+/* asks the OS, never reads the page */
 static int page_committed(const void *p)
 {
     MEMORY_BASIC_INFORMATION mbi;
@@ -17,11 +16,10 @@ static int page_committed(const void *p)
 
 int main(void)
 {
-    /* lending: no scanner thread (deterministic: hz_lend_scan runs its pass by hand), no age rule
-     * (the blocks are committed just before they are lent) */
+    /* no scanner thread and no age rule, to be deterministic */
     _putenv("HZ_LEND_SCAN_S=0");
     _putenv("HZ_LEND_MIN_AGE=0");
-    _putenv("HZ_LEND_RESUME_MB=0"); /* the 8 MB budget: any free resumes lending (the dry test sets its own) */
+    _putenv("HZ_LEND_RESUME_MB=0"); /* with an 8 MB budget any free must resume lending */
     _putenv("HZ_LAZY=1");
     _putenv("HZ_LAZY_MB=8");
     assert(hz_mmap_init_at(0, 64u << 20) == 0);
@@ -33,13 +31,12 @@ int main(void)
     assert(hz_mmap_lazy_free() == 8 * MB);
     PASS("lazy region next to the arena, full budget");
 
-    /* a reservation (PROT_NONE) far bigger than the budget costs nothing */
+    /* a reservation far over the budget costs nothing */
     char *r = (char *)lb;
     assert(hz_mmap(r, 512 * MB, HZ_PROT_NONE, FIX, -1, 0) == r);
     assert(hz_mmap_lazy_free() == 8 * MB);
     PASS("PROT_NONE reservation costs nothing");
 
-    /* committing pieces takes memory, zeroed */
     assert(hz_mprotect(r, 2 * MB, RW) == 0);
     assert(r[0] == 0 && r[2 * MB - 1] == 0);
     memset(r, 0xab, 2 * MB);
@@ -48,7 +45,7 @@ int main(void)
     assert(hz_mmap_lazy_free() == 2 * MB);
     PASS("commit takes memory");
 
-    /* past the budget: ENOMEM, nothing changes */
+    /* past the budget, nothing may change */
     errno = 0;
     assert(hz_mprotect(r + 200 * MB, 4 * MB, RW) == -1 && errno == ENOMEM);
     assert(hz_mmap_lazy_free() == 2 * MB);
@@ -61,7 +58,7 @@ int main(void)
     assert(hz_mmap_lazy_free() == 2 * MB);
     PASS("protection changes keep the memory");
 
-    /* decommit (MAP_FIXED PROT_NONE, as Wine's decommit) gives it back; recommit is zeroed */
+    /* this is how Wine decommits, recommit is zeroed */
     assert(hz_mmap(r + 100 * MB, 4 * MB, HZ_PROT_NONE, FIX, -1, 0) == r + 100 * MB);
     assert(hz_mmap_lazy_free() == 6 * MB);
     assert(hz_mprotect(r + 64 * 1024, 64 * 1024, HZ_PROT_NONE) == 0);
@@ -71,7 +68,6 @@ int main(void)
     assert(hz_mmap_lazy_free() == 6 * MB);
     PASS("decommit gives memory back, a hole recommits zeroed");
 
-    /* munmap gives it back too; the region is not a fixed region */
     assert(hz_munmap(r, 512 * MB) == 0);
     assert(hz_mmap_lazy_free() == 8 * MB);
     errno = 0;
@@ -84,7 +80,7 @@ int main(void)
     assert(h != HZ_MAP_FAILED && (char *)ab <= h && h < (char *)ab + as);
     PASS("anonymous mmap without an address uses the arena");
 
-    /* hz_lazy_alloc: the tail past what hz_mmap_lazy reports, same budget, aligned, zeroed */
+    /* same budget as the rest */
     size_t before = hz_mmap_lazy_free();
     char *g = hz_lazy_alloc(2 * MB + 1, MB);
     assert(g && hz_lazy_owns(g) && !hz_lazy_owns(r) && g >= (char *)lb + ls);
@@ -103,8 +99,7 @@ int main(void)
     hz_lazy_release(g);
     PASS("hz_lazy_alloc blocks share the budget and come back zeroed");
 
-    /* out of pool: the never-written top of a big block is lent to the commit that would fail.
-     * (main: no scanner thread, age 0) */
+    /* out of pool: borrow from the never-written part of a big block */
     _putenv("HZ_LEND_MIN_MB=1");
     size_t base_free = hz_mmap_lazy_free();
     char *big = r + 600 * MB, *other = r + 700 * MB;
@@ -115,8 +110,8 @@ int main(void)
     assert(hz_mmap(other, 4 * MB, RW, FIX, -1, 0) == other); /* only 2 MB left: lends from big */
     assert(other[0] == 0 && other[4 * MB - 1] == 0);
     memset(other, 0x22, 4 * MB);
-    assert((unsigned char)big[MB - 1] == 0x11 && big[MB] == 0); /* written part and the gap keep memory */
-    size_t run = 5 * MB / PG - 1, lent = (run - 2 * (run / 4)) * PG; /* the middle half of the null run (short run: gaps of a quarter) */
+    assert((unsigned char)big[MB - 1] == 0x11 && big[MB] == 0); /* written part and gap keep their memory */
+    size_t run = 5 * MB / PG - 1, lent = (run - 2 * (run / 4)) * PG; /* short run, so the gaps are a quarter */
     assert((unsigned char)big[6 * MB - 1] == 0x33);
     assert(hz_mmap_lazy_free() == base_free - 6 * MB + lent - 4 * MB);
     assert(hz_lent_bytes() == lent);
@@ -132,7 +127,7 @@ int main(void)
     assert(hz_munmap(big, 6 * MB) == 0 && hz_mmap_lazy_free() == base_free);
     PASS("lent memory comes back with the block; HZ_LEND_MIN_MB=0 turns lending off");
 
-    /* the runtime switch (the in-game menu): off stops new loans and keeps what is lent; on lends again */
+    /* off only stops new loans */
     {
         char *third = r + 720 * MB;
         assert(!hz_lend_enabled()); /* HZ_LEND_MIN_MB=0 wins over the switch */
@@ -146,8 +141,8 @@ int main(void)
         assert(!hz_lend_enabled());
         assert(hz_lent_bytes() == lent); /* what is lent stays lent */
         errno = 0;
-        assert(hz_mprotect(third, 2 * MB, RW) == -1 && errno == ENOMEM); /* pool short, switched off: no loan */
-        hz_lend_scan(); /* a pass by hand still runs (tests); the scanner thread skips its passes while off */
+        assert(hz_mprotect(third, 2 * MB, RW) == -1 && errno == ENOMEM); /* no loan while off */
+        hz_lend_scan(); /* a manual pass still runs, only the scanner thread skips */
         errno = 0;
         assert(hz_mprotect(third, 2 * MB, RW) == -1 && errno == ENOMEM && hz_lent_bytes() == lent);
         assert((unsigned char)big[MB - 1] == 0x11 && (unsigned char)big[6 * MB - 1] == 0x33);
@@ -173,7 +168,7 @@ int main(void)
     assert(hz_munmap(big, 6 * MB) == 0 && hz_mmap_lazy_free() == base_free);
     PASS("null holes shorter than a run are not lent");
 
-    /* the scanner's candidates: same window as the full scan, the pages read in full at lend time */
+    /* same window as the full scan */
     assert(hz_mmap(big, 6 * MB, RW, FIX, -1, 0) == big);
     memset(big, 0x11, MB);
     big[6 * MB - 1] = 0x33;
@@ -184,23 +179,22 @@ int main(void)
     assert(hz_lent_bytes() == 0 && hz_mmap_lazy_free() == base_free);
     PASS("lending from the scanner's candidates");
 
-    /* a page written after the scan: the candidate is dropped, the written byte keeps its memory */
+    /* written after the scan: the candidate is dropped */
     assert(hz_mmap(big, 6 * MB, RW, FIX, -1, 0) == big);
     memset(big, 0x11, MB);
     big[6 * MB - 1] = 0x33;
     hz_lend_scan();
     big[4 * MB + MB / 2] = 0x44; /* inside the candidate window (2.25-4.75 MB) */
-    /* the full scan lends the middle of the 3.5 MB run below it (1.75 MB): ask for 3 MB, 1 MB short */
+    /* the full scan can lend 1.75 MB below it, so ask for 3 MB, 1 MB short */
     assert(hz_mmap(other, 3 * MB, RW, FIX, -1, 0) == other);
     assert(big[4 * MB + MB / 2] == 0x44 && hz_lent_bytes() > 0 && hz_lent_bytes() < lent);
     assert(hz_munmap(big, 6 * MB) == 0 && hz_munmap(other, 3 * MB) == 0 && hz_lent_bytes() == 0);
     PASS("a page written after the scan is not lent");
 
-    /* boot 1219t: a lend that finds nothing stops lending (no more scans) until HZ_LEND_RESUME_MB are
-     * freed (boot 1219u: 128 KB frees brought the scans back) */
+    /* a lend that finds nothing stops lending until HZ_LEND_RESUME_MB are freed */
     {
         char *small1 = r + 800 * MB, *small2 = r + 810 * MB;
-        size_t blen = base_free - 2 * MB; /* big, then two 1 MB blocks: the pool is empty */
+        size_t blen = base_free - 2 * MB; /* the pool is empty after these */
         _putenv("HZ_LEND_RESUME_MB=2");
         assert(blen >= 5 * MB);
         assert(hz_mmap(big, blen, RW, FIX, -1, 0) == big);
@@ -223,22 +217,20 @@ int main(void)
         PASS("nothing to lend: no scans until HZ_LEND_RESUME_MB are freed");
     }
 
-    /* young pages: neither the scanner nor the aged full scan take them; the last resort does */
+    /* only the last resort takes young pages */
     _putenv("HZ_LEND_MIN_AGE=3600");
     assert(hz_mmap(big, 6 * MB, RW, FIX, -1, 0) == big);
     memset(big, 0x11, MB);
     big[6 * MB - 1] = 0x33;
     hz_lend_scan();
     assert(hz_mmap(other, 4 * MB, RW, FIX, -1, 0) == other);
-    assert(hz_lent_bytes() == lent); /* the logged young fallback, same window */
+    assert(hz_lent_bytes() == lent); /* the young fallback, same window */
     assert(hz_munmap(big, 6 * MB) == 0 && hz_munmap(other, 4 * MB) == 0 && hz_lent_bytes() == 0);
     _putenv("HZ_LEND_MIN_AGE=0");
     PASS("young pages are lent only as the last resort");
 
-    /* the lend position (start | middle | end) inside the window [lo + gap, hi - gap) of the null run,
-     * both paths, two loans each: the second grows the span the first began. The null run of big is
-     * pages 256-1535 (5 MB - a page), gaps of a quarter (319): the window is pages 575-1216. Loans of
-     * 1 MB (256 pages): HZ_LEND_CHUNK_KB keeps them at what the commit asks. */
+    /* null run = pages 256-1535, gaps of 319, so the window is 575-1216
+     * the second loan grows the span of the first */
     _putenv("HZ_LEND_CHUNK_KB=64");
     {
         static const struct { int pos; size_t lo1, hi1, lo2, hi2; } want[] = {
@@ -254,7 +246,7 @@ int main(void)
                 assert(hz_mmap(big, 6 * MB, RW, FIX, -1, 0) == big);
                 memset(big, 0x11, MB);
                 big[6 * MB - PG] = big[6 * MB - 1] = 0x33; /* the scanner's sample sees the first byte */
-                size_t fill = hz_mmap_lazy_free() - MB / 2; /* half a MB left: each 1 MB commit lends 1 MB */
+                size_t fill = hz_mmap_lazy_free() - MB / 2; /* half a MB left, so each 1 MB commit lends 1 MB */
                 assert(hz_mmap(filler, fill, RW, FIX, -1, 0) == filler);
                 memset(filler, 0x55, fill); /* written: nothing to lend there */
                 if (scan) hz_lend_scan();
@@ -272,7 +264,7 @@ int main(void)
                 assert(hz_munmap(filler, fill) == 0);
                 assert(hz_lent_bytes() == 0 && hz_mmap_lazy_free() == base_free);
             }
-        /* HZ_LEND_POS wins over the setting; a value it does not know is ignored */
+        /* unknown values are ignored */
         _putenv("HZ_LEND_POS=end");
         hz_lend_set_position(HZ_LEND_POS_START);
         assert(hz_lend_position() == HZ_LEND_POS_END);

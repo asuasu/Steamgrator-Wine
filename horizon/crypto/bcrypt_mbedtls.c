@@ -1,25 +1,6 @@
-/*
- * bcrypt unix side for Horizon (Switch 2), backed by mbedTLS 2.28 instead of GnuTLS (+ GMP/gcrypt).
- *
- * Same unix call table and WoW64 table as wine/src/dlls/bcrypt/gnutls.c, with the same blob formats and
- * return conventions, so bcrypt's PE side is unchanged. Hashes, HMAC, PBKDF2 and the RNG are on the PE
- * side (libtomcrypt / ntdll); only ciphers and public-key operations come here.
- *
- *   symmetric:  AES-ECB/CBC/CFB8/GCM (128/192/256), 3DES-ECB/CBC (2- and 3-key). CCM, RC4: NOT_SUPPORTED.
- *   RSA:        generate (<= 8192 bits), import/export (public, private, full private), PKCS#1 v1.5
- *               (raw and DigestInfo) / PSS sign+verify, PKCS#1 v1.5 / OAEP / raw encrypt+decrypt.
- *   ECDSA/ECDH: P-256, P-384, P-521: generate, import/export, sign/verify (r||s), ECDH shared secret.
- *   DH:         generate (RFC 7919 groups for 2048..8192 bits, a fresh safe prime below 2048), import/export
- *               (key blobs and BCRYPT_DH_PARAMETERS), secret agreement.
- *   DSA:        STATUS_NOT_SUPPORTED.
- *
- * Backend state lives on the heap, its pointer in key->private[0] (the WoW64 thunks copy private[] back).
- * mbedTLS is built without MBEDTLS_THREADING_C: one lock serializes the public-key operations (RSA
- * blinding and the ECP precomputation tables mutate the key's context), and the DRBG has its own.
- *
- * Horizon cannot catch memory faults: every blob length is checked here before it is read, even where
- * the PE side checked it already, and every write is checked against the caller's length.
- */
+/* bcrypt unix side for Horizon, on mbedTLS 2.28 instead of GnuTLS. Same call tables and blob formats as gnutls.c.
+ * No CCM, RC4 or DSA. mbedTLS has no MBEDTLS_THREADING_C, so one lock serializes the public-key operations.
+ * Horizon can't catch memory faults: check every blob length here, even if the PE side already did. */
 
 #if 0
 #pragma makedep unix
@@ -68,8 +49,6 @@ static pthread_mutex_t asym_lock = PTHREAD_MUTEX_INITIALIZER;
 static NTSTATUS process_attach( void *args ) { return STATUS_SUCCESS; }
 static NTSTATUS process_detach( void *args ) { return STATUS_SUCCESS; }
 
-/* ================================ symmetric ===================================================== */
-
 enum sym_kind { SYM_AES_ECB, SYM_AES_CBC, SYM_AES_CFB8, SYM_AES_GCM, SYM_3DES_ECB, SYM_3DES_CBC };
 
 struct sym_state
@@ -80,8 +59,7 @@ struct sym_state
     mbedtls_aes_context aes_enc, aes_dec;
     mbedtls_des3_context des3_enc, des3_dec;
     mbedtls_gcm_context gcm;
-    /* GCM: mbedTLS 2.28 wants the direction and the AAD at gcm_starts, bcrypt gives the AAD before the
-     * data and the direction with it: keep the AAD until the first encrypt/decrypt */
+    /* mbedTLS 2.28 wants the AAD and direction at gcm_starts, so keep the AAD until the first encrypt/decrypt */
     unsigned char *aad;
     size_t aad_len;
     int gcm_started, gcm_done, gcm_tail;
@@ -165,7 +143,7 @@ static NTSTATUS sym_init( struct key *key, struct sym_state **ret )
 
     if (st->kind == SYM_AES_CBC || st->kind == SYM_AES_CFB8 || st->kind == SYM_3DES_CBC)
     {
-        /* no IV: zeros, as GnuTLS does; a longer one: its first block */
+        /* no IV: zeros, as GnuTLS does. A longer one: its first block. */
         if (key->u.s.vector)
         {
             if (key->u.s.vector_len < st->block) goto fail;
@@ -325,8 +303,6 @@ static NTSTATUS key_symmetric_destroy( void *args )
     return STATUS_SUCCESS;
 }
 
-/* ================================ asymmetric ==================================================== */
-
 enum asym_kind { ASYM_NONE, ASYM_RSA, ASYM_EC };
 
 struct asym_state
@@ -335,7 +311,7 @@ struct asym_state
     BOOL has_priv;
     mbedtls_rsa_context rsa;
     mbedtls_ecp_keypair ec;   /* grp, d (has_priv), Q */
-    /* DH: the same layout as gnutls.c: BCRYPT_DH_KEY_BLOB + p, g, y (bitlen/8 each) and x (bitlen/8) */
+    /* same layout as gnutls.c: BCRYPT_DH_KEY_BLOB + p, g, y and x (bitlen/8 each) */
     UCHAR *dh_pub;
     UCHAR *dh_priv;
 };
@@ -365,7 +341,7 @@ static struct asym_state *asym_state_alloc( void )
     return st;
 }
 
-/* the key's state, created empty if it has none */
+/* created empty if the key has none */
 static struct asym_state *asym_get( struct key *key )
 {
     struct asym_state *st = asym_state( key );
@@ -374,14 +350,14 @@ static struct asym_state *asym_get( struct key *key )
     return st;
 }
 
-/* replaces the key's RSA/EC material with st's; st is consumed */
+/* st is consumed */
 static void asym_install( struct key *key, struct asym_state *st )
 {
     struct asym_state *old = asym_state( key );
 
     if (old)
     {
-        /* keep the DH blobs, which live in the same state */
+        /* the DH blobs live in the same state */
         st->dh_pub = old->dh_pub;
         st->dh_priv = old->dh_priv;
         old->dh_pub = old->dh_priv = NULL;
@@ -407,7 +383,7 @@ static BOOL is_ecdh( enum alg_id id )
     return id == ALG_ID_ECDH || id == ALG_ID_ECDH_P256 || id == ALG_ID_ECDH_P384 || id == ALG_ID_ECDH_P521;
 }
 
-/* curve of an ECC key: from the algorithm, or its curve_id for the generic ECDH/ECDSA algorithms */
+/* the generic ECDH/ECDSA algorithms carry it in curve_id */
 static BOOL ecc_curve( const struct key *key, mbedtls_ecp_group_id *grp, ULONG *size )
 {
     enum ecc_curve_id curve;
@@ -460,13 +436,11 @@ static unsigned int md_size( mbedtls_md_type_t md )
     return info ? mbedtls_md_get_size( info ) : 0;
 }
 
-/* big-endian, left-padded with zeros to exactly len bytes */
+/* big-endian, zero-padded to exactly len bytes */
 static BOOL write_mpi( const mbedtls_mpi *X, UCHAR *dst, size_t len )
 {
     return !mbedtls_mpi_write_binary( X, dst, len );
 }
-
-/* ---- DH ------------------------------------------------------------------------------------------ */
 
 static ULONG dh_pubkey_len( const struct key *key )
 {
@@ -491,7 +465,7 @@ static const unsigned char ffdhe4096_p[] = MBEDTLS_DHM_RFC7919_FFDHE4096_P_BIN;
 static const unsigned char ffdhe6144_p[] = MBEDTLS_DHM_RFC7919_FFDHE6144_P_BIN;
 static const unsigned char ffdhe8192_p[] = MBEDTLS_DHM_RFC7919_FFDHE8192_P_BIN;
 
-/* p and g for a key without imported parameters, written into the public blob */
+/* for a key without imported parameters */
 static NTSTATUS dh_make_params( struct key *key, UCHAR *p_out, UCHAR *g_out )
 {
     ULONG len = key->u.a.bitlen / 8;
@@ -520,8 +494,7 @@ static NTSTATUS dh_make_params( struct key *key, UCHAR *p_out, UCHAR *g_out )
         return STATUS_NOT_SUPPORTED;
     }
 
-    /* a fresh safe prime p = 2q + 1 (slow, but only below 2048 bits) and g = 4, a square, so it generates
-     * the subgroup of prime order q */
+    /* slow, but only used below 2048 bits. g = 4 is a square, so it generates the subgroup of prime order q. */
     WARN( "generating a %u-bit safe prime\n", (unsigned)key->u.a.bitlen );
     mbedtls_mpi_init( &P );
     mbedtls_mpi_init( &G );
@@ -603,8 +576,6 @@ done:
     return status;
 }
 
-/* ---- generate ------------------------------------------------------------------------------------- */
-
 static NTSTATUS key_asymmetric_generate( void *args )
 {
     struct key *key = args;
@@ -635,7 +606,7 @@ static NTSTATUS key_asymmetric_generate( void *args )
             return STATUS_NOT_SUPPORTED;
         }
         if (!(st = asym_state_alloc())) return STATUS_NO_MEMORY;
-        /* generated without the lock: the context is not reachable from any other thread yet */
+        /* no lock needed, no other thread can reach the context yet */
         if ((err = mbedtls_rsa_gen_key( &st->rsa, RNG, bitlen, 65537 )))
         {
             ERR( "mbedtls_rsa_gen_key failed: -0x%x\n", -err );
@@ -671,8 +642,6 @@ static NTSTATUS key_asymmetric_generate( void *args )
     pthread_mutex_unlock( &asym_lock );
     return STATUS_SUCCESS;
 }
-
-/* ---- export --------------------------------------------------------------------------------------- */
 
 static NTSTATUS export_rsa( struct key *key, struct asym_state *st, ULONG flags, UCHAR *buf, ULONG len,
                             ULONG *ret_len )
@@ -838,8 +807,6 @@ static NTSTATUS key_asymmetric_export( void *args )
     return status;
 }
 
-/* ---- import --------------------------------------------------------------------------------------- */
-
 static NTSTATUS import_rsa( struct key *key, BOOL public, const UCHAR *buf, ULONG len )
 {
     const BCRYPT_RSAKEY_BLOB *blob = (const BCRYPT_RSAKEY_BLOB *)buf;
@@ -915,7 +882,7 @@ static NTSTATUS import_ecc( struct key *key, BOOL public, const UCHAR *buf, ULON
     {
         mbedtls_mpi X, Y;
 
-        /* Q from d; the blob's X and Y are only compared */
+        /* Q comes from d, the blob's X and Y are only compared */
         err = mbedtls_mpi_read_binary( &st->ec.d, d, size ) || mbedtls_ecp_check_privkey( &st->ec.grp, &st->ec.d ) ||
               mbedtls_ecp_mul( &st->ec.grp, &st->ec.Q, &st->ec.d, &st->ec.grp.G, RNG );
         mbedtls_mpi_init( &X );
@@ -1012,8 +979,6 @@ static NTSTATUS key_asymmetric_import( void *args )
     return status;
 }
 
-/* ---- sign / verify -------------------------------------------------------------------------------- */
-
 static NTSTATUS sign_ecdsa( struct key *key, struct asym_state *st, const struct key_asymmetric_sign_params *params )
 {
     mbedtls_ecp_group_id grp;
@@ -1021,7 +986,6 @@ static NTSTATUS sign_ecdsa( struct key *key, struct asym_state *st, const struct
     NTSTATUS status = STATUS_INTERNAL_ERROR;
     ULONG size;
 
-    /* the digest is found from the hash length, and checked against the padding's */
     switch (params->input_len)
     {
     case 20: case 32: case 48: case 64: break;
@@ -1286,8 +1250,6 @@ static NTSTATUS key_asymmetric_verify( void *args )
     return status;
 }
 
-/* ---- encrypt / decrypt ---------------------------------------------------------------------------- */
-
 static NTSTATUS get_oaep( void *padding, mbedtls_md_type_t *md, const UCHAR **label, size_t *label_len )
 {
     BCRYPT_OAEP_PADDING_INFO *pad = padding;
@@ -1439,8 +1401,6 @@ done:
     return status;
 }
 
-/* ---- duplicate / destroy --------------------------------------------------------------------------- */
-
 static NTSTATUS key_asymmetric_duplicate( void *args )
 {
     const struct key_asymmetric_duplicate_params *params = args;
@@ -1492,8 +1452,6 @@ static NTSTATUS key_asymmetric_destroy( void *args )
     pthread_mutex_unlock( &asym_lock );
     return STATUS_SUCCESS;
 }
-
-/* ---- derive ------------------------------------------------------------------------------------- */
 
 static NTSTATUS derive_dh( struct key *priv_key, struct key *peer_key, UCHAR *secret, ULONG len )
 {
@@ -1625,7 +1583,7 @@ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
 
 #ifdef _WIN64
 
-/* the WoW64 thunks of gnutls.c, unchanged */
+/* WoW64 thunks from gnutls.c, unchanged */
 
 typedef ULONG PTR32;
 

@@ -1,23 +1,5 @@
-/*
- * secur32 (schannel) unix side for Horizon (Switch 2), backed by mbedTLS 2.28 instead of GnuTLS.
- *
- * Same unix call table and WoW64 table as wine/src/dlls/secur32/schannel_gnutls.c, so schannel.c is
- * unchanged. TLS 1.0, 1.1 and 1.2 (this mbedTLS has no TLS 1.3, and DTLS is not offered: the PE side
- * only enables what get_enabled_protocols reports). Client, and server when the credentials carry a
- * certificate and its RSA key.
- *
- * Certificate validation: exactly as the GnuTLS backend, which never checks the peer's chain itself.
- * schannel.c hands the peer chain (get_session_peer_certificate) to its callers (winhttp, wininet,
- * crypt32's CertVerifyCertificateChainPolicy with the root store of crypt32_mbedtls.c), which validate it
- * as on Windows. The TLS handshake itself is fully checked by mbedTLS: the ServerKeyExchange signature
- * against the certificate's key, the Finished MACs, record MACs.
- *
- * The record layer reads and writes the caller's SecBuffers through the bio callbacks below, the
- * GnuTLS pull/push adapters translated: WANT_READ / WANT_WRITE when they run out.
- *
- * Horizon cannot catch memory faults: buffers are only touched within the cbBuffer the caller gave,
- * WoW64 descriptors with more buffers than the local arrays are refused instead of asserted.
- */
+/* secur32's unix side over mbedTLS 2.28. Same call table as schannel_gnutls.c; no TLS 1.3 or DTLS.
+ * The peer chain isn't checked here: schannel.c's callers do that, as with GnuTLS. */
 
 #if 0
 #pragma makedep unix
@@ -91,8 +73,6 @@ static struct certificate_creds *creds_from_handle( UINT64 handle )
 {
     return (struct certificate_creds *)(ULONG_PTR)handle;
 }
-
-/* ---- SecBuffer adapters (schannel_gnutls.c) ------------------------------------------------------ */
 
 static void init_schan_buffers( struct schan_buffers *s, const SecBufferDesc *desc )
 {
@@ -174,8 +154,6 @@ static int push_adapter( void *ctx, const unsigned char *buff, size_t buff_len )
     return len;
 }
 
-/* ---- protocols / sessions ------------------------------------------------------------------------ */
-
 static NTSTATUS process_attach( void *args )
 {
     supported_protocols = 0;
@@ -201,7 +179,7 @@ static NTSTATUS schan_get_enabled_protocols( void *args )
     return supported_protocols;
 }
 
-/* TLS minor versions (1 = TLS 1.0 .. 3 = TLS 1.2) enabled in the credentials for this role */
+/* TLS minor versions: 1 = TLS 1.0, 3 = TLS 1.2 */
 static BOOL get_version_range( const schan_credentials *cred, BOOL server, int *min, int *max )
 {
     static const struct { DWORD client, server; int minor; } versions[] =
@@ -269,11 +247,10 @@ static NTSTATUS schan_create_session( void *args )
     mbedtls_ssl_conf_rng( &s->conf, hz_drbg_random, &drbg );
     mbedtls_ssl_conf_min_version( &s->conf, MBEDTLS_SSL_MAJOR_VERSION_3, min );
     mbedtls_ssl_conf_max_version( &s->conf, MBEDTLS_SSL_MAJOR_VERSION_3, max );
-    /* the peer chain is checked by schannel's callers, as with GnuTLS (see the top of the file); clients
-     * do not ask for a client certificate */
+    /* schannel's callers check the peer chain; clients don't ask for a client certificate */
     mbedtls_ssl_conf_authmode( &s->conf, MBEDTLS_SSL_VERIFY_NONE );
 #ifdef MBEDTLS_SSL_CBC_RECORD_SPLITTING
-    /* one record per EncryptMessage, as schannel.c sizes header/data/trailer for */
+    /* schannel.c sizes header/data/trailer for one record per EncryptMessage */
     mbedtls_ssl_conf_cbc_record_splitting( &s->conf, MBEDTLS_SSL_CBC_RECORD_SPLITTING_DISABLED );
 #endif
 #ifdef MBEDTLS_SSL_RENEGOTIATION
@@ -311,8 +288,6 @@ static NTSTATUS schan_set_session_target( void *args )
     if (mbedtls_ssl_set_hostname( &s->ssl, params->target )) return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
-
-/* ---- handshake ---------------------------------------------------------------------------------- */
 
 static NTSTATUS send_alert( struct session *s, unsigned int type, unsigned int number )
 {
@@ -377,8 +352,6 @@ done:
     *params->output_offset = s->out.offset;
     return status;
 }
-
-/* ---- connection information --------------------------------------------------------------------- */
 
 static const mbedtls_ssl_ciphersuite_t *get_suite( struct session *s )
 {
@@ -502,7 +475,7 @@ static NTSTATUS schan_get_connection_info( void *args )
     info->dwProtocol = get_protocol( s );
     info->aiCipher = get_cipher_algid( cipher );
     info->dwCipherStrength = cipher ? cipher->key_bitlen : 0;
-    /* AEAD: the PRF hash (RFC 5289) and no MAC key, as GnuTLS reports them */
+    /* AEAD: the PRF hash and no MAC key, as GnuTLS reports them */
     info->aiHash = suite ? get_md_algid( suite->mac ) : 0;
     info->dwHashStrength = suite && !is_aead( cipher ) ? get_md_bits( suite->mac ) : 0;
     info->aiExch = get_kx_algid( suite );
@@ -586,7 +559,7 @@ static const char *get_chaining_mode_str( const mbedtls_cipher_info_t *cipher )
     }
 }
 
-/* appends the ASCII src to dst[SZ_ALG_MAX_SIZE], truncating */
+/* truncates at SZ_ALG_MAX_SIZE */
 static void append_str( WCHAR *dst, const char *src )
 {
     size_t len = 0;
@@ -646,8 +619,7 @@ static NTSTATUS schan_get_cipher_info( void *args )
     return SEC_E_OK;
 }
 
-/* tls-unique (RFC 5929): the first Finished message of the handshake. Sessions are never resumed here
- * (no session cache, no ticket kept), so that is always the client's Finished. */
+/* tls-unique (RFC 5929) is the first Finished. Sessions are never resumed, so it's always the client's. */
 static NTSTATUS schan_get_unique_channel_binding( void *args )
 {
     const struct get_unique_channel_binding_params *params = args;
@@ -735,8 +707,6 @@ static NTSTATUS schan_get_session_peer_certificate( void *args )
     return SEC_E_OK;
 }
 
-/* ---- records ------------------------------------------------------------------------------------- */
-
 static NTSTATUS schan_send( void *args )
 {
     const struct send_params *params = args;
@@ -760,7 +730,7 @@ static NTSTATUS schan_send( void *args )
         {
             SIZE_T count = 0;
 
-            /* mbedTLS keeps the pending record and must be called again with the same data */
+            /* mbedTLS keeps the pending record and wants the same data again */
             if (get_buffer( &s->out, &count )) continue;
             return SEC_I_CONTINUE_NEEDED;
         }
@@ -813,8 +783,6 @@ static NTSTATUS schan_recv( void *args )
     *params->length = received;
     return status;
 }
-
-/* ---- ALPN ------------------------------------------------------------------------------------- */
 
 static unsigned int parse_alpn_protocol_list( const unsigned char *buffer, unsigned int buflen, const char **list,
                                               char *data )
@@ -872,7 +840,7 @@ static NTSTATUS schan_set_application_protocols( void *args )
     if (!(count = parse_alpn_protocol_list( params->buffer + offset, list_len, NULL, NULL )))
         return STATUS_NO_MEMORY;
 
-    /* list_len bytes hold count length bytes + the names: the names and their NULs fit in list_len */
+    /* list_len already counts a length byte per name, so the NULs fit */
     if (!(list = calloc( count + 1, sizeof(*list) ))) return STATUS_NO_MEMORY;
     if (!(data = malloc( list_len + 1 )))
     {
@@ -918,7 +886,7 @@ static NTSTATUS schan_get_application_protocol( void *args )
     return SEC_E_OK;
 }
 
-/* DTLS sessions are never created (create_session refuses them) */
+/* create_session refuses DTLS */
 static NTSTATUS schan_set_dtls_mtu( void *args )
 {
     return SEC_E_OK;
@@ -929,9 +897,7 @@ static NTSTATUS schan_set_dtls_timeouts( void *args )
     return SEC_E_OK;
 }
 
-/* ---- credentials --------------------------------------------------------------------------------- */
-
-/* the CAPI PRIVATEKEYBLOB of an RSA key (crypt32's import_store_key): m, p, q, e1, e2, u, d little-endian */
+/* CAPI PRIVATEKEYBLOB: m, p, q, e1, e2, u, d, little-endian */
 static BOOL import_capi_rsa_key( mbedtls_pk_context *pk, ULONG key_size, const BYTE *key_blob )
 {
     const BLOBHEADER *hdr = (const BLOBHEADER *)key_blob;
@@ -967,7 +933,7 @@ static BOOL import_capi_rsa_key( mbedtls_pk_context *pk, ULONG key_size, const B
     for (i = 0; i < len16; i++) p[i] = src[len16 - 1 - i];
     src += len16;
     for (i = 0; i < len16; i++) q[i] = src[len16 - 1 - i];
-    src += 4 * len16;  /* q, then e1, e2, u: mbedtls_rsa_complete recomputes the CRT values */
+    src += 4 * len16;  /* skip q, e1, e2, u: mbedtls_rsa_complete recomputes the CRT values */
     for (i = 0; i < len8; i++) d[i] = src[len8 - 1 - i];
     e[0] = rsakey->pubexp >> 24;
     e[1] = rsakey->pubexp >> 16;
@@ -1072,7 +1038,7 @@ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
 
 #ifdef _WIN64
 
-/* the WoW64 thunks of schannel_gnutls.c; descriptors with too many buffers are refused, not asserted */
+/* as schannel_gnutls.c, but too many buffers is refused, not asserted */
 
 typedef ULONG PTR32;
 
@@ -1222,7 +1188,7 @@ static NTSTATUS wow64_schan_get_unique_channel_binding( void *args )
     return schan_get_unique_channel_binding(&params);
 }
 
-/* FALSE if the 32-bit descriptor has more buffers than desc can hold */
+/* FALSE if desc can't hold all the buffers */
 static BOOL secbufferdesc_32to64( const SecBufferDesc32 *desc32, SecBufferDesc *desc, ULONG max )
 {
     unsigned int i;

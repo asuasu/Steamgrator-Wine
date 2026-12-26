@@ -1,22 +1,8 @@
-/* horizon_remote.c: playing a game whose files stay on the PC ("Jogar do PC").
- *
- * The app leaves SG_REMOTE=<ip>:<port> (the Steamgrator Proxy's library, proxy/library.cpp in Steamgrator-Switch has
- * the protocol), SG_REMOTE_APPID and SG_REMOTE_DIR (the game's folder on the SD) in launch.env. Without them nothing
- * here runs: a game installed on the SD works as always.
- *
- * The "sdmc" device is replaced by a copy (as horizon_ident.c does, on top of its device) that puts two trees together
- * under SG_REMOTE_DIR: what is on the SD wins, the rest comes from the PC. Only reads go to the PC. What the game writes
- * is on the SD: a PC file is copied there at its first write, and a deleted one is remembered in pc_deleted.txt next to
- * common/. The PC's tree (names, sizes, times) comes once at the start; file contents go through an 8 MB cache of
- * 128 KB blocks, reading ahead when a file is read in order.
- *
- * When the PC stops answering, the game pauses until it answers again: reads wait, and so do the threads that wait on an
- * object (horizon_ioctl) or give work to the GPU (win32u, horizon_remote_gpu_enter), the audio goes silent, and a notice
- * is drawn over the last picture by win32u (hz_remote_notice) or, before there is a Vulkan game, by horizon_video.c.
- * A thread that only computes goes on until it needs one of those.
- *
- * shortcut: names compare without case for ASCII letters only; renaming a folder that is only on the PC is refused.
- * Host test: horizon/test/remote_test.c. Compiled WITHOUT -include horizon.h. */
+/* Plays a game whose files stay on the PC (protocol: proxy/library.cpp in Steamgrator-Switch). Off without
+ * SG_REMOTE.
+ * The SD wins over the PC and gets all the writes. While the PC is away, reads, waits and GPU work block.
+ * TODO: only ASCII names ignore case; renaming a folder that is only on the PC is refused.
+ * Build without -include horizon.h. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -51,31 +37,30 @@
 #define CONNECT_MS 2000
 #define NONE       0xffffffffu
 
-extern uint32_t horizon_path_identity( const char *path, const char *cwd );  /* horizon_ident.c */
-extern void horizon_video_notice( const uint32_t *px );                      /* horizon_video.c */
-extern uint32_t *horizon_notice_create( const char *title, const char *text, const char *fonts );  /* horizon_splash.c */
+extern uint32_t horizon_path_identity( const char *path, const char *cwd );
+extern void horizon_video_notice( const uint32_t *px );
+extern uint32_t *horizon_notice_create( const char *title, const char *text, const char *fonts );
 
-/* ---- the PC's tree */
 struct node
 {
-    const char *name;           /* last component, in tree_text */
+    const char *name;
     uint32_t parent, first, count;
     unsigned char dir, deleted, unsorted;
     uint64_t size;
     int64_t time;
 };
-static struct node *nodes;      /* [0]: the game's folder */
+static struct node *nodes;
 static uint32_t node_count;
 static char *tree_text;
 
-static char root[PATH_CAP], deleted_path[PATH_CAP];  /* root: "/steamgrator/library/N/common/Game", no "sdmc:" */
+static char root[PATH_CAP], deleted_path[PATH_CAP];  /* "/steamgrator/library/N/common/Game", no "sdmc:" */
 static size_t root_len;
 static unsigned int appid;
 static const devoptab_t *base;
 static devoptab_t dev;
 static int active;
 
-static int lower_cmp( const char *a, const char *b, size_t n )  /* b: n bytes, not terminated */
+static int lower_cmp( const char *a, const char *b, size_t n )
 {
     size_t i;
     for (i = 0; i < n; i++)
@@ -106,7 +91,7 @@ static uint32_t find_child( uint32_t dir, const char *name, size_t len )
     return NONE;
 }
 
-/* the PC's file or folder, NONE when it has none or the game deleted it. rel: "" or "/a/b" */
+/* NONE also when the game deleted it. rel: "" or "/a/b" */
 static uint32_t find_node( const char *rel )
 {
     uint32_t n = 0;
@@ -121,7 +106,7 @@ static uint32_t find_node( const char *rel )
     return n;
 }
 
-/* the folder of "a/b/c" (len: up to its last '/', 0 for the game's folder) */
+/* len: up to the last '/', 0 for the game's folder */
 static uint32_t parent_node( const char *path, size_t len )
 {
     const char *end = path + len;
@@ -137,7 +122,7 @@ static uint32_t parent_node( const char *path, size_t len )
     return n;
 }
 
-/* text (kept): one line per file or folder, "D|F size time path", tab separated; a folder's children together, after it */
+/* Keeps text. Lines are "D|F size time path", tab separated, a folder's children together after it. */
 static int load_tree( char *text )
 {
     uint32_t count = 1, last_parent = 0;
@@ -165,7 +150,7 @@ static int load_tree( char *text )
         slash = strrchr( f[3], '/' );
         len = slash ? (size_t)(slash - f[3]) : 0;
         if (len >= sizeof(last_dir)) return -1;
-        if (len != last_len || memcmp( last_dir, f[3], len ))  /* another folder than the last line's */
+        if (len != last_len || memcmp( last_dir, f[3], len ))
         {
             last_parent = parent_node( f[3], len );
             memcpy( last_dir, f[3], len );
@@ -187,7 +172,6 @@ static int load_tree( char *text )
     return 0;
 }
 
-/* "a/b" of a node, for the PC */
 static int node_path( uint32_t n, char *buf, size_t cap )
 {
     size_t at = cap - 1, len;
@@ -204,7 +188,7 @@ static int node_path( uint32_t n, char *buf, size_t cap )
     return 0;
 }
 
-/* ---- the connection. Two for reads, one for the monitor thread; each used by one thread at a time. */
+/* two for reads, one for the monitor thread; one thread at a time each */
 struct conn { int fd; pthread_mutex_t lock; };
 static struct conn conns[2] = { { -1, PTHREAD_MUTEX_INITIALIZER }, { -1, PTHREAD_MUTEX_INITIALIZER } };
 static struct conn mon = { -1, PTHREAD_MUTEX_INITIALIZER };
@@ -268,8 +252,8 @@ static ssize_t net_recv( int fd, void *p, size_t n )
 
 struct piece { char *p; size_t n; };
 
-/* One request. The answer goes to the pieces, in order, or to *alloc (malloc'd, terminated). Returns its size, -2 when
- * the PC refused (last_err), -1 when the connection failed (it is closed). */
+/* The answer goes to the pieces in order, or to *alloc (malloc'd, terminated).
+ * Returns its size, -2 when the PC refused (last_err), -1 when the connection failed (and is closed). */
 static int64_t request( struct conn *c, const char *line, const struct piece *pieces, int count, char **alloc )
 {
     char head[64];
@@ -280,7 +264,7 @@ static int64_t request( struct conn *c, const char *line, const struct piece *pi
 
     if (c->fd < 0) return -1;
     if (net_send( c->fd, line, strlen( line ) )) goto broken;
-    for (;;)  /* the head, one byte at a time: what follows goes straight to its place */
+    for (;;)  /* one byte at a time, so what follows goes straight to its place */
     {
         if (net_recv( c->fd, head + have, 1 ) != 1) goto broken;
         if (head[have] == '\n') break;
@@ -310,7 +294,7 @@ static int64_t request( struct conn *c, const char *line, const struct piece *pi
     {
         ssize_t r;
         while (i < count && at == pieces[i].n) { i++; at = 0; }
-        if (i == count) goto broken;  /* more than was asked for */
+        if (i == count) goto broken;
         r = net_recv( c->fd, pieces[i].p + at, pieces[i].n - at );
         if (r <= 0) goto broken;
         at += r;
@@ -349,7 +333,6 @@ static int open_conn( struct conn *c )
     return request( c, "SGLIB 1\n", NULL, 0, NULL ) == 0 ? 0 : -1;
 }
 
-/* ---- lost and found */
 static void mark_lost(void)
 {
     pthread_mutex_lock( &state_lock );
@@ -365,7 +348,6 @@ static void mark_lost(void)
 int horizon_remote_active(void) { return active; }
 int horizon_remote_lost(void) { return lost; }
 
-/* a thread that is about to wait, or to read: stays here while the connection is lost */
 void horizon_remote_wait(void)
 {
     if (!lost) return;
@@ -374,8 +356,8 @@ void horizon_remote_wait(void)
     pthread_mutex_unlock( &state_lock );
 }
 
-/* around everything win32u gives to a Vulkan queue or swapchain: while the notice is up, only the monitor thread may
- * use them. Returns what horizon_remote_gpu_leave needs. */
+/* Wrap all Vulkan queue/swapchain use: only the monitor thread may use them while the notice is up.
+ * Pass the result to horizon_remote_gpu_leave. */
 int horizon_remote_gpu_enter(void)
 {
     if (!active) return 0;
@@ -394,10 +376,10 @@ void horizon_remote_gpu_leave( int entered )
     pthread_mutex_unlock( &state_lock );
 }
 
-static int (*notice_draw)( const uint32_t *px, int w, int h );  /* win32u: over the game's picture. 1 when it is shown */
+static int (*notice_draw)( const uint32_t *px, int w, int h );  /* set by win32u; returns 1 when it is shown */
 void horizon_remote_set_notice( int (*draw)( const uint32_t *px, int w, int h ) ) { notice_draw = draw; }
 
-/* A request that lasts: tries again on a new connection, and waits while the PC is away. -2 as request(), -1 at exit. */
+/* reconnects and waits while the PC is away. -2 as request(), -1 at exit. */
 static int64_t lasting_request( const char *line, const struct piece *pieces, int count )
 {
     struct conn *c = &conns[0];
@@ -419,7 +401,7 @@ static int64_t lasting_request( const char *line, const struct piece *pieces, in
     return ret;
 }
 
-/* who has this library now: the PC may have come back with another address */
+/* the PC may have come back with another address */
 static int discover(void)
 {
     struct sockaddr_in to = { 0 }, from;
@@ -481,7 +463,7 @@ static void wait_for_pc(void)
     {
         if (!shown && px)
         {
-            /* a thread inside may itself be waiting for an object, which waits for us: then without this notice */
+            /* a thread inside may be waiting for an object, which waits for us: then skip the notice */
             for (i = 0, idle = 0; i < 50 && !idle && !stopping; i++)
             {
                 pthread_mutex_lock( &state_lock );
@@ -528,7 +510,6 @@ static void monitor(void)
     }
 }
 
-/* ---- file contents */
 struct block { uint32_t node, index, len; unsigned int used; char state; char *data; };  /* state: 0 free, 1 loading, 2 ready */
 static struct block blocks[BLOCKS];
 static unsigned int block_tick;
@@ -543,7 +524,7 @@ static struct block *cached( uint32_t node, uint32_t index )
     return NULL;
 }
 
-static struct block *take_block(void)  /* the least used one, NULL when all are loading */
+static struct block *take_block(void)
 {
     struct block *b = NULL;
     int i;
@@ -556,7 +537,7 @@ static struct block *take_block(void)  /* the least used one, NULL when all are 
     return b;
 }
 
-/* cache_lock held (released while it waits). Loads index and up to ahead - 1 blocks after it. 0, or an errno */
+/* needs cache_lock (released while it waits). Reads up to ahead - 1 more blocks. 0, or an errno. */
 static int load_blocks( uint32_t node, uint32_t index, int ahead )
 {
     struct piece pieces[AHEAD];
@@ -607,7 +588,6 @@ static int load_blocks( uint32_t node, uint32_t index, int ahead )
     return got == (int64_t)want ? 0 : EIO;
 }
 
-/* next: where the last read of this open file ended, NULL when unknown */
 static ssize_t remote_read( uint32_t node, uint64_t *next, char *buf, size_t len, uint64_t off )
 {
     size_t done = 0;
@@ -640,9 +620,6 @@ static ssize_t remote_read( uint32_t node, uint64_t *next, char *buf, size_t len
     return done;
 }
 
-/* ---- the SD's tree over the PC's */
-
-/* rel ("" or "/a/b", the case kept) when path is the game's folder or inside it */
 static const char *inside( const char *path, char buf[PATH_CAP * 2] )
 {
     char cwd[PATH_CAP];
@@ -690,13 +667,12 @@ static int on_sd( struct _reent *r, const char *rel )
     struct stat st;
     int old = r->_errno, ret;
     sd_path( path, sizeof(path), rel );
-    /* EIO and the like: a file that is there but can't be opened now */
+    /* EIO and the like: the file is there but can't be opened now */
     ret = !base->stat_r( r, path, &st ) || (r->_errno != ENOENT && r->_errno != ENOTDIR);
     r->_errno = old;
     return ret;
 }
 
-/* the folders above rel, on the SD: those that are only on the PC */
 static void make_parents( struct _reent *r, const char *rel )
 {
     char path[PATH_CAP * 3];
@@ -765,7 +741,6 @@ static void load_deleted(void)
     fprintf( stderr, "horizon remote: %d files deleted by the game before\n", count );
 }
 
-/* the PC's file on the SD, whole, before the game changes it. 0, or -1 with r->_errno */
 static int copy_up( struct _reent *r, uint32_t n, const char *rel )
 {
     char path[PATH_CAP * 3], tmp[PATH_CAP * 3 + 8], *buf = malloc( BLOCK );
@@ -798,8 +773,8 @@ static int copy_up( struct _reent *r, uint32_t n, const char *rel )
     return err ? -1 : 0;
 }
 
-/* ---- open files and folders of the PC, by libsysbase's state pointer (its size stays the SD device's: files
- * opened before this device was put in place have the old one) */
+/* keyed by libsysbase's state pointer. Its size is still the SD device's, since files
+ * opened before this device was in place have the old one. */
 struct rfile
 {
     struct rfile *link;
@@ -808,7 +783,7 @@ struct rfile
     int flags;
     _Atomic int moved;          /* now the SD's: kept until the close, another thread may be reading */
     uint64_t pos, next;
-    char *rel;                  /* for the copy to the SD, when open for writing */
+    char *rel;
 };
 struct rdir
 {
@@ -816,7 +791,7 @@ struct rdir
     const void *key;
     uint32_t node, at;
     int sd, count;              /* sd: the folder is on the SD too, open in the SD's device */
-    char **names;               /* what it has there */
+    char **names;
 };
 #define BUCKETS 64
 #define BUCKET(p) (((uintptr_t)(p) >> 4 ^ (uintptr_t)(p) >> 12) % BUCKETS)
@@ -910,7 +885,7 @@ static int r_open( struct _reent *r, void *fs, const char *path, int flags, int 
     return 0;
 }
 
-/* the first change to a file of the PC: from here on this open is the SD's file. 0, or -1 */
+/* first change to a PC file: from here on this open is the SD's. 0, or -1 */
 static int to_sd( struct _reent *r, struct rfile *f )
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1103,7 +1078,7 @@ static DIR_ITER *r_diropen( struct _reent *r, DIR_ITER *it, const char *path )
     {
         int cap = 0;
         d->sd = 1;
-        struct stat st;  /* libnx's fsdev_dirnext writes to it unasked: NULL ended the process (erpt, 25/12/2026) */
+        struct stat st;  /* libnx's fsdev_dirnext writes to it unasked, so it can't be NULL */
         while (!base->dirnext_r( r, it, name, &st ))
         {
             if (d->count == cap)
@@ -1172,8 +1147,7 @@ static int r_dirclose( struct _reent *r, DIR_ITER *it )
     return ret;
 }
 
-/* horizon_posix.c's pread, without its global lock (one thread's slow read would hold the others'): -2 when fd is not
- * a file of the PC */
+/* no global lock, so one slow read doesn't hold the others. -2 when fd isn't a PC file. */
 ssize_t horizon_remote_pread( int fd, void *buf, size_t len, off_t off )
 {
     __handle *h;
@@ -1182,7 +1156,6 @@ ssize_t horizon_remote_pread( int fd, void *buf, size_t len, off_t off )
     return remote_read( f->node, &f->next, buf, len, off );
 }
 
-/* ---- start and end */
 #ifdef HORIZON_REMOTE_TEST
 static pthread_t monitor_thread;
 static void *monitor_main( void *arg ) { (void)arg; monitor(); return NULL; }
@@ -1193,7 +1166,7 @@ static Thread monitor_thread;
 static void monitor_main( void *arg ) { (void)arg; monitor(); }
 static int start_monitor(void)
 {
-    /* above the game's threads (0x2c and below): a busy game must not look like a lost connection */
+    /* above the game's threads (0x2c and below), or a busy game looks like a lost connection */
     Result rc = threadCreate( &monitor_thread, monitor_main, NULL, NULL, 0x20000, 0x2b, -2 );
     if (R_SUCCEEDED( rc ) && R_FAILED( rc = threadStart( &monitor_thread ) )) threadClose( &monitor_thread );
     if (R_FAILED( rc )) fprintf( stderr, "horizon remote: thread rc=0x%x\n", rc );
@@ -1202,7 +1175,7 @@ static int start_monitor(void)
 static void join_monitor(void) { threadWaitForExit( &monitor_thread ); threadClose( &monitor_thread ); }
 #endif
 
-/* before socketExit: the thread and the threads that wait here must not outlive the sockets */
+/* call before socketExit: these threads must not outlive the sockets */
 void horizon_remote_shutdown(void)
 {
     if (!active || stopping) return;
@@ -1216,8 +1189,8 @@ void horizon_remote_shutdown(void)
     fprintf( stderr, "horizon remote: closed\n" );
 }
 
-/* nro_main.c, with the sockets ready and horizon_ident.c's device in place. 0: not a game of the PC, 1: ready, -1: the
- * PC did not answer (the game can't start) */
+/* Needs the sockets and horizon_ident.c's device ready.
+ * 0: not a game of the PC, 1: ready, -1: the PC did not answer. */
 int horizon_remote_start(void)
 {
     const char *addr = getenv( "SG_REMOTE" ), *id = getenv( "SG_REMOTE_APPID" ), *dir = getenv( "SG_REMOTE_DIR" );
@@ -1236,7 +1209,7 @@ int horizon_remote_start(void)
     snprintf( root, sizeof(root), "%s", dir );
     root_len = strlen( root );
     while (root_len > 1 && root[root_len - 1] == '/') root[--root_len] = 0;
-    snprintf( deleted_path, sizeof(deleted_path) - 16, "%s", root );  /* library/N/pc_deleted.txt */
+    snprintf( deleted_path, sizeof(deleted_path) - 16, "%s", root );
     for (i = 0; i < 2; i++) if ((slash = strrchr( deleted_path, '/' ))) *slash = 0;
     strcat( deleted_path, "/pc_deleted.txt" );
 

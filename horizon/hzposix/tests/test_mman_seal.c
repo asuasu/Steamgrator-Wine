@@ -1,6 +1,3 @@
-/* hz_seal_image: a fixed region holding an image becomes executable in its exec ranges, contents
- * kept, and those pages stay RX. On the host the code is x86-64; on the console the RO path is what
- * spikes/imageseal checks. */
 #include "test.h"
 
 #define PG HZ_PAGE_SIZE
@@ -14,7 +11,7 @@ static int va_free(void *p)
 
 int main(void)
 {
-    char *f = (char *)0x390000000ull; /* region: header page, code page, data page */
+    char *f = (char *)0x390000000ull; /* header, code, data */
     const size_t fs = 3 * PG;
     struct hz_exec_range code = { PG, PG };
     static const unsigned char ret42[] = { 0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3 }; /* mov eax, 42; ret */
@@ -24,7 +21,7 @@ int main(void)
     memcpy(f + PG, ret42, sizeof(ret42));
     strcpy(f, "header");
     strcpy(f + 2 * PG, "data");
-    assert(hz_mprotect(f, PG, HZ_PROT_READ) == 0); /* the header R before the seal: kept after */
+    assert(hz_mprotect(f, PG, HZ_PROT_READ) == 0); /* must still be R after the seal */
 
     struct hz_exec_range bad = { PG + 1, PG };
     assert(hz_seal_image(f, fs, &bad, 1) == -1 && errno == EINVAL);
@@ -39,7 +36,7 @@ int main(void)
     assert(VirtualQuery(f, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY);
     PASS("sealed: code runs, contents and data protections kept");
 
-    assert(hz_seal_image(f, fs, &code, 1) == -1 && errno == EINVAL); /* once */
+    assert(hz_seal_image(f, fs, &code, 1) == -1 && errno == EINVAL); /* only once */
     assert(hz_mprotect(f + PG, PG, RW) == -1 && errno == EACCES);
     assert(hz_mprotect(f, fs, RW) == -1 && errno == EACCES); /* nothing changed */
     assert(VirtualQuery(f, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY);

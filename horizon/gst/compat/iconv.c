@@ -1,11 +1,6 @@
-/* iconv for the Horizon GStreamer build (gst/build.sh): newlib ships <iconv.h> but no implementation,
- * and GLib requires one (g_convert; GStreamer converts ID3/ASF tag text with it).
- *
- * Unicode encodings and the single-byte sets tags use: UTF-8, UTF-16 (BOM, default big endian),
- * UTF-16LE/BE, UCS-2(LE/BE), UTF-32/UCS-4 (BOM) and LE/BE, ASCII/US-ASCII/ANSI_X3.4-1968,
- * ISO-8859-1/LATIN1, ISO-8859-15, WINDOWS-1252/CP1252. Names are matched case-insensitively,
- * ignoring '-' and '_'; "//TRANSLIT" and "//IGNORE" suffixes are accepted (IGNORE skips characters
- * the target can't hold; otherwise they give EILSEQ, as glibc does). */
+/* newlib ships <iconv.h> without an implementation and GLib needs one.
+ * Handles Unicode and the single-byte sets media tags use. //IGNORE skips what doesn't fit, else EILSEQ like
+ * glibc. */
 #include <errno.h>
 #include <iconv.h>
 #include <stdint.h>
@@ -68,7 +63,7 @@ static const struct { uint8_t byte; uint16_t cp; } latin9_diff[8] =
     { 0xb8, 0x017e }, { 0xbc, 0x0152 }, { 0xbd, 0x0153 }, { 0xbe, 0x0178 },
 };
 
-/* Decode one character: returns bytes used, 0 = need more input (EINVAL), -1 = invalid (EILSEQ). */
+/* Returns bytes used, 0 = need more input (EINVAL), -1 = invalid (EILSEQ). */
 static int decode( struct conv *c, const unsigned char *p, size_t n, uint32_t *cp )
 {
     switch (c->from)
@@ -165,7 +160,7 @@ static int decode( struct conv *c, const unsigned char *p, size_t n, uint32_t *c
     return -1;
 }
 
-/* Encode one character: returns bytes written, 0 = no room (E2BIG), -1 = not representable. */
+/* Returns bytes written, 0 = no room (E2BIG), -1 = not representable. */
 static int encode( struct conv *c, uint32_t cp, unsigned char *p, size_t n )
 {
     unsigned char tmp[8];
@@ -271,7 +266,7 @@ size_t iconv( iconv_t cd, char **inbuf, size_t *inleft, char **outbuf, size_t *o
     if (cd == (iconv_t)-1 || !c) { errno = EBADF; return (size_t)-1; }
     if (!inbuf || !*inbuf)
     {
-        c->in_bom_done = 0;  /* reset shift state; nothing to flush for these encodings */
+        c->in_bom_done = 0;  /* nothing to flush for these encodings */
         c->out_bom_done = 0;
         return 0;
     }

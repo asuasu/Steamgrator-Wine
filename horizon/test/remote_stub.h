@@ -1,4 +1,4 @@
-/* remote_test.c: newlib's device interface for the host, with a folder ($SD) in the SD card's place */
+/* newlib's device interface for the host, $SD stands in for the SD card */
 #pragma once
 #include <dirent.h>
 #include <stdio.h>

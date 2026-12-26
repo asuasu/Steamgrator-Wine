@@ -52,7 +52,7 @@ WINE_DECLARE_DEBUG_CHANNEL(imports);
 
 #ifdef __i386__
 static const WCHAR pe_dir[] = L"\\i386-windows";
-#elif defined __x86_64__ && !defined __arm64ec__  /* ARM64EC: the ARM64X modules live in aarch64-windows */
+#elif defined __x86_64__ && !defined __arm64ec__  /* ARM64X modules live in aarch64-windows */
 static const WCHAR pe_dir[] = L"\\x86_64-windows";
 #elif defined __arm__
 static const WCHAR pe_dir[] = L"\\arm-windows";
@@ -1504,8 +1504,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
  * Free the module TLS slot on unload.
  * The loader_section must be locked while calling this function.
  */
-/* The TLS directory saved at load: like Windows, later steps do not read the PE header again (a module
- * may rewrite its own header, e.g. Steamgrator's steamclient while the SteamStub checks it). */
+/* saved at load like Windows does, a module may rewrite its own PE header later */
 static IMAGE_TLS_DIRECTORY *module_tls_dir( const LDR_DATA_TABLE_ENTRY *mod )
 {
     ULONG i;
@@ -4136,8 +4135,7 @@ void WINAPI LdrShutdownProcess(void)
  */
 void WINAPI RtlExitUserProcess( DWORD status )
 {
-    /* Horizon port (boot 38; the PE side has no __horizon__): ExitProcess hung before NtTerminateProcess. Say who holds the loader
-     * lock, if anyone, before waiting on it. */
+    /* Horizon: ExitProcess can hang here, so log who holds the loader lock */
     if (!RtlTryEnterCriticalSection( &loader_section ))
     {
         ERR( "exit %lu: loader lock held by thread %04lx (count %ld), waiting\n", status,

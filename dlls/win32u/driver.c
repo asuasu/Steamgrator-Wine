@@ -1018,7 +1018,7 @@ static void load_display_driver(void)
     HWINSTA winstation;
 
 #ifdef __horizon__
-    /* one process, no explorer to load a driver .drv: the Horizon driver is linked in */
+    /* no explorer to load a .drv, the Horizon driver is linked in */
     if (!is_service_process())
     {
         horizon_drv_init();

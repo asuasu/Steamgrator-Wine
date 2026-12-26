@@ -1643,9 +1643,8 @@ extern void *hz_lazy_alloc( size_t size, size_t align );  /* hzposix.h: NULL wit
 extern void hz_lazy_release( void *p );
 extern int hz_lazy_owns( const void *p );
 
-/* A file mapping is a copy here, and mmap(NULL) has 128 MB for all of Wine (HZ_LOW_ARENA_MB): the fallback
- * fonts of one Korean string (MS Gothic, SimSun, Yu Gothic, JhengHei, YaHei, Malgun: 96 MB) did not fit.
- * Fonts of 1 MB and up are read into the lazy region, where the gigabytes are. NULL: use mmap. */
+/* A file mapping is a copy here and mmap(NULL) has little room, so big fonts go to the lazy region.
+ * NULL: use mmap. */
 static void *read_large_font( int fd, SIZE_T size )
 {
     SIZE_T done = 0;

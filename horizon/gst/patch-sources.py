@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Source changes for the Horizon GStreamer build (gst/build.sh runs this before meson).
+"""Source changes for the GStreamer build, run by gst/build.sh before meson.
 
-Each entry replaces one exact snippet in a file under build/src/gstreamer. It is idempotent: a file
-that already holds the new text is left alone, and a snippet that is in neither form stops the build
-(the upstream source changed: look at it again).
+Safe to run twice. A snippet that isn't found stops the build, the upstream source changed.
 
 Usage: patch-sources.py <gstreamer source dir>
 """
@@ -14,19 +12,18 @@ GLIB = 'subprojects/glib-2.86.3'
 LIBAV = 'subprojects/gst-libav/ext/libav'
 
 PATCHES = [
-    # No mount table on Horizon: the QNX branch is the "not implemented" one (no mounts).
+    # Horizon has no mount table, the QNX branch is the "not implemented" one.
     (GLIB + '/gio/gunixmounts.c',
      '#elif defined (HAVE_QNX)\n',
      '#elif defined (HAVE_QNX) || defined (__horizon__)\n'),
-    # FILESYSTEM_USED reads statfs_buffer without the USE_STATFS/USE_STATVFS guard that
-    # FILESYSTEM_SIZE has; neither is detected here.
+    # FILESYSTEM_USED reads statfs_buffer without the guard FILESYSTEM_SIZE has, neither is detected here.
     (GLIB + '/gio/glocalfile.c',
      '#else\n      g_file_info_set_attribute_uint64 (info, G_FILE_ATTRIBUTE_FILESYSTEM_USED, '
      'block_size * (statfs_buffer.f_blocks - statfs_buffer.f_bfree));\n#endif /* G_OS_WIN32 */',
      '#elif defined(USE_STATFS) || defined(USE_STATVFS)\n      g_file_info_set_attribute_uint64 (info, '
      'G_FILE_ATTRIBUTE_FILESYSTEM_USED, block_size * (statfs_buffer.f_blocks - statfs_buffer.f_bfree));\n'
      '#endif /* G_OS_WIN32 */'),
-    # ... and no mount points either (the getfsent branch above is for the BSDs).
+    # No mount points either, the getfsent branch above is for the BSDs.
     (GLIB + '/gio/gunixmounts.c',
      '/* Common code {{{2 */\n#else\n#error No g_get_mount_table() implementation for system\n',
      '#elif defined (__horizon__)\n\n'
@@ -37,8 +34,8 @@ PATCHES = [
      '  if (time_read_out != NULL)\n    *time_read_out = 0;\n'
      '  if (n_points_out != NULL)\n    *n_points_out = 0;\n  return NULL;\n}\n\n'
      '/* Common code {{{2 */\n#else\n#error No g_get_mount_table() implementation for system\n'),
-    # AV1: gst-libav skips every library decoder of FFmpeg because GStreamer has its own plugins for them, but the
-    # dav1d one is in gst-plugins-rs (Rust, not built) and FFmpeg's own av1 decoder needs hardware.
+    # gst-libav skips FFmpeg's library decoders, but the dav1d plugin is Rust (not built)
+    # and FFmpeg's own av1 decoder needs hardware.
     (LIBAV + '/gstavviddec.c',
      '    if (!strncmp (in_plugin->name, "lib", 3)) {\n',
      '    if (!strncmp (in_plugin->name, "lib", 3) && strcmp (in_plugin->name, "libdav1d")) {\n'),

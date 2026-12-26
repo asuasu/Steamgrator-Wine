@@ -1,14 +1,6 @@
-/* Suspend/resume another thread and read its registers; set them cooperatively.
- *
- * Proven on hardware (spike threadsuspend): svcSetThreadActivity(Paused) + svcGetThreadContext3 +
- * svcSetThreadActivity(Runnable) ~1.4 us per cycle on a thread of this process. There is no setter
- * (svcSetThreadContext3 / svcSetDebugThreadContext are not in the NPDM), so a set_context request is
- * stored here and the target applies it itself at a safe point (FEX: block boundary), through
- * hz_thread_take_context.
- *
- * Priorities on Horizon: equal priorities on one core are not time-sliced. A thread that spins at
- * the main thread's priority (0x2C) on main's core hangs main; worker/test threads that may spin
- * must have a LOWER priority (higher number, e.g. 0x3B). */
+/* Horizon can't set another thread's registers, so the target applies them itself at a safe point.
+ * Same-priority threads on one core aren't time-sliced: anything that spins needs
+ * a lower priority than main (higher number, e.g. 0x3B). */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,13 +11,13 @@ struct thr {
     struct thr *next;
     uint64_t tid;
     uintptr_t handle;
-    int suspend;              /* nested suspend count */
-    uint32_t pending;         /* groups waiting in req; the owner reads it without the lock */
+    int suspend;              /* nested */
+    uint32_t pending;         /* the owner reads it without the lock */
     hz_thread_context req;
 };
 
 static hzb_mutex lock;
-static struct thr *threads;   /* shortcut: linear list; a few hundred threads at most */
+static struct thr *threads;   /* TODO: linear list, fine for a few hundred threads */
 static _Thread_local struct thr *self;
 
 static struct thr *find(uint64_t tid)
@@ -82,7 +74,7 @@ void hz_thread_detach(void)
 
 int hz_thread_suspend(uint64_t tid)
 {
-    if (tid == hzb_thread_id()) { errno = EINVAL; return -1; } /* Horizon refuses to pause itself */
+    if (tid == hzb_thread_id()) { errno = EINVAL; return -1; } /* Horizon can't pause itself */
     int err = 0, prev = -1;
     hzb_mutex_lock(&lock);
     struct thr *t = find(tid);
@@ -151,13 +143,9 @@ unsigned hz_thread_take_context(hz_thread_context *ctx)
     return which;
 }
 
-/* Process exit: pause every other attached thread while the process takes its memory back
- * (Horizon cannot kill another thread), logging where each one stands. Returns how many were paused.
- * hz_thread_end_others then ends them before the NRO returns: hbloader parks the threads an NRO
- * leaves behind by pausing them itself, and the kernel refuses to pause a thread that is already
- * paused (hbloader then ends the whole process); resuming them instead lets them run into the
- * released Wine images (boot 30). */
-/* Diagnostics (a sampling profiler, not an attached thread): pc and lr of every attached thread. */
+/* Horizon can't kill threads, so pause them while the memory goes away. Returns how many.
+ * hz_thread_end_others must end them later: hbloader dies on a thread that is already paused. */
+/* for the profiler, which isn't an attached thread */
 void hz_thread_sample_all(void (*cb)(uint64_t tid, const uintptr_t regs[4], void *arg), void *arg)
 {
     hzb_mutex_lock(&lock);
@@ -168,7 +156,7 @@ void hz_thread_sample_all(void (*cb)(uint64_t tid, const uintptr_t regs[4], void
     hzb_mutex_unlock(&lock);
 }
 
-/* Diagnostics: the CPU time every attached thread got so far (system ticks). */
+/* in system ticks */
 void hz_thread_ticks_all(void (*cb)(uint64_t tid, uint64_t ticks, void *arg), void *arg)
 {
     hzb_mutex_lock(&lock);
@@ -179,7 +167,7 @@ void hz_thread_ticks_all(void (*cb)(uint64_t tid, uint64_t ticks, void *arg), vo
     hzb_mutex_unlock(&lock);
 }
 
-/* Diagnostics (a watchdog, not an attached thread): log where every attached thread stands. */
+/* for the watchdog, which isn't an attached thread */
 void hz_thread_dump_all(void)
 {
     hzb_mutex_lock(&lock);
@@ -204,10 +192,8 @@ int hz_thread_pause_others(void)
     return npaused;
 }
 
-/* End the threads hz_thread_pause_others paused, where the backend can (a thread asleep in the
- * kernel); the others stay paused, and are logged. No lock: called at the very end of the exit.
- * Every endable thread is armed before any runs: waiters on one condvar wake together and take its
- * mutex in turn, so none may still be paused holding it. Returns how many ended. */
+/* Only threads asleep in the kernel can be ended. No lock, this runs at the very end.
+ * Arm all of them before any runs: they share condvars and take the mutex in turn. */
 int hz_thread_end_others(void)
 {
     static uintptr_t keys[64];
@@ -219,7 +205,7 @@ int hz_thread_end_others(void)
     }
     for (int i = 0; i < npaused; i++)
         if (armed[i]) hzb_thread_end_release(paused_handles[i], keys[i]);
-    /* one 3 s budget for all of them (boot 113: 3 s each, 7 threads, 21 s of a frozen screen) */
+    /* one budget for all, the screen is frozen meanwhile */
     uint64_t deadline = hzb_now_ns() + 3000000000ull;
     for (int i = 0; i < npaused; i++) {
         if (!armed[i]) continue;

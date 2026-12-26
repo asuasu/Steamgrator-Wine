@@ -1891,8 +1891,7 @@ end:
 
 #elif defined(__horizon__)
 
-/* Fixed topology for the Switch 2 (Tegra T239: 8x Cortex-A78C, no SMT, one cluster). Horizon has no
- * topology query; peb->NumberOfProcessors (sysconf in the glue) is the logical CPU count. */
+/* Horizon has no topology query, so this is the fixed Switch 2 one (8x Cortex-A78C, no SMT). */
 static NTSTATUS create_logical_proc_info(void)
 {
     CACHE_DESCRIPTOR l1i = { .Level = 1, .Associativity = 4,  .LineSize = 0x40, .Type = CacheInstruction, .Size = 64 * 1024 };
@@ -1935,8 +1934,7 @@ static NTSTATUS create_logical_proc_info(void)
 #endif
 
 #ifndef linux
-/* Declared for every OS above but only defined in the sysfs (#ifdef linux) code: without sysfs
- * there is no performance/efficiency core split and no topology bitmap to read. */
+/* Declared for every OS but only defined in the sysfs code. */
 static void fill_performance_core_info(void)
 {
 }
@@ -2043,16 +2041,13 @@ static void read_dev_urandom( void *buf, ULONG len )
 }
 
 #ifdef __horizon__
-extern void randomGet( void *buf, size_t len );  /* libnx: ChaCha20 seeded from the kernel's entropy */
+extern void randomGet( void *buf, size_t len );  /* libnx, seeded by the kernel */
 #endif
 
 static void get_random( void *buf, ULONG len )
 {
 #ifdef __horizon__
-    /* steamgrator-switch2: Horizon has no /dev/urandom and no getrandom: read_dev_urandom failed and left
-     * the buffer as it was, so RtlGenRandom, CoCreateGuid, BCryptGenRandom and CryptGenRandom returned
-     * stack leftovers. logs_t11: NieR:Automata's Enlighten objects got equal GUIDs from CoCreateGuid,
-     * CreateDynamicObject refused the second one (NULL) and the game crashed at the opening scene */
+    /* Horizon has no /dev/urandom or getrandom, the buffer would keep stack leftovers. */
     randomGet( buf, len );
     return;
 #endif
@@ -3073,8 +3068,7 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
 
 #ifdef __horizon__
     {
-        /* no branch above: totalram and freeram stayed 0, so GlobalMemoryStatusEx said 0 bytes free.
-         * Free is what the lazy region can still commit, capped at the reported RAM (HZ_RAM_MB). */
+        /* Free is what the lazy region can still commit, capped at the reported RAM (HZ_RAM_MB). */
         extern size_t hz_mmap_lazy_free(void);
         totalram = (unsigned long long)sysconf( _SC_PHYS_PAGES ) * page_size;
         freeram = min( totalram, hz_mmap_lazy_free() );

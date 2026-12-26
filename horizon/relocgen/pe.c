@@ -1,6 +1,4 @@
-/* pe.c: the parts of pefile 2024.8.26 that relocgen.py depends on, with pefile's own quirks (section order,
- * header length, rva -> file offset adjustments, the import directory's sanity limits), so that the imports,
- * skip ranges and TLS callbacks come out the same. Reads the file with fseek/fread, never whole. */
+/* Follows pefile 2024.8.26, quirks included, so the imports, skip ranges and TLS callbacks match relocgen.py. */
 #include "pe.h"
 
 #include <stdlib.h>
@@ -14,7 +12,7 @@
 static u16 g16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 static u32 g32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
 
-/* file bytes [off, off + len), clipped to the file; returns how many */
+/* clipped to the file, returns how many bytes were read */
 static i64 rd(pe_t *pe, i64 off, i64 len, u8 *out)
 {
     size_t n;
@@ -24,8 +22,6 @@ static i64 rd(pe_t *pe, i64 off, i64 len, u8 *out)
     n = fread(out, 1, (size_t)len, pe->f);
     return (i64)n;
 }
-
-/* ---- pefile section geometry ---- */
 
 static i64 adj_sa(const pe_t *pe, i64 val)
 {
@@ -73,7 +69,7 @@ static i64 sec_get(pe_t *pe, const sect_t *s, i64 rva, i64 len, u8 *out)
     return rd(pe, off, end - off, out);
 }
 
-/* PE.get_data(rva, len): bytes read, or -1 for PEFormatError */
+/* PE.get_data: bytes read, or -1 for PEFormatError */
 static i64 get_data(pe_t *pe, i64 rva, i64 len, u8 *out)
 {
     int k = sec_by_rva(pe, rva);
@@ -88,7 +84,7 @@ static i64 get_data(pe_t *pe, i64 rva, i64 len, u8 *out)
     return sec_get(pe, &pe->sec[k], rva, len, out);
 }
 
-/* PE.get_string_at_rva: bytes up to the first NUL */
+/* PE.get_string_at_rva */
 static i64 get_string(pe_t *pe, i64 rva, i64 max, u8 *out)
 {
     int k = sec_by_rva(pe, rva);
@@ -105,8 +101,6 @@ static i64 get_offset_from_rva(pe_t *pe, i64 rva)
     if (k < 0) return rva; /* get_data succeeded on this rva, so rva < len(data) */
     return rva - adj_sa(pe, pe->sec[k].va) + ptr_adj(pe, &pe->sec[k]);
 }
-
-/* ---- names ---- */
 
 static int is_alnum(u8 c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
 
@@ -156,11 +150,9 @@ static u16 flag_mask(const u8 *name, i64 n)
     return 0;
 }
 
-/* ---- import directory ---- */
-
 typedef struct { i64 name_len; i64 hnt; u64 address; u16 mask; int named; } imp_t;
 
-/* PE.get_import_table: the thunk values (None and [] both come back empty) */
+/* PE.get_import_table: None and [] both come back empty */
 static void get_import_table(R *r, i64 rva, i64 max_len, vec_t *tab)
 {
     pe_t *pe = &r->pe;
@@ -198,7 +190,7 @@ static void get_import_table(R *r, i64 rva, i64 max_len, vec_t *tab)
     rg_hm_free(&set);
 }
 
-/* PE.parse_imports: 1 with the symbols in out, 0 if it raised */
+/* PE.parse_imports: 1 = ok, 0 = it raised */
 static int parse_imports(R *r, u32 oft, u32 ft, i64 max_len, vec_t *ilt, vec_t *iat, vec_t *out)
 {
     pe_t *pe = &r->pe;
@@ -229,7 +221,7 @@ static int parse_imports(R *r, u32 oft, u32 ft, i64 max_len, vec_t *ilt, vec_t *
                 if (!valid_function_name(name, nlen)) invalid = 1;
             }
         }
-        if (!by_ord && !has_name) return 0; /* "Invalid entries, aborting parsing." */
+        if (!by_ord && !has_name) return 0; /* pefile: "Invalid entries, aborting parsing." */
         if (invalid) {
             if (num_invalid > 1000 && (size_t)num_invalid == idx) return 0;
             num_invalid++;
@@ -293,7 +285,6 @@ static void parse_import_directory(R *r)
         dlen = get_string(pe, name, MAX_DLL_LENGTH, dll);
         if (!valid_dos_filename(dll, dlen)) dlen = 9; /* "*invalid*" */
         if (!dlen) continue;
-        /* rva_structures: thunk arrays, hint/name entries, dll name */
         if (oft) skip(r, oft, (i64)oft + 4 * ((i64)syms.n + 1));
         if (ft) skip(r, ft, (i64)ft + 4 * ((i64)syms.n + 1));
         for (i = 0; i < syms.n; i++) {
@@ -311,7 +302,7 @@ static void parse_import_directory(R *r)
     rg_vec_free(&ilt);
     rg_vec_free(&iat);
     rg_vec_free(&syms);
-    /* dict: the last import written at an address wins */
+    /* like a Python dict, the last import written at an address wins */
     if (pe->impmap.n) {
         impmap_t *a = pe->impmap.p;
         size_t i, o = 0;
@@ -323,8 +314,6 @@ static void parse_import_directory(R *r)
         pe->impmap.n = o + 1;
     }
 }
-
-/* ---- headers ---- */
 
 void rg_pe_open(R *r, const char *path, int full)
 {
@@ -368,9 +357,9 @@ void rg_pe_open(R *r, const char *path, int full)
     pe->size = g32(b + 56);
     pe->soh = g32(b + 60);
     nrva = g32(b + 92);
-    if (pe->magic == 0x20b) return; /* PE32+: never an i386 image relocgen handles */
+    if (pe->magic == 0x20b) return; /* PE32+: never an i386 image */
 
-    /* data directories, right after the 96-byte PE32 optional header whatever SizeOfOptionalHeader says */
+    /* always right after the 96-byte PE32 optional header, whatever SizeOfOptionalHeader says */
     off = (i64)opt_off + 96;
     for (i = 0; i < (nrva & 0x7fffffff) && i < 16; i++) {
         u8 e[8] = {0};
@@ -383,7 +372,6 @@ void rg_pe_open(R *r, const char *path, int full)
     }
     if (!full || pe->machine != 0x14c) return;
 
-    /* sections */
     pe->sec = rg_xcalloc(r, (size_t)(pe->nsections < MAX_SECTIONS ? pe->nsections : MAX_SECTIONS) * sizeof(sect_t) + 1);
     for (i = 0; i < pe->nsections; i++) {
         u8 h[40];
@@ -413,7 +401,7 @@ void rg_pe_open(R *r, const char *path, int full)
         if (errs >= 3) break;
         pe->sec[pe->nsec++] = s;
     }
-    /* stable sort by VirtualAddress */
+    /* has to be a stable sort */
     for (i = 1; i < (u32)pe->nsec; i++) {
         sect_t t = pe->sec[i];
         int j = (int)i - 1;
@@ -436,7 +424,7 @@ void rg_pe_open(R *r, const char *path, int full)
     if (pe->hdrlen > pe->flen) pe->hdrlen = pe->flen;
     sec_by_rva(pe, pe->entry); /* pefile looks the entry point up once, which primes its section cache */
 
-    /* parse_data_directories: import first; TLS is reached only with at least 10 directories */
+    /* pefile order: import first, TLS only with at least 10 directories */
     if (ndirs > 1 && pe->dva[1]) parse_import_directory(r);
     if (ndirs > 9 && pe->dva[9]) {
         u8 t[24];

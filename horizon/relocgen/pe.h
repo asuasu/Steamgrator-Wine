@@ -1,5 +1,3 @@
-/* pe.h: internal to relocgen. The analysis state and the PE reader, which follows pefile 2024.8.26 (the parts
- * relocgen.py relies on: headers, sections, import directory, TLS) so both tools see the same imports. */
 #ifndef RELOCGEN_PE_H
 #define RELOCGEN_PE_H
 
@@ -16,9 +14,9 @@ typedef uint16_t u16;
 typedef uint8_t u8;
 
 #ifndef RELOCGEN_MAX_IMAGE
-#define RELOCGEN_MAX_IMAGE (1024u << 20) /* SizeOfImage above this is refused (the image is held in memory) */
+#define RELOCGEN_MAX_IMAGE (1024u << 20) /* the image is held in memory, so bigger ones are refused */
 #endif
-#define DCACHE 4096                       /* decoded-instruction cache of the register walk (entries, power of 2) */
+#define DCACHE 4096                       /* entries, power of 2 */
 
 typedef struct { i64 lo, hi; } range_t;
 typedef struct { void *p; size_t n, cap; } vec_t;
@@ -29,7 +27,7 @@ typedef struct { hm_ent *e; size_t cap, used, n; } hm_t;
 typedef struct {
     u8 name[8];
     u32 vsize, va, rawsize, rawptr, chars;
-    /* pefile SectionStructure.contains_rva, computed on first use */
+    /* pefile contains_rva, computed on first use */
     int cached;
     i64 min_addr, max_addr;
     int has_next;
@@ -50,7 +48,7 @@ typedef struct {
     int lastsec;  /* pefile _get_section_by_rva_last_used */
     int total_import_symbols;
     vec_t impmap;  /* impmap_t, sorted by addr */
-    vec_t impskip; /* range_t: what rva_structures skips for the import directory */
+    vec_t impskip; /* range_t, import directory ranges to skip */
     int has_tls;
     u32 tls_callbacks;
 } pe_t;
@@ -75,11 +73,10 @@ typedef struct R {
     pe_t pe;
     u32 base, size;
     u8 *mem;
-    range_t *code, *codem; /* Image.code (section order), and merged/sorted for in_code */
+    range_t *code, *codem; /* section order, and merged/sorted for in_code */
     int ncode, ncodem;
     csh cs;
     cs_insn *insn, *insn2;
-    /* Disasm */
     bm_t cov1, cov2, starts, data_refs, rejected, lsdas, call_t, branch_t, flag_args;
     bm_t rel, tables;
     hm_t relv;
@@ -112,9 +109,8 @@ int rg_hm_get(const hm_t *h, u64 k, u32 *v);
 void rg_hm_put(R *r, hm_t *h, u64 k, u32 v);
 void rg_hm_free(hm_t *h);
 
-/* pe.c */
 void rg_pe_open(R *r, const char *path, int full); /* full: also sections, imports, TLS */
-void rg_pe_load_image(R *r);                        /* r->mem: headers and sections at their RVAs */
+void rg_pe_load_image(R *r);
 void rg_pe_close(pe_t *pe);
 
 #endif

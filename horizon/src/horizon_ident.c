@@ -1,24 +1,6 @@
-/* horizon_ident.c: file identity (st_dev, st_ino) on the SD card.
- *
- * libnx's fs device leaves st_dev and st_ino 0 for every file. Wine identifies files by that pair:
- * find_drive_nt_root maps a Unix path to a drive letter by comparing the pair of each parent
- * directory with the drive roots (every directory would be A:, whose absent entry is 0/0), the
- * wineserver keys its inode objects (sharing, locks) by it, and ntdll's loader takes two files with
- * one pair for one module. So the "sdmc" device is replaced by a copy whose stat/lstat/fstat fill
- * the pair from the file's canonical path: absolute, without "sdmc:", "." and "..", lowercase (exFAT
- * is case-insensitive). newlib's dev_t and ino_t are 16 bits each: a 31-bit part of a FNV-1a hash
- * is split across both. dev_t is signed (short) and the wineserver hashes it with %, so st_dev is
- * kept in 1..0x7fff: a negative one indexed device_hash out of bounds (data abort in get_device).
- *
- * shortcut: identity follows the path, so a renamed file gets a new one, and two paths may collide
- * (32 bits); upgrade to a path->id table if a game renames open files or a collision shows up.
- *
- * The same device also lets one file be open more than once while somebody writes to it. Horizon's FS
- * gives a file open for writing to nobody else: every other open, and libnx's stat (which opens the file
- * for its size), fails with EIO. Windows programs do that all the time: Unity 2018 opens output_log.txt
- * twice (stdout and stderr), and with the second open refused it went on with a closed stdout and died in
- * the CRT's invalid parameter handler (AKIBA'S TRIP). See "shared opens" below.
- * Compiled WITHOUT -include horizon.h. */
+/* libnx leaves st_dev/st_ino at 0, but Wine identifies files by them, so hash the canonical path.
+ * A renamed file gets a new identity, and two paths may collide.
+ * Also lets a file be open twice while written, which Horizon's FS refuses. Build without -include horizon.h. */
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,7 +14,7 @@
 
 #define CANON_MAX 1024
 
-/* path as "/lower/case", without "sdmc:", "." and ".."; not terminated: returns the length */
+/* lowercase, no "sdmc:", "." or ".."; returns the length, not terminated */
 static size_t canonical_path( const char *path, const char *cwd, char buf[CANON_MAX] )
 {
     const char *src[2], *p;
@@ -75,14 +57,14 @@ static uint32_t canonical_hash( const char *buf, size_t len )
     return h;
 }
 
-/* 32-bit identity of a path (relative paths are taken from cwd, both may carry "sdmc:") */
+/* relative paths are taken from cwd; both may carry "sdmc:" */
 uint32_t horizon_path_identity( const char *path, const char *cwd )
 {
     char buf[CANON_MAX];
     return canonical_hash( buf, canonical_path( path, cwd, buf ) );
 }
 
-/* st_dev from an identity: positive as a signed 16-bit dev_t, never 0 */
+/* dev_t is a signed 16-bit and the wineserver uses it with %, so keep it positive and never 0 */
 static unsigned int identity_dev( uint32_t id )
 {
     unsigned int dev = (id >> 16) & 0x7fff;
@@ -108,13 +90,9 @@ static uint32_t identity( const char *path )
     return horizon_path_identity( path, getcwd( cwd, sizeof(cwd) ) );
 }
 
-/* ---- shared opens. Each file open for writing is in this list with a copy of libnx's file struct
- * (fs_dev.c fsdev_file_t: the FsFile session, the open flags, the position, the timestamps). Another open
- * of the same path gets the same session in a struct of its own, so with its own position and access;
- * the session closes with the last of them. The real open asks for reading and writing, whatever the
- * first one wanted, so that any later access can use it; each struct's flags still hold its own access.
- * shortcut: a file open only for reading, then opened for writing, is still refused by the FS (logged);
- * upgrade by reopening the readers' sessions if a game needs it. */
+/* Opens of a file being written share one FsFile session, each with its own position and flags.
+ * The real open is always read+write so later ones can use it.
+ * TODO: a file open for reading, then opened for writing, is still refused. */
 #define FSDEV_SIZE   0x40   /* the layout checked below */
 #define FSDEV_FLAGS  0x10
 #define FSDEV_OFFSET 0x18
@@ -125,7 +103,7 @@ struct shared_file
     struct shared_file *next;
     int refs;
     size_t len;
-    char *path;                    /* canonical */
+    char *path;
     _Alignas(8) char fs[FSDEV_SIZE];
 };
 static struct shared_file *shared_files;
@@ -134,7 +112,7 @@ static int shared_ok;              /* the file struct is the one known here */
 
 static int *fs_flags( void *fs ) { return (int *)((char *)fs + FSDEV_FLAGS); }
 
-/* lock held */
+/* needs lock */
 static struct shared_file *shared_find( const char *path, size_t len )
 {
     struct shared_file *s;
@@ -143,7 +121,7 @@ static struct shared_file *shared_find( const char *path, size_t len )
     return NULL;
 }
 
-/* lock held: a new file struct on an open session */
+/* needs the lock */
 static int shared_open( struct _reent *r, struct shared_file *s, void *fs, int flags )
 {
     static int told;
@@ -163,7 +141,7 @@ static int shared_open( struct _reent *r, struct shared_file *s, void *fs, int f
     return 0;
 }
 
-/* lock held: remember a file just opened for writing (without memory it only can't be shared) */
+/* needs the lock; out of memory only means it can't be shared */
 static void shared_add( const char *path, size_t len, const void *fs )
 {
     struct shared_file *s = malloc( sizeof(*s) );
@@ -217,7 +195,7 @@ static int ident_close( struct _reent *r, void *fs )
     pthread_mutex_lock( &shared_lock );
     for (p = &shared_files; (s = *p); p = &s->next)
     {
-        if (memcmp( s->fs, fs, FSDEV_FLAGS )) continue;  /* another session */
+        if (memcmp( s->fs, fs, FSDEV_FLAGS )) continue;
         if (--s->refs)
         {
             pthread_mutex_unlock( &shared_lock );
@@ -228,7 +206,7 @@ static int ident_close( struct _reent *r, void *fs )
         free( s );
         break;
     }
-    ret = sdmc_orig->close_r( r, fs );  /* under the lock: an open waiting for it finds the file free */
+    ret = sdmc_orig->close_r( r, fs );  /* under the lock, so an open waiting for it finds the file free */
     pthread_mutex_unlock( &shared_lock );
     return ret;
 }
@@ -269,8 +247,7 @@ static int ident_lstat( struct _reent *r, const char *path, struct stat *st )
     return stat_path( r, sdmc_orig->lstat_r ? sdmc_orig->lstat_r : sdmc_orig->stat_r, path, st );
 }
 
-/* Replace "sdmc" (AddDevice replaces a device of the same name in place, so it stays the default
- * device). 0, or -1. Call before anything copies the sdmc devoptab (horizon_dosdevices_init). */
+/* 0, or -1. Call before anything copies the sdmc devoptab (horizon_dosdevices_init). */
 int horizon_identity_init(void)
 {
     if (!(sdmc_orig = GetDeviceOpTab( "sdmc" ))) return -1;

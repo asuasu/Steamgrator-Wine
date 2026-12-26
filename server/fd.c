@@ -983,8 +983,7 @@ static int get_next_timeout( struct timespec *ts )
 }
 
 #ifdef __horizon__
-/* Set by the master pipe handler (request.c) when the process is exiting: the server thread must
- * leave before libnx's exit unmounts the filesystems its fds live on (horizon_server.c). */
+/* Set when the process is exiting: the server thread must leave before libnx unmounts the filesystems. */
 volatile int horizon_server_stopping;
 #endif
 
@@ -1122,8 +1121,7 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     /* make sure it is still the same file */
     struct stat st;
 #ifdef __horizon__
-    /* no name (open_fd's realpath failed): Linux's stat(NULL) returns EFAULT, here it faults and
-     * takes the whole process down (Sexy Saint Emily, 2168-0002). The file stays. */
+    /* No name (realpath failed): stat(NULL) returns EFAULT on Linux, here it kills the process. The file stays. */
     if (!fd->unix_name)
     {
         fprintf( stderr, "wineserver: horizon: delete on close of a file without a name: not deleted\n" );
@@ -2059,7 +2057,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         {
             fd->unix_name = realpath( path, NULL );
 #ifdef __horizon__
-            /* the file is open, so it exists: say why there is no name, keep the client's if absolute */
+            /* the file is open so it exists: say why there is no name, keep the client's if absolute */
             if (!fd->unix_name)
             {
                 fprintf( stderr, "wineserver: horizon: realpath(%s) after open: %s\n", path, strerror( errno ) );
@@ -2886,10 +2884,8 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
 
 /* set new name for the fd */
 #ifdef __horizon__
-/* rename() for set_fd_name. Horizon's FS will not rename a file that is open (libnx reports EIO;
- * wintest boot 23: MoveFileEx -> ERROR_NOACCESS), and MoveFileEx always renames through an open
- * handle. So on EIO: close our descriptor, rename, reopen it (under the new name, or the old one
- * if the rename still fails) at the same offset. 0, or -1 with errno. */
+/* Horizon can't rename an open file (EIO), and MoveFileEx always has it open: close, rename, reopen
+ * at the same offset. 0, or -1 with errno. */
 static int horizon_rename_open( struct fd *fd, const char *name )
 {
     int flags, unix_fd, err;
@@ -3053,8 +3049,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = realpath( name, NULL );
 #ifdef __horizon__
-    /* wintest boot 24: the rename worked but realpath of the new name failed (MoveFileEx ->
-     * ERROR_NOT_ENOUGH_MEMORY). Say why, and keep the name the client gave when it is absolute. */
+    /* realpath can fail on the new name: say why and keep the client's if absolute */
     if (!fd->unix_name)
     {
         fprintf( stderr, "wineserver: horizon: realpath(%s) after rename: %s\n", name, strerror( errno ) );

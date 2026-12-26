@@ -1610,8 +1610,7 @@ static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_
 {
 }
 
-/* The framebuffer surface code lives in the EGL block but is used outside it; without EGL
- * (Horizon v1 has no OpenGL) nothing is ever a framebuffer surface. */
+/* Lives in the EGL block but is used outside it; without EGL nothing is a framebuffer surface. */
 struct framebuffer_surface
 {
     struct opengl_drawable base;

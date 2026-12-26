@@ -1,7 +1,5 @@
-/* What horizon_posix.o and horizon_fs.o call in the rest of horizon/src. Meson's link probes link those
- * two objects alone (gst/cross-horizon.txt), so a new call there made every probe fail: "frexp() is missing".
- * gst/build.sh adds this object to libgstcompat.a only while meson runs; wine.nro never sees it. Probes are
- * linked, not run. Another "undefined reference" in meson-log.txt: add the name here. */
+/* Stubs for meson's link probes, which only link horizon_posix.o and horizon_fs.o. Never in wine.nro.
+ * If every probe fails with an "undefined reference" in meson-log.txt, add the name here. */
 void horizon_is_log_fd(void) {}
 void horizon_socks_close(void) {}
 void horizon_socks_sendmsg(void) {}

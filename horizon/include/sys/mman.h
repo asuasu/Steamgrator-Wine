@@ -1,6 +1,4 @@
-/* sys/mman.h for Horizon (newlib has none): mappings live in the hzposix arena.
- * PROT_EXEC is refused by hzposix (EACCES): native ARM code goes through kaiHEN JIT
- * (virtual.c, see horizon/README.md); guest x86 "executable" pages are plain RW data. */
+/* newlib has none. PROT_EXEC is refused (EACCES): native code goes through kaiHEN's JIT, x86 code is plain data. */
 #ifndef WINE_HORIZON_SYS_MMAN_H
 #define WINE_HORIZON_SYS_MMAN_H
 #include <stddef.h>
@@ -18,7 +16,7 @@
 #define MAP_ANONYMOUS       HZ_MAP_ANONYMOUS
 #define MAP_ANON            HZ_MAP_ANONYMOUS
 #define MAP_FIXED_NOREPLACE HZ_MAP_FIXED_NOREPLACE
-#define MAP_NORESERVE       0x4000  /* Linux value; dropped: the arena commits on demand anyway */
+#define MAP_NORESERVE       0x4000  /* Linux value; ignored, the arena commits on demand anyway */
 #define MAP_FAILED          HZ_MAP_FAILED
 
 #define MADV_NORMAL   0
@@ -32,7 +30,7 @@ static inline void *horizon_mmap( void *addr, size_t len, int prot, int flags, i
 static inline int horizon_madvise( void *addr, size_t len, int advice )
 {
     (void)addr; (void)len; (void)advice;
-    return 0;  /* advisory only; MADV_DONTNEED users in Wine re-map instead */
+    return 0;  /* advisory only; Wine's MADV_DONTNEED users re-map instead */
 }
 static inline int horizon_mlock( const void *addr, size_t len ) { (void)addr; (void)len; return 0; }
 static inline int horizon_munlock( const void *addr, size_t len ) { (void)addr; (void)len; return 0; }

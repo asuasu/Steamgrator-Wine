@@ -1,11 +1,8 @@
-/* wintest.exe: the second x86-64 program for the Wine NRO, after hello.exe. A battery of Win32
- * features a game needs, each one logged before it runs ("RUN x"), so that a crash names the test
- * it died in. Safe tests first, risky ones last (exceptions, null read, DLLs with a unix side).
- * kernel32 only at link time; every other DLL goes through LoadLibrary, so a missing one is a FAIL
- * line, not a failed process start. No CRT: memset/memcpy below, no stack arrays over 4 KiB.
- *   x86_64-w64-mingw32-clang -O2 -nostdlib -e entry -o wintest.exe wintest.c -lkernel32  (horizon/build.sh pe)
- * Output goes to wine.log; the exit code is the number of failures. */
-#include <winsock2.h>  /* types only: the functions come from GetProcAddress */
+/* Win32 test battery. Each test is logged before it runs, so a crash names it; risky ones go last.
+ * Only kernel32 at link time, so a missing DLL is a FAIL line. No CRT: no stack arrays over 4 KiB.
+ *   x86_64-w64-mingw32-clang -O2 -nostdlib -e entry -o wintest.exe wintest.c -lkernel32
+ * The exit code is the number of failures. */
+#include <winsock2.h>  /* types only, the functions come from GetProcAddress */
 #include <windows.h>
 #include <intrin.h>
 
@@ -23,8 +20,6 @@ void *memcpy( void *d, const void *s, size_t n )
     while (n--) *p++ = *q++;
     return d;
 }
-
-/* ---- output ---------------------------------------------------------------------------------- */
 
 static HANDLE out;
 static int passes, fails;
@@ -76,7 +71,7 @@ static void run( const char *name )
     flush();
 }
 
-/* starts a result line; the caller adds detail with put*() and calls flush() */
+/* the caller adds detail with put*() and calls flush() */
 static void result( BOOL ok, const char *name )
 {
     if (ok) passes++; else fails++;
@@ -93,8 +88,6 @@ static LONGLONG now_us(void)
     QueryPerformanceCounter( &c );
     return c.QuadPart * 1000000 / qpf;
 }
-
-/* ---- tests ----------------------------------------------------------------------------------- */
 
 static void test_sysinfo(void)
 {
@@ -181,9 +174,8 @@ static void test_cpu(void)
     put_i( t1 - t0 ); put( " us" ); flush();
 }
 
-/* Memory access patterns, to measure what FEX's guest null checks cost (run once with
- * FEX_GUESTNULLCHECKS=1 and once with =0 in env.txt, and compare). Each loop does a fixed amount
- * of work and prints its time; the results feed a volatile sink so nothing is optimized away. */
+/* Measures FEX's null checks: run with FEX_GUESTNULLCHECKS=1 and =0 and compare.
+ * The volatile sink keeps the loops from being optimized away. */
 struct node { struct node *next; unsigned pad[14]; };
 struct item { int x, y, z, w; };
 static volatile unsigned long long bench_sink;
@@ -203,7 +195,7 @@ static void bench_line( const char *name, LONGLONG us, unsigned long long ops )
 static void test_membench(void)
 {
     const SIZE_T words = 4 << 20;  /* 16 MiB of DWORDs */
-    const unsigned nodes = 4096;   /* 256 KiB of nodes: L2-resident chase */
+    const unsigned nodes = 4096;   /* 256 KiB, fits in L2 */
     const unsigned items = 65536;  /* 1 MiB of structs */
     unsigned *arr;
     struct node *chain;
@@ -221,13 +213,13 @@ static void test_membench(void)
     it = (struct item *)(chain + nodes);
     bytes = (unsigned char *)(it + items);
     for (i = 0; i < words; i++) arr[i] = (unsigned)i * 2654435761u;
-    /* odd multiplier mod 2^12: one cycle through all nodes, in a scattered order */
+    /* odd multiplier mod 2^12: one cycle through all nodes, scattered */
     for (j = 0; j < nodes; j++) chain[j].next = &chain[(j * 2654435761u + 1) % nodes];
     for (j = 0; j < items; j++) { it[j].x = j; it[j].y = j * 3; it[j].z = 0; it[j].w = 7; }
     for (j = 0; j < (1 << 20); j++) bytes[j] = (unsigned char)(j * 31 + 1) | 1;
     bytes[(1 << 20) - 1] = 0;
 
-    /* 1: sequential DWORD loads, scalar (one load per element) */
+    /* sequential loads */
     t0 = now_us();
     sum = 0;
     for (pass = 0; pass < 8; pass++)
@@ -238,7 +230,7 @@ static void test_membench(void)
     bench_sink = sum;
     bench_line( "seq load 8 x 4M DWORD (scalar)", now_us() - t0, 8 * words );
 
-    /* 2: load + store in place (read-modify-write) */
+    /* read-modify-write */
     t0 = now_us();
     for (pass = 0; pass < 4; pass++)
     {
@@ -248,7 +240,7 @@ static void test_membench(void)
     bench_sink = arr[words / 2];
     bench_line( "load+store 4 x 4M DWORD (scalar)", now_us() - t0, 4 * words );
 
-    /* 3: dependent pointer chase in L2 (latency bound) */
+    /* pointer chase in L2, latency bound */
     {
         struct node *p = chain;
         t0 = now_us();
@@ -257,7 +249,7 @@ static void test_membench(void)
         bench_line( "pointer chase 20M (L2)", now_us() - t0, 20000000ull );
     }
 
-    /* 4: struct fields, base + displacement */
+    /* struct fields, base + displacement */
     t0 = now_us();
     for (pass = 0; pass < 100; pass++)
     {
@@ -267,7 +259,7 @@ static void test_membench(void)
     bench_sink = it[items / 3].z;
     bench_line( "struct fields 100 x 64k (3 loads + 1 store)", now_us() - t0, 100ull * items * 4 );
 
-    /* 5: byte strlen-style scan */
+    /* strlen-style byte scan */
     t0 = now_us();
     sum = 0;
     for (pass = 0; pass < 20; pass++)
@@ -279,7 +271,7 @@ static void test_membench(void)
     bench_sink = sum;
     bench_line( "byte scan 20 x 1 MiB", now_us() - t0, 20ull << 20 );
 
-    /* 6: calls with stack traffic */
+    /* calls with stack traffic */
     t0 = now_us();
     bench_sink = fib( 27 );
     bench_line( "fib(27) with a volatile local (stack)", now_us() - t0, 317811ull * 2 );
@@ -675,8 +667,7 @@ static void test_libraries(void)
     }
 }
 
-/* a window and its message loop (user32 -> win32u syscalls, and back into the program through the
- * window procedure): what LeyLine's launcher died in under WoW64 (boot 50, NtUserPeekMessage) */
+/* covers callbacks from win32u into the program's window procedure */
 static LONG wndproc_calls;
 
 static LRESULT CALLBACK test_wndproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
@@ -686,8 +677,7 @@ static LRESULT CALLBACK test_wndproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp 
     if (!p_def) p_def = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), "DefWindowProcA" );
     if (msg == WM_GETMINMAXINFO)
     {
-        /* what the 64-bit side sent, as the 32-bit window procedure sees it (boot 58/59: LeyLine's
-         * windows came back with ptMinTrackSize 5439628x5439531) */
+        /* check what the 64-bit side sent, ptMinTrackSize once came back as garbage */
         const MINMAXINFO *mm = (const MINMAXINFO *)lp;
         LRESULT r;
         put( "INFO WM_GETMINMAXINFO in: max " ); put_i( mm->ptMaxSize.x ); put( "x" ); put_i( mm->ptMaxSize.y );
@@ -810,7 +800,6 @@ static void test_window(void)
     result( p_destroy( hwnd ), "DestroyWindow" ); flush();
 }
 
-/* loopback TCP through ws2_32 (its unix side runs on libnx's BSD sockets) */
 static void test_sockets(void)
 {
     HMODULE m;
@@ -892,9 +881,8 @@ static void test_null_read(void)
     LONG before = veh_hits;
     unsigned v = 0;
 
-    /* last: an access below 64 KiB. FEX's guest null check (fex patch 0003) should turn it into
-     * an access violation without touching memory; without it the process dies here. */
-    /* FEX_GUESTNULLCHECKS=0 (env.txt, to measure the checks' cost): the read would really fault */
+    /* Last: without FEX's guest null check the process dies here */
+    /* FEX_GUESTNULLCHECKS=0: the read would really fault */
     {
         char val[8];
         DWORD n = GetEnvironmentVariableA( "FEX_GUESTNULLCHECKS", val, sizeof(val) );

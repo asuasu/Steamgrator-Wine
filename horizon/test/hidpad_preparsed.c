@@ -1,13 +1,7 @@
-/* hidpad_preparsed.c: prints, as a C array, the preparsed data Wine's own HID parser (dlls/hidparse.sys) builds
- * from the report descriptor of the virtual Xbox 360 pad (wine/patches/0043, dlls/ntdll/unix/hidpad.c). That
- * file serves the bytes for IOCTL_HID_GET_COLLECTION_DESCRIPTOR, as hidclass.sys would; built from the same
- * sources, so the layout is the one hid.dll and win32u read. Regenerate after a Wine update that changes
- * include/wine/hid.h or the descriptor:
- *
- *   podman run --rm --network none -v "<repo>:/work" -w /work steamgrator-switch bash -c \
- *     'gcc -w -D__WINESRC__ -I wine/src/include -o /tmp/g wine/tools/hidpad_preparsed.c && /tmp/g'
- *
- * Host gcc on a 64-bit Linux: Wine's headers keep LONG/ULONG 32-bit there (as on Windows), checked below. */
+/* Prints the preparsed data of the virtual Xbox 360 pad for dlls/ntdll/unix/hidpad.c, using Wine's own parser.
+ * Regenerate when include/wine/hid.h or the descriptor changes (64-bit Linux gcc):
+ *   podman run --rm --network none -v "<repo>:/work" -w /work steamgrator-switch bash -c 'gcc -w -D__WINESRC__ -I
+ * include -o /tmp/g horizon/test/hidpad_preparsed.c && /tmp/g' */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -27,9 +21,9 @@
 
 #include "../src/dlls/hidparse.sys/main.c"
 
-/* the Xbox 360 pad as Windows' xusb22 shows it to HID: sticks X/Y and Rx/Ry, both triggers on one Z axis, 10
- * buttons (A B X Y LB RB Back Start LS RS), a hat; no report ID. Input report: 12 bytes (13 with the ID byte). */
-/* the debug channel: always off */
+/* Same layout as Windows' xusb22: both triggers share Z, no report ID.
+ * Input report is 12 bytes, 13 with the ID byte. */
+/* debug channel, always off */
 unsigned char __cdecl __wine_dbg_get_channel_flags( struct __wine_debug_channel *channel ) { return 0; }
 const char * __cdecl __wine_dbg_strdup( const char *str ) { return str; }
 int __cdecl __wine_dbg_output( const char *str ) { return 0; }

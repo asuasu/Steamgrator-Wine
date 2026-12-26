@@ -2255,11 +2255,8 @@ static CRITICAL_SECTION_DEBUG component_info_cache_cs_dbg =
 };
 static CRITICAL_SECTION component_info_cache_cs = { &component_info_cache_cs_dbg, -1, 0, 0, 0, 0 };
 
-/* steamgrator-switch2: Wine registers WIC's components (decoders, encoders, converters, pixel formats)
- * while wineboot installs wine.inf, which the one-process Switch 2 build never runs. The prefix had none,
- * so every CreateDecoder failed and LeyLine's menu background (an image loaded through WIC) stayed black
- * (boot 100). Before the first lookup, if the decoder category is missing, run this DLL's own
- * DllRegisterServer, writing the data wineboot would have written; the server saves it with the prefix. */
+/* Wineboot registers the WIC components and it never runs here, so every CreateDecoder would fail.
+ * Run our own DllRegisterServer before the first lookup if they are missing. */
 HRESULT WINAPI DllRegisterServer(void);  /* regsvr.c */
 
 static BOOL WINAPI register_components_once( INIT_ONCE *once, void *param, void **context )

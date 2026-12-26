@@ -1,5 +1,5 @@
-/* Host check of horizon_ident.c's shared opens over a model of Horizon's FS (one writer and nobody else,
- * or any number of readers): cc -Istub share_test.c -lpthread */
+/* Host check over a model of Horizon's FS (one writer alone, or any number of readers):
+ * cc -Istub share_test.c -lpthread */
 #define _GNU_SOURCE
 #include "../src/horizon_ident.c"
 #undef NDEBUG
@@ -85,7 +85,7 @@ int main(void)
     int i;
 
     assert( !horizon_identity_init() && shared_ok );
-    /* Unity: the same log for stdout and stderr, append */
+    /* Unity: same log for stdout and stderr, append */
     assert( !dev.open_r( &r, a, LOG, O_WRONLY | O_CREAT | O_TRUNC, 0 ) );
     size = 7;
     ((struct fake *)a)->offset = 7;
@@ -93,26 +93,25 @@ int main(void)
     assert( real_opens == 1 && ((struct fake *)b)->session == ((struct fake *)a)->session );
     assert( ((struct fake *)b)->offset == 0 && ((struct fake *)a)->offset == 7 && size == 7 );
     assert( ((struct fake *)b)->flags == (O_WRONLY | O_APPEND) && ((struct fake *)a)->flags == O_WRONLY );
-    /* a reader and stat while it is being written; both see the same identity and the size */
+    /* a reader and stat during writes see the same identity and size */
     assert( !dev.open_r( &r, c, LOG, O_RDONLY, 0 ) && ((struct fake *)c)->flags == O_RDONLY );
     assert( !dev.stat_r( &r, LOG, &st ) && st.st_size == 7 );
     assert( !dev.lstat_r( &r, LOG, &st ) && st.st_size == 7 );
     assert( !dev.fstat_r( &r, c, &st2 ) && st2.st_ino == st.st_ino && st2.st_dev == st.st_dev );
-    /* exclusive creation still fails; truncation acts on the shared file */
+    /* exclusive creation still fails, truncation acts on the shared file */
     { char d[96]; assert( dev.open_r( &r, d, LOG, O_RDWR | O_CREAT | O_EXCL, 0 ) == -1 && r._errno == EEXIST ); }
     /* the session outlives the first opener and closes once */
     assert( !dev.close_r( &r, a ) && real_closes == 0 && writers == 1 );
     assert( !dev.open_r( &r, a, LOG, O_RDWR | O_TRUNC, 0 ) && size == 0 );
     assert( !dev.close_r( &r, c ) && !dev.close_r( &r, b ) && real_closes == 0 );
     assert( !dev.close_r( &r, a ) && real_closes == 1 && writers == 0 && !shared_files );
-    /* readers alone: the FS itself; a writer over a reader is still refused */
+    /* a writer over a reader is still refused */
     assert( !dev.open_r( &r, a, LOG, O_RDONLY, 0 ) && !dev.open_r( &r, b, LOG, O_RDONLY, 0 ) && readers == 2 );
     assert( dev.open_r( &r, c, LOG, O_WRONLY, 0 ) == -1 && r._errno == EIO );
     assert( !dev.close_r( &r, a ) && !dev.close_r( &r, b ) && readers == 0 );
     assert( dev.open_r( &r, c, LOG, O_WRONLY, 0 ) == 0 && !dev.close_r( &r, c ) );
     exists = 0;
     assert( dev.open_r( &r, c, LOG, O_WRONLY, 0 ) == -1 && r._errno == ENOENT );
-    /* threads */
     for (i = 0; i < 4; i++) pthread_create( &t[i], NULL, hammer, NULL );
     for (i = 0; i < 4; i++) pthread_join( t[i], NULL );
     assert( !writers && !readers && real_opens == real_closes && !shared_files );

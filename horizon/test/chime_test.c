@@ -1,6 +1,5 @@
-/* The notification's sound (horizon_chime.h) on the PC:
- *   clang -fsanitize=address,undefined -I horizon/src horizon/test/chime_test.c -o build/toast/chime_test.exe
- *   build/toast/chime_test.exe app/romfs/overlay/achievement.wav build/toast */
+/* clang -fsanitize=address,undefined -I horizon/src horizon/test/chime_test.c -o build/toast/chime_test.exe
+ * build/toast/chime_test.exe app/romfs/overlay/achievement.wav build/toast */
 #include "horizon_chime.h"
 
 static int failed;
@@ -35,7 +34,7 @@ int main( int argc, char **argv )
     memset( acc, 0, sizeof(acc) );
     chime_mix( acc, 480 );
     for (i = 0; i < 960; i++) CHECK( !acc[i] );      /* silent until started */
-    CHECK( chime_start() == 1 && chime_start() == 0 );  /* opened twice: played once */
+    CHECK( chime_start() == 1 && chime_start() == 0 );  /* opened twice, played once */
     while (chime_pos < chime_frames)
     {
         for (i = 0; i < 960; i++) acc[i] = 100;      /* over the game's sound */
@@ -54,7 +53,7 @@ int main( int argc, char **argv )
     n = fread( file, 1, sizeof(file), f );
     fclose( f );
     CHECK( load_bytes( argv[2], file, 0 ) && load_bytes( argv[2], file, 11 ) && load_bytes( argv[2], file, 44 ) );
-    CHECK( !load_bytes( argv[2], file, 1000 ) && chime_frames == 478 );  /* cut short: what is there */
+    CHECK( !load_bytes( argv[2], file, 1000 ) && chime_frames == 478 );  /* cut short: keeps what is there */
     memcpy( bad, file, n ); bad[24] = 0x44; bad[25] = 0xac;
     CHECK( load_bytes( argv[2], bad, n ) );            /* 44.1 kHz */
     srand( 1 );

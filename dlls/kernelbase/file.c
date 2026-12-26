@@ -790,15 +790,9 @@ static UINT get_nt_file_options( DWORD attributes, DWORD creation )
     return options;
 }
 
-/***********************************************************************
- *	steamgrator_open_redirect
- *
- * Steamgrator's drop-in steamclient inline-hooks CreateFileW on Windows so that the SteamStub
- * check of a game reads Valve's signed DLL when it opens steamclient*.dll. Here CreateFileW is
- * ARM64EC code, which that x86 hook cannot patch, so the client publishes its redirect function
- * in STEAMGRATOR_OPEN_REDIRECT (a hex address) while the check runs, and only opens of a file
- * named steamclient*.dll ask it. It returns the path to open instead, or NULL.
- */
+/* For SteamStub, opens of steamclient*.dll must read Valve's signed DLL. Steamgrator's x86 hook can't patch
+ * this ARM64EC code, so it puts its redirect function's hex address in STEAMGRATOR_OPEN_REDIRECT.
+ * It returns the path to open instead, or NULL. */
 typedef const WCHAR * (WINAPI *steamgrator_redirect_fn)( const WCHAR *name );
 
 static const WCHAR *steamgrator_open_redirect( const WCHAR *filename )

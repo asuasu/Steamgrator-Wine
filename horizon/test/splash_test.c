@@ -1,4 +1,4 @@
-/* Host check of horizon_splash.c: splash_test <fonts "...font%d.ttf"> <splash.bin> <out prefix> writes PPMs. */
+/* Usage: splash_test <fonts "...font%d.ttf"> <splash.bin> <out prefix>. Writes PPMs. */
 #include "../src/horizon_splash.c"
 
 static void ppm( const char *prefix, int n, const uint32_t *px )

@@ -340,7 +340,7 @@ int grow_file( int unix_fd, file_pos_t new_size )
         return 0;
     }
 #ifdef __horizon__
-    /* the shim memfd has no pwrite-extend; ftruncate sets its (one-time) size directly (horizon_ftruncate) */
+    /* the shim memfd has no pwrite-extend, ftruncate sets its size (only once) */
     (void)zero;
     if (ftruncate( unix_fd, size ) != -1) return 1;
     file_set_error();
@@ -1541,8 +1541,7 @@ struct object *create_user_data_mapping( struct object *root, const struct unico
     if (!(mapping = create_mapping( root, name, attr, sizeof(KUSER_SHARED_DATA),
                                     SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
 #ifdef __horizon__
-    /* one process: write the page the clients read at 0x7ffe0000 (fixed region shared with
-     * ntdll's virtual_alloc_first_teb), not a second mapping of the section's fd */
+    /* one process: write the page the clients read at 0x7ffe0000, not a second mapping of the fd */
     {
         extern void *horizon_user_shared_data(void);
         (void)ptr;

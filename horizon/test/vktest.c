@@ -1,14 +1,7 @@
-/* vktest.exe: first Vulkan test of the Horizon display driver (x86-64, runs under FEX).
- *
- * vulkan-1.dll -> winevulkan -> win32u -> OunceVK, presenting to a VK_KHR_win32_surface (the driver
- * makes it a VK_NN_vi_surface). A full-screen window; for about 10 seconds every frame is cleared to a
- * color that cycles through the hues (vkCmdClearColorImage
- * on the swapchain image, no shaders). Every step goes to stdout (wine.log).
- *
- *   x86_64-w64-mingw32-clang -O2 -Wall -nostdlib -e entry -I<vulkan headers> -o vktest.exe vktest.c
- *       -luser32 -lkernel32
- *
- * Run it: put "/steamgrator/wine/vktest.exe" as the first line of sdmc:/steamgrator/wine/run.txt. */
+/* Clears the swapchain image to a cycling color, no shaders. Steps go to wine.log.
+ *   x86_64-w64-mingw32-clang -O2 -Wall -nostdlib -e entry -I<vulkan headers> -o vktest.exe vktest.c -luser32
+ * -lkernel32
+ * To run: "/steamgrator/wine/vktest.exe" as the first line of sdmc:/steamgrator/wine/run.txt. */
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>

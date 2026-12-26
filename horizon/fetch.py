@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
-"""Downloads what the Horizon build needs besides this repository, all at pinned versions. Run on the host (the build
-container has no network):
+"""Downloads what the Horizon build needs, at pinned versions. Run on the host, the container has no network:
 
-    py -3 horizon/fetch.py            # everything below; what is already there is left alone
-
-  build/wine-hosttools/dl   m4, autoconf, bison, flex (horizon/build.sh hosttools compiles them)
-  build/tools/meson         Meson, for GStreamer
-  build/src/capstone        for horizon/relocgen
-  build/src/gstreamer       with its GLib, libffi and proxy-libintl subprojects, for horizon/gst
-  fex/src                   FEX with horizon/fex/patches (horizon/fex/fetch.py)
+py -3 horizon/fetch.py
 """
 import hashlib
 import os

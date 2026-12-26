@@ -1,16 +1,5 @@
-/* horizon_drv.c: the Horizon display driver, linked into win32u's unix side (horizon/README.md,
- * "win32u"). There is one process and no explorer: win32u's load_display_driver calls
- * horizon_drv_init directly (patch 0031) instead of loading a .drv.
- *
- * The screen is one libnx framebuffer (horizon/src/horizon_video.c, 1280x720). Every top-level
- * window gets a window surface (a DIB that win32u draws into); flushing a surface copies its dirty
- * part to the screen at the window's position. A Vulkan surface is a VK_NN_vi_surface on the same
- * window, which the framebuffer gives up while the surface lives. OpenGL: win32u's EGL path over OunceVK's
- * EGL (Zink on the same Vulkan driver, libouncevk-gl.a); a window's GL surface is an EGL window surface on
- * that same default window, like a Vulkan surface. Input: touch and the left stick as the mouse
- * (HORIZON_ProcessEvents).
- *
- * Compiled with win32u's flags (horizon/build.sh, stage drv), Wine headers only. */
+/* Horizon display driver, linked into win32u since there is no explorer to load a .drv.
+ * Vulkan and GL surfaces use the same window as the framebuffer, which gives it up while they live. */
 #if 0
 #pragma makedep unix
 #endif
@@ -37,19 +26,18 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(horizon);
 
-/* horizon_video.c */
 extern void horizon_video_size( int *width, int *height );
 extern void horizon_video_blit( int x, int y, const uint32_t *src, int src_stride, int width, int height );
 extern void *horizon_video_take_window(void);
 extern void horizon_video_release_window(void);
 extern void horizon_video_set_gdi_on_top( int on );
-extern int horizon_chain_due(void);  /* horizon_chain.c */
-extern void hidpad_pump(void);  /* ntdll unix/hidpad.c: the pad's HID reports */
+extern int horizon_chain_due(void);
+extern void hidpad_pump(void);
 
 static HWND vulkan_hwnd;  /* the window whose Vulkan surface has the screen */
-static int vulkan_hwnd_surfaces;  /* its live surfaces: a VMR9 presenter adds a second one (boot 88) */
+static int vulkan_hwnd_surfaces;  /* a VMR9 presenter adds a second one */
 
-/* a focused GDI window that isn't the Vulkan one (a message box over the game) is shown over it */
+/* a focused GDI window (a message box) goes over the Vulkan one */
 static void update_gdi_on_top(void)
 {
     HWND fg = NtUserGetForegroundWindow(), vk = vulkan_hwnd;
@@ -82,7 +70,7 @@ static BOOL same_rect( const RECT *a, const RECT *b )
     return a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom;
 }
 
-/* where each top-level window is on the screen (its visible rect), from WindowPosChanged */
+/* visible rects, from WindowPosChanged */
 #define MAX_WINDOWS 256
 static struct { HWND hwnd; RECT visible; } windows[MAX_WINDOWS];
 static pthread_mutex_t windows_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -124,8 +112,8 @@ static BOOL get_window_visible( HWND hwnd, RECT *rect )
     return ret;
 }
 
-/* The screen is one image with no desktop painter: where a window was and no longer is, paint the
- * desktop (black). Windows uncovered there get WM_PAINT from win32u and flush over it. */
+/* Nobody paints the desktop here, so clear where the window was.
+ * win32u sends WM_PAINT to whatever got uncovered. */
 static void clear_old_rect( HWND hwnd, const RECT *new_rect )
 {
     RECT old;
@@ -153,14 +141,12 @@ static BOOL get_window_origin( HWND hwnd, POINT *pt )
     return ret;
 }
 
-/* ---- window surfaces */
-
 static void horizon_surface_set_clip( struct window_surface *surface, const RECT *rects, UINT count )
 {
-    /* no clipping against other windows yet: one window at a time */
+    /* no clipping against other windows yet */
 }
 
-/* rect: the surface in window-visible coordinates; dirty: the part to copy, same coordinates */
+/* both rects in window-visible coordinates */
 static BOOL horizon_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
                                    const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
                                    const BITMAPINFO *shape_info, const void *shape_bits )
@@ -234,10 +220,8 @@ static BOOL HORIZON_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *su
     return TRUE;
 }
 
-/* No window manager gives the focus on Horizon: a window shown while no visible window has it stayed
- * unfocused until the first touch (the click activates it), and LeyLine pauses itself while unfocused,
- * so docked (no touch) it never ran (boot 102). The last top-level window shown that can take the focus
- * gets it when the foreground is empty or hidden, from its own thread's event processing. */
+/* There's no window manager to give focus, and some games pause while unfocused.
+ * Activation has to run on the window's own thread. */
 static HWND activate_hwnd;
 
 static BOOL can_activate( HWND hwnd )
@@ -248,10 +232,7 @@ static BOOL can_activate( HWND hwnd )
     return !(ex_style & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
 }
 
-/* Boot 102: the window was active (ActivateWindow on show) and still waited for a touch, so the keyboard
- * focus is checked too: the pad's buttons are keys, and keys go to the focus window, which only the
- * click set. A window manager gives the focus with the activation; an active window of this thread with
- * no focus gets it. The first state seen per window is logged (ERR) to tell which case it was. */
+/* An active window can still lack keyboard focus, and the pad's buttons are keys. */
 static void activate_if_unfocused(void)
 {
     static HWND logged;
@@ -260,7 +241,6 @@ static void activate_if_unfocused(void)
     HWND hwnd = activate_hwnd, fg;
 
     {
-        /* boot 103: no log from the window's thread before the first touch; see who calls this */
         static int calls;
         static DWORD seen[8];
         int i;
@@ -296,10 +276,8 @@ static void activate_if_unfocused(void)
     }
     if (fg == hwnd && info.hwndFocus == hwnd)
     {
-        /* Boot 106: active and focused from the start, and LeyLine still waited for the first touch. On
-         * a desktop the pointer is always somewhere on the screen and a window that appears under it gets
-         * WM_MOUSEMOVE / WM_SETCURSOR; here the server had no pointer position until the first input.
-         * Once per focused window, move the pointer to where horizon_video.c keeps it (screen centre). */
+        /* Some games wait for a first mouse move. The server has no pointer position until then,
+         * so move it once per focused window. */
         static HWND moved_for;
         if (moved_for != hwnd)
         {
@@ -368,8 +346,6 @@ static BOOL HORIZON_CreateDesktop( const WCHAR *name, UINT width, UINT height )
     return TRUE;
 }
 
-/* ---- display: one GPU, one source, one monitor, one mode */
-
 static UINT HORIZON_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param )
 {
     static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE |
@@ -401,11 +377,10 @@ static UINT HORIZON_UpdateDisplayDevices( const struct gdi_device_manager *devic
 static LONG HORIZON_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                            DWORD flags, LPVOID lpvoid )
 {
-    return DISP_CHANGE_SUCCESSFUL;  /* one mode */
+    return DISP_CHANGE_SUCCESSFUL;
 }
 
-/* ---- Vulkan: VK_KHR_win32_surface becomes VK_NN_vi_surface on the default window (patch 0032 adds
- * the extension to the host instance). One surface at a time owns the screen. */
+/* win32_surface becomes VK_NN_vi_surface on the default window; one surface at a time owns the screen */
 
 typedef struct
 {
@@ -464,7 +439,7 @@ static VkResult horizon_vulkan_surface_create( HWND hwnd, BOOL raw, const struct
     ERR( "hwnd %p: vkCreateViSurfaceNN %d\n", hwnd, res );
     if (res)
     {
-        client_surface_release( *client );  /* gives the window back to GDI */
+        client_surface_release( *client );
         *client = NULL;
     }
     else
@@ -485,8 +460,7 @@ static VkBool32 horizon_get_physical_device_presentation_support( struct vulkan_
 
 static void horizon_map_instance_extensions( struct vulkan_instance_extensions *extensions )
 {
-    /* host -> client: the host has KHR_surface (and vi_surface): offer win32_surface;
-     * client -> host: win32_surface needs KHR_surface (vi_surface is added by patch 0032) */
+    /* vi_surface itself is added to the host instance in win32u */
     if (extensions->has_VK_KHR_win32_surface) extensions->has_VK_KHR_surface = 1;
     if (extensions->has_VK_KHR_surface) extensions->has_VK_KHR_win32_surface = 1;
 }
@@ -516,11 +490,8 @@ static UINT HORIZON_VulkanInit( UINT version, void *vulkan_handle, const struct 
     return STATUS_SUCCESS;
 }
 
-/* ---- OpenGL: win32u loads OunceVK's EGL (nro_main.c registers it as libEGL.so.1, WINE_USE_EGL=1) and
- * does pixel formats, contexts and pbuffers itself (its egldrv); the driver adds the window surface.
- * EGL_DEFAULT_DISPLAY is the Switch display, whose native windows are NWindows: a GL window surface is
- * eglCreateWindowSurface on the default NWindow, taken from the GDI framebuffer as a Vulkan surface takes
- * it (one surface owns the screen at a time). */
+/* win32u's egldrv does formats, contexts and pbuffers; only the window surface is ours.
+ * One surface owns the screen at a time, as with Vulkan. */
 
 static const struct egl_platform *gl_egl;
 static const struct opengl_funcs *gl_funcs;
@@ -529,7 +500,7 @@ static const struct opengl_drawable_funcs horizon_gl_drawable_funcs;
 
 static void horizon_gl_init_egl_platform( struct egl_platform *platform )
 {
-    /* type 0: win32u opens eglGetDisplay( EGL_DEFAULT_DISPLAY ) */
+    /* type 0: win32u opens EGL_DEFAULT_DISPLAY */
     gl_egl = platform;
 }
 
@@ -568,13 +539,13 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
     if (!gl_egl || !gl_egl->config_count || format < 1) return FALSE;
     config = gl_egl->configs[(format - 1) % gl_egl->config_count];
 
-    /* an old surface of this window (another format) gives the window back first */
+    /* the window's old surface has to give the screen back first */
     if (previous)
     {
         opengl_drawable_release( previous );
         *drawable = NULL;
     }
-    /* taken before the client surface exists: from here its destroy (horizon_client_destroy) gives it back */
+    /* take it before the client surface exists: its destroy gives it back */
     window = horizon_video_take_window();
     if (!(client = client_surface_create( sizeof(struct client_surface), &horizon_client_funcs, hwnd )))
     {
@@ -582,7 +553,7 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
         return FALSE;
     }
     gl = opengl_drawable_create( sizeof(*gl), &horizon_gl_drawable_funcs, format, client );
-    /* counted now: the release on any failure below (horizon_client_destroy) uncounts it */
+    /* count it now: a failure below uncounts it in horizon_client_destroy */
     if (vulkan_hwnd != hwnd) vulkan_hwnd_surfaces = 0;
     vulkan_hwnd = hwnd;
     vulkan_hwnd_surfaces++;
@@ -619,7 +590,7 @@ static UINT HORIZON_OpenGLInit( UINT version, const struct opengl_funcs *opengl_
         return STATUS_NOT_SUPPORTED;
     }
     gl_funcs = opengl_funcs;
-    horizon_gl_driver_funcs = **driver_funcs;   /* win32u's egldrv: formats, contexts, pbuffers */
+    horizon_gl_driver_funcs = **driver_funcs;
     horizon_gl_driver_funcs.p_init_egl_platform = horizon_gl_init_egl_platform;
     horizon_gl_driver_funcs.p_surface_create = horizon_gl_surface_create;
     *driver_funcs = &horizon_gl_driver_funcs;
@@ -627,8 +598,7 @@ static UINT HORIZON_OpenGLInit( UINT version, const struct opengl_funcs *opengl_
     return STATUS_SUCCESS;
 }
 
-/* Touch and the left stick (horizon_input_poll) as the mouse. win32u calls this from message waits and
- * peeks; on Horizon it is called without QS_DRIVER, and waits wake every 16 ms to call it (message.c). */
+/* Called from message waits and peeks, without QS_DRIVER; waits wake every 16 ms for it. */
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static int input_buttons;
 
@@ -645,10 +615,8 @@ static BOOL HORIZON_ProcessEvents( DWORD mask )
         NtTerminateProcess( 0, 0 );
         NtTerminateProcess( GetCurrentProcess(), 0 );
     }
-    /* held until what was taken is sent: several threads call this, and a key's down and up taken by two of
-     * them reached the game in the wrong order (logs nier3: NieR's 'w' up went before its down, so DirectInput
-     * kept W held and the menu stuck). trylock: a thread already sending delivers everything; this one never
-     * waits on it (sending can run hooks on other threads). */
+    /* Held until everything is sent, or two threads could deliver a key's up before its down.
+     * trylock because sending can run hooks on other threads. */
     if (pthread_mutex_trylock( &input_lock )) return FALSE;
     moved = horizon_input_poll( &x, &y, &buttons );
     keys = horizon_input_keys( vks, downs, ARRAY_SIZE(vks), &wheel );
@@ -658,8 +626,7 @@ static BOOL HORIZON_ProcessEvents( DWORD mask )
         pthread_mutex_unlock( &input_lock );
         return FALSE;
     }
-    /* driver hardware input is in screen pixels (like winex11), not SendInput's 0..65535: boot 64
-     * scaled it and every click landed in the bottom-right corner */
+    /* driver input is in screen pixels, not SendInput's 0..65535 */
     input.mi.dx = x;
     input.mi.dy = y;
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
@@ -671,7 +638,6 @@ static BOOL HORIZON_ProcessEvents( DWORD mask )
         TRACE( "pointer %d,%d buttons %#x\n", x, y, buttons );
     if (input.mi.dwFlags & MOUSEEVENTF_LEFTDOWN)
     {
-        /* boot 102: what the first clicks change (focus, activation), against activate_if_unfocused's log */
         static int clicks;
         HWND hwnd = activate_hwnd;
         GUITHREADINFO info = { .cbSize = sizeof(info) };
@@ -700,12 +666,8 @@ static BOOL HORIZON_ProcessEvents( DWORD mask )
         TRACE( "key %#x %s\n", vk, downs[i] ? "down" : "up" );
         NtUserSendHardwareInput( 0, 0, &key, 0 );
     }
-    /* the console keyboard's text (horizon_video.c): keys (Backspace, Enter) and characters, each pressed
-     * and released; characters as KEYEVENTF_UNICODE (VK_PACKET, then WM_CHAR) */
-    /* boot 1219n: Enter (a real key) reached DS3's name box but the KEYEVENTF_UNICODE characters did not:
-     * the game reads the keyboard through DirectInput, which goes by scan code, and a VK_PACKET has none.
-     * So a character the layout has is typed as its key (Shift held when the layout needs it); only the
-     * others go as KEYEVENTF_UNICODE. */
+    /* the console keyboard's text, each key pressed and released */
+    /* DirectInput goes by scan code and VK_PACKET has none, so type real keys when the layout has them. */
     for (i = 0; i < text; i++)
     {
         INPUT key = { .type = INPUT_KEYBOARD }, shift = { .type = INPUT_KEYBOARD };
@@ -724,8 +686,7 @@ static BOOL HORIZON_ProcessEvents( DWORD mask )
             key.ki.wScan = text_chars[i];
             key.ki.dwFlags = KEYEVENTF_UNICODE;
         }
-        /* one event per call, held over frames (horizon_input_text): Shift goes down before the key and
-         * up after it */
+        /* one event per call, so each is held over frames */
         shift.ki.wVk = VK_SHIFT;
         shift.ki.wScan = NtUserMapVirtualKeyEx( VK_SHIFT, MAPVK_VK_TO_VSC, layout );
         if (!text_up)

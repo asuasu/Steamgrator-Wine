@@ -1,7 +1,7 @@
-/* The console pad's HID reads (dlls/ntdll/unix/hidpad.c, patch 0048) on the PC, with Wine's calls stubbed:
- *   gcc -g -fsanitize=undefined -fshort-wchar -DWINE_UNIX_LIB -D__WINESRC__ -Ibuild/wine-tools/include -Iwine/src/include
- *       -Iwine/src/dlls/ntdll horizon/test/hidpad_test.c -lpthread
- * As Unity 2018 does: an overlapped read that waits, a button, one report, then the next read. */
+/* gcc -g -fsanitize=undefined -fshort-wchar -DWINE_UNIX_LIB -D__WINESRC__ -Ibuild/wine-tools/include
+ * -Iwine/src/include
+ *     -Iwine/src/dlls/ntdll horizon/test/hidpad_test.c -lpthread
+ * Reads like Unity 2018 does: an overlapped read that waits, a button, one report, then the next read. */
 #include "../../src/dlls/ntdll/unix/hidpad.c"
 #include <assert.h>
 #include <unistd.h>
@@ -69,7 +69,7 @@ int main( void )
     assert( hidpad_read( (HANDLE)0x999, ev, NULL, 0, &io, a, 13 ) == STATUS_NOT_FOUND );
     assert( hidpad_read( h, ev, NULL, 0, &io, a, 12 ) == STATUS_INVALID_BUFFER_SIZE );
 
-    /* waits while nothing changes; A gives one report */
+    /* waits while nothing changes, A gives one report */
     io.Status = STATUS_PENDING;
     assert( hidpad_read( h, ev, NULL, 0, &io, a, 13 ) == STATUS_PENDING );
     pump(); assert( io.Status == STATUS_PENDING && !events_set );
@@ -77,12 +77,12 @@ int main( void )
     assert( !io.Status && io.Information == 13 && events_set == 1 && a[11] == 1 && !(a[12] & 0x3c) );
     pump(); assert( events_set == 1 && !hidpad_waiting );
 
-    /* released before the next read: that read has it at once; the one after waits */
+    /* released before the next read: that one gets it at once, the one after waits */
     pad.buttons = 0;
     assert( !hidpad_read( h, ev, NULL, 7, &io, a, 13 ) && !a[11] && events_set == 2 && completions == 1 );
     assert( hidpad_read( h, ev, NULL, 7, &io, a, 13 ) == STATUS_PENDING );
 
-    /* a second read on the handle gets the second change; two handles both get a change */
+    /* a second read on the handle gets the second change, two handles both get one */
     io.Status = io2.Status = io3.Status = STATUS_PENDING;
     assert( hidpad_read( h, ev, NULL, 0, &io2, b, 13 ) == STATUS_PENDING );
     h2 = open_pad( 0 );
@@ -92,7 +92,7 @@ int main( void )
     assert( a[11] == 2 && (a[12] >> 2) == 1 && !memcmp( a, c, 13 ) && completions == 2 );
     pad.buttons = 0; pump(); assert( !io2.Status && !b[11] && !hidpad_waiting );
 
-    /* cancel one, cancel all, none left; close ends what waits */
+    /* cancel one, cancel all, none left. Close ends what waits */
     io.Status = io2.Status = io3.Status = STATUS_PENDING;
     hidpad_read( h, ev, NULL, 0, &io, a, 13 );
     hidpad_read( h, ev, NULL, 0, &io2, b, 13 );
@@ -117,7 +117,7 @@ int main( void )
     assert( hidpad_read( h, ev, NULL, 0, &io, a, 13 ) == STATUS_INSUFFICIENT_RESOURCES );
     hidpad_close( h ); assert( !hidpad_waiting );
 
-    /* not overlapped: the call waits; closing ends it */
+    /* not overlapped: the call waits, closing ends it */
     sync_handle = open_pad( FILE_SYNCHRONOUS_IO_NONALERT );
     pthread_create( &t, NULL, sync_reader, NULL ); usleep( 30000 ); pad.buttons = 0x100;
     pthread_join( t, &ret ); assert( !ret );

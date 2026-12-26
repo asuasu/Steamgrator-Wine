@@ -66,8 +66,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 static NTSTATUS process_attach( void *args ) { return STATUS_SUCCESS; }
 static NTSTATUS process_detach( void *args ) { return STATUS_SUCCESS; }
 
-/* ---- OIDs ---------------------------------------------------------------------------------- */
-
 static const unsigned char oid_data[]          = { 0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x01 };
 static const unsigned char oid_encrypted[]     = { 0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x06 };
 static const unsigned char oid_key_bag[]       = { 0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x0c,0x0a,0x01,0x01 };
@@ -87,8 +85,6 @@ static int oid_is( const mbedtls_asn1_buf *oid, const unsigned char *val, size_t
     return oid->len == len && !memcmp( oid->p, val, len );
 }
 
-/* ---- passwords ------------------------------------------------------------------------------- */
-
 struct pfx_password
 {
     unsigned char *bmp;   size_t bmp_len;   /* PKCS#12 KDF: UTF-16BE with the terminating 00 00 */
@@ -104,8 +100,8 @@ static void free_password( struct pfx_password *pw )
     memset( pw, 0, sizeof(*pw) );
 }
 
-/* mode 0: the password given (NULL counts as ""); mode 1: no password at all (zero-length KDF input,
- * what some exporters mean by "no password"; Windows tries both too) */
+/* mode 0: the password given, NULL counts as "". mode 1: zero-length KDF input,
+ * which some exporters mean by "no password". Windows tries both too. */
 static BOOL make_password( const WCHAR *str, int mode, struct pfx_password *pw )
 {
     static const WCHAR empty[] = { 0 };
@@ -144,7 +140,7 @@ static BOOL make_password( const WCHAR *str, int mode, struct pfx_password *pw )
         }
         else
         {
-            /* 4 bytes: the surrogate pair took 2 WCHARs, so 3 per WCHAR still bounds it */
+            /* a surrogate pair took 2 WCHARs, so 3 bytes per WCHAR still bounds it */
             pw->utf8[u8++] = 0xf0 | (c >> 18);
             pw->utf8[u8++] = 0x80 | ((c >> 12) & 0x3f);
             pw->utf8[u8++] = 0x80 | ((c >> 6) & 0x3f);
@@ -155,7 +151,7 @@ static BOOL make_password( const WCHAR *str, int mode, struct pfx_password *pw )
     return TRUE;
 }
 
-/* ---- PKCS#12 key derivation (RFC 7292 appendix B.2) ------------------------------------------- */
+/* PKCS#12 key derivation (RFC 7292 appendix B.2) */
 
 static int pkcs12_kdf( mbedtls_md_type_t md_type, const struct pfx_password *pw, const unsigned char *salt,
                        size_t salt_len, unsigned int id, unsigned int iterations, unsigned char *out,
@@ -200,7 +196,7 @@ static int pkcs12_kdf( mbedtls_md_type_t md_type, const struct pfx_password *pw,
         out_len -= n;
         if (!out_len) break;
 
-        /* I_j = (I_j + B + 1) mod 2^(8v) for every v-byte block */
+        /* I_j = (I_j + B + 1) mod 2^(8v) */
         for (i = 0; i < v; i++) B[i] = A[i % u];
         for (j = 0; j < i_len; j += v)
         {
@@ -223,7 +219,7 @@ done:
     return ret;
 }
 
-/* ---- RC2 (RFC 2268), decryption only: pbeWithSHAAnd128BitRC2-CBC / 40BitRC2-CBC ---------------- */
+/* RC2 (RFC 2268), decryption only */
 
 static const unsigned char rc2_pitable[256] =
 {
@@ -309,8 +305,6 @@ static int rc2_cbc_decrypt( const unsigned char *key, size_t key_len, unsigned i
     return 0;
 }
 
-/* ---- PBE decryption --------------------------------------------------------------------------- */
-
 static int strip_padding( const unsigned char *buf, size_t *len, size_t block )
 {
     size_t n, i;
@@ -323,7 +317,7 @@ static int strip_padding( const unsigned char *buf, size_t *len, size_t block )
     return 0;
 }
 
-/* the block cipher CBC decryptions used by both PBE schemes; out has room for len bytes */
+/* out needs room for len bytes */
 enum pbe_cipher { PBE_3DES3, PBE_3DES2, PBE_DES, PBE_AES, PBE_RC2, PBE_RC4 };
 
 static int cipher_decrypt( enum pbe_cipher cipher, const unsigned char *key, size_t key_len, unsigned int rc2_bits,
@@ -393,7 +387,7 @@ static int cipher_decrypt( enum pbe_cipher cipher, const unsigned char *key, siz
     return -1;
 }
 
-/* PBES2-params ::= SEQUENCE { keyDerivationFunc AlgorithmIdentifier, encryptionScheme AlgorithmIdentifier } */
+/* PBES2-params ::= SEQUENCE { keyDerivationFunc, encryptionScheme } */
 static int pbes2_decrypt( unsigned char *p, const unsigned char *end, const struct pfx_password *pw,
                           const unsigned char *in, size_t len, unsigned char *out, size_t *out_len )
 {
@@ -410,8 +404,7 @@ static int pbes2_decrypt( unsigned char *p, const unsigned char *end, const stru
     if (mbedtls_asn1_get_tag( &p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE )) return -1;
     end = p + n;
 
-    /* keyDerivationFunc: PBKDF2 { salt OCTET STRING, iterationCount INTEGER, keyLength INTEGER OPTIONAL,
-     *                             prf AlgorithmIdentifier DEFAULT hmacWithSHA1 } */
+    /* PBKDF2 { salt OCTET STRING, iterationCount INTEGER, keyLength INTEGER OPTIONAL, prf DEFAULT hmacWithSHA1 } */
     if (mbedtls_asn1_get_tag( &p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE )) return -1;
     kdf_end = p + n;
     if (mbedtls_asn1_get_tag( &p, kdf_end, &kdf_oid.len, MBEDTLS_ASN1_OID )) return -1;
@@ -490,7 +483,7 @@ static int pbes2_decrypt( unsigned char *p, const unsigned char *end, const stru
     return ret;
 }
 
-/* PKCS#12 PBE: pkcs-12PbeParams ::= SEQUENCE { salt OCTET STRING, iterations INTEGER } */
+/* pkcs-12PbeParams ::= SEQUENCE { salt OCTET STRING, iterations INTEGER } */
 static int pkcs12_pbe_decrypt( unsigned int scheme, unsigned char *p, const unsigned char *end,
                                const struct pfx_password *pw, const unsigned char *in, size_t len,
                                unsigned char *out, size_t *out_len )
@@ -529,7 +522,7 @@ static int pkcs12_pbe_decrypt( unsigned int scheme, unsigned char *p, const unsi
     return ret;
 }
 
-/* decrypts in[len] with the AlgorithmIdentifier at [*p, end); returns a malloc'd plaintext */
+/* returns a malloc'd plaintext */
 static unsigned char *pbe_decrypt( unsigned char **p, const unsigned char *end, const struct pfx_password *pw,
                                    const unsigned char *in, size_t len, size_t *out_len )
 {
@@ -562,8 +555,6 @@ static unsigned char *pbe_decrypt( unsigned char **p, const unsigned char *end, 
     return out;
 }
 
-/* ---- the store --------------------------------------------------------------------------------- */
-
 struct pfx_cert
 {
     unsigned char *der;
@@ -574,7 +565,7 @@ struct cert_store_data
 {
     mbedtls_pk_context key;
     BOOL have_key;
-    unsigned int key_bitlen;   /* modulus bits rounded up to a multiple of 16 (the CAPI blob layout) */
+    unsigned int key_bitlen;   /* rounded up to a multiple of 16, the CAPI blob layout */
     DWORD pubexp;
     struct pfx_cert *certs;    /* certs[0] is the key's certificate */
     unsigned int cert_count;
@@ -610,7 +601,7 @@ static int add_pfx_cert( struct cert_store_data *data, const unsigned char *der,
     return 0;
 }
 
-/* a PrivateKeyInfo (PKCS#8, unencrypted); only the first RSA key is kept */
+/* PKCS#8, unencrypted. Only the first RSA key is kept. */
 static int add_pfx_key( struct cert_store_data *data, const unsigned char *der, size_t len )
 {
     mbedtls_pk_context pk;
@@ -656,7 +647,7 @@ static int parse_safe_bag( struct cert_store_data *data, unsigned char *p, const
 
     if (oid_is( &bag_id, oid_shrouded_bag, sizeof(oid_shrouded_bag) ))
     {
-        /* EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm AlgorithmIdentifier, encryptedData OCTET STRING } */
+        /* EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm, encryptedData OCTET STRING } */
         unsigned char *seq_end, *plain;
         size_t enc_len, plain_len;
         int ret;
@@ -667,7 +658,7 @@ static int parse_safe_bag( struct cert_store_data *data, unsigned char *p, const
         {
             unsigned char *alg = p, *enc;
             size_t alg_len;
-            /* skip the AlgorithmIdentifier to reach the ciphertext, then decrypt with it */
+            /* skip the AlgorithmIdentifier to reach the ciphertext */
             if (mbedtls_asn1_get_tag( &p, seq_end, &alg_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE ))
                 return -1;
             p += alg_len;
@@ -732,7 +723,7 @@ static int parse_safe_contents( struct cert_store_data *data, unsigned char *p, 
     return 0;
 }
 
-/* the content of a [0] holding an OCTET STRING, primitive or (DER, definite) constructed */
+/* [0] holding an OCTET STRING, primitive or (DER, definite) constructed */
 static unsigned char *get_octets( unsigned char **p, const unsigned char *end, size_t *len, BOOL *allocated )
 {
     unsigned char *ret, *q, *seg_end;
@@ -768,8 +759,8 @@ static unsigned char *get_octets( unsigned char **p, const unsigned char *end, s
     return ret;
 }
 
-/* EncryptedData ::= SEQUENCE { version INTEGER, encryptedContentInfo SEQUENCE { contentType OID,
- *     contentEncryptionAlgorithm AlgorithmIdentifier, encryptedContent [0] IMPLICIT OCTET STRING OPTIONAL } } */
+/* EncryptedData ::= SEQUENCE { version, SEQUENCE { contentType OID,
+ *     contentEncryptionAlgorithm, encryptedContent [0] IMPLICIT OCTET STRING OPTIONAL } } */
 static int parse_encrypted_data( struct cert_store_data *data, unsigned char *p, const unsigned char *end,
                                  const struct pfx_password *pw )
 {
@@ -870,7 +861,7 @@ static int verify_mac( unsigned char *p, const unsigned char *end, const struct 
     return diff ? -1 : 0;
 }
 
-/* one complete parse of the PFX with one form of the password; 0 on success, -2 for a non-RSA key */
+/* 0 = ok, -2 = non-RSA key */
 static int parse_pfx( struct cert_store_data *data, const unsigned char *blob, size_t blob_len,
                       const struct pfx_password *pw, BOOL *mac_ok )
 {
@@ -885,7 +876,7 @@ static int parse_pfx( struct cert_store_data *data, const unsigned char *blob, s
     end = p + n;
     if (mbedtls_asn1_get_int( &p, end, &version ) || version != 3) return -1;
 
-    /* authSafe ContentInfo: data only (password integrity; public-key integrity is not supported) */
+    /* data only: public-key integrity is not supported */
     if (mbedtls_asn1_get_tag( &p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE )) return -1;
     ci_end = p + n;
     if (mbedtls_asn1_get_tag( &p, ci_end, &oid.len, MBEDTLS_ASN1_OID )) return -1;
@@ -954,7 +945,7 @@ done:
     return ret;
 }
 
-/* puts the certificate matching the key first; FALSE if there is none */
+/* FALSE if no certificate matches the key */
 static BOOL order_certs( struct cert_store_data *data )
 {
     unsigned int i;
@@ -1049,7 +1040,7 @@ static NTSTATUS open_cert_store( void *args )
     return STATUS_SUCCESS;
 }
 
-/* writes mpi little-endian into exactly len bytes */
+/* little-endian, exactly len bytes */
 static int write_le( const mbedtls_mpi *X, BYTE *dst, size_t len )
 {
     size_t i;
@@ -1148,7 +1139,7 @@ static NTSTATUS close_cert_store( void *args )
     return STATUS_SUCCESS;
 }
 
-/* ---- root store (from wine/src/dlls/crypt32/unixlib.c) ------------------------------------------ */
+/* from wine/src/dlls/crypt32/unixlib.c */
 
 struct root_cert
 {
@@ -1195,7 +1186,6 @@ static inline int decodeBase64Byte(char c)
     return ret;
 }
 
-/* str[0..len) is the base64 body of one certificate */
 static BOOL base64_to_cert( const char *str, size_t len )
 {
     size_t i, valid, out, hasPadding;
@@ -1257,7 +1247,7 @@ static BOOL base64_to_cert( const char *str, size_t len )
 
 #define MAX_BUNDLE_SIZE (16 * 1024 * 1024)
 
-/* the whole file in memory, NUL-terminated; newlib's stdio straight on the SD (no shim fds) */
+/* NUL-terminated. newlib's stdio straight on the SD (no shim fds). */
 static char *read_file( const char *path, size_t *len )
 {
     FILE *f;
@@ -1275,7 +1265,6 @@ static char *read_file( const char *path, size_t *len )
     return buf;
 }
 
-/* imports every PEM certificate of the file */
 static void import_certs_from_file( const char *path )
 {
     static const char header[] = "-----BEGIN CERTIFICATE-----";
@@ -1293,7 +1282,7 @@ static void import_certs_from_file( const char *path )
 
         while (pos + line_len < len && buf[pos + line_len] != '\n') line_len++;
         if (line_len >= sizeof(header) - 1 && !memcmp( line, header, sizeof(header) - 1 ))
-            body = line + line_len;  /* the body starts at this line's newline (whitespace) */
+            body = line + line_len;
         else if (body && line_len >= sizeof(trailer) - 1 && !memcmp( line, trailer, sizeof(trailer) - 1 ))
         {
             if (base64_to_cert( body, line - body )) num_certs++;
@@ -1343,8 +1332,7 @@ static void import_certs_from_path( const char *path, BOOL allow_dir )
     }
 }
 
-/* Horizon: the bundle the frontend keeps on the SD (app/CMakeLists.txt: sdmc:/steamgrator/cacert.pem),
- * then the Unix locations (a copied Linux tree), first non-empty wins like unixlib.c */
+/* The bundle the frontend keeps on the SD, then the Unix locations. First non-empty wins, like unixlib.c. */
 static const char * const CRYPT_knownLocations[] = {
  "/steamgrator/wine/cacert.pem",
  "/steamgrator/wine/steam/cacert.pem",

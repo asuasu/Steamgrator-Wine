@@ -27,7 +27,7 @@
 #include "config.h"
 
 #ifdef __horizon__
-/* Horizon: no serial ports (and no termios in newlib). */
+/* no serial ports on Horizon, and no termios in newlib */
 #include <stdarg.h>
 #include "ntstatus.h"
 #define WIN32_NO_STATUS

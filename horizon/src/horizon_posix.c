@@ -1,11 +1,5 @@
-/* horizon_posix.c: the horizon_* functions that horizon.h maps POSIX names onto.
- *
- * Compiled WITHOUT -include horizon.h: here read/close/poll are the real newlib / libounce ones.
- * Rule: fds >= HZ_FD_BASE belong to hzposix (pipes, socketpairs), all others to newlib (files on
- * sdmc:) or libounce (BSD sockets).
- *
- * Directory fds (horizon_fs.c) are a third kind, above the shim range.
- * All three kinds pass through SCM_RIGHTS (init_fd_passing below). */
+/* Build without -include horizon.h: read/close/poll here are the real ones.
+ * fds >= HZ_FD_BASE are hzposix's, directory fds (horizon_fs.c) sit above those, the rest are newlib / libounce. */
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -24,14 +18,12 @@
 
 #define IS_SHIM(fd) ((fd) >= HZ_FD_BASE && (fd) < HZ_FD_BASE + HZ_FD_MAX)
 
-/* horizon_socks.c: the game's traffic outside the LAN through the PC's SOCKS5 server */
 void horizon_socks_close( int fd );
 ssize_t horizon_socks_sendmsg( int fd, const struct msghdr *msg, int flags );
 ssize_t horizon_socks_recvmsg( int fd, struct msghdr *msg, int flags );
 int horizon_socks_handshaking( void );
 int horizon_socks_poll( struct pollfd *fds, nfds_t nfds, int timeout, int (*inner)( struct pollfd *, nfds_t, int ) );
 
-/* horizon_fs.c */
 int horizon_is_dirfd( int fd );
 int horizon_dirfd_close( int fd );
 int horizon_dirfd_fstat( int fd, struct stat *st );
@@ -49,12 +41,11 @@ ssize_t horizon_write( int fd, const void *buf, size_t count )
     return IS_SHIM(fd) ? hz_write( fd, buf, count ) : write( fd, buf, count );
 }
 
-extern int horizon_is_log_fd( int fd );  /* nro_main.c */
-extern ssize_t horizon_remote_pread( int fd, void *buf, size_t len, off_t off );  /* horizon_remote.c */
+extern int horizon_is_log_fd( int fd );
+extern ssize_t horizon_remote_pread( int fd, void *buf, size_t len, off_t off );
 extern void horizon_remote_wait(void);
 
-/* newlib has no pread/pwrite: seek + read under one lock, then restore the position.
- * shortcut: one global lock; a per-fd lock (or fsFileRead with an offset) is the real fix. */
+/* newlib has no pread/pwrite. TODO: per-fd lock, or fsFileRead with an offset. */
 static pthread_mutex_t pio_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static ssize_t positioned_io( int fd, void *buf, size_t count, off_t offset, int is_write )
@@ -64,9 +55,7 @@ static ssize_t positioned_io( int fd, void *buf, size_t count, off_t offset, int
 
     if (IS_SHIM(fd)) return is_write ? hz_pwrite( fd, buf, count, offset ) : hz_pread( fd, buf, count, offset );
     if (IS_DIR(fd)) { errno = EISDIR; return -1; }
-    /* Wine writes its std handles (the DXVK log) with pwrite at its own file position. The
-     * seek here moved the offset shared with every other writer of wine.log, so lines landed inside
-     * other lines and past the end (holes of stale SD data). The log is append-only: write at the end. */
+    /* the log's offset is shared with other writers, so always append */
     if (is_write && horizon_is_log_fd( fd )) return write( fd, buf, count );
     pthread_mutex_lock( &pio_lock );
     if ((old = lseek( fd, 0, SEEK_CUR )) != -1 && lseek( fd, offset, SEEK_SET ) != -1)
@@ -94,9 +83,7 @@ int horizon_ftruncate( int fd, off_t length )
     return IS_SHIM(fd) ? hz_ftruncate( fd, length ) : ftruncate( fd, length );
 }
 
-/* ioctl: ntsync's on hzposix ntsync fds (horizon_fs.c opens /dev/ntsync), else the C library's.
- * The request numbers are built here with the same _IOW/_IOR/_IOWR (libounce's sys/ioccom.h) and the
- * same argument sizes as wine/src/dlls/ntdll/unix/ntsync_tmp.h, which ntdll and the server use. */
+/* numbers and argument sizes must match ntsync_tmp.h */
 #include <sys/ioctl.h>
 #include <time.h>
 #define NT_CREATE_SEM   _IOW ('N', 0x80, struct hz_ntsync_sem_args)
@@ -115,8 +102,7 @@ int horizon_ftruncate( int fd, off_t length )
 #define NT_EVENT_READ   _IOR ('N', 0x8d, struct hz_ntsync_event_args)
 _Static_assert( sizeof(struct hz_ntsync_wait_args) == 40, "struct ntsync_wait_args layout" );
 
-/* int, as ioctl's request: libounce's _IOC casts to int, so these are negative (boot 1219o: compared as
- * an unsigned long none matched, the server's first CREATE_EVENT failed and it quit "out of memory") */
+/* int on purpose: libounce's _IOC casts to int, so these are negative */
 static int ntsync_op( int request )
 {
     switch (request)
@@ -139,7 +125,7 @@ static int ntsync_op( int request )
     return -1;
 }
 
-/* the clocks Wine computes ntsync deadlines with (ntdll's linux_wait_objs: clock_gettime) */
+/* the clocks Wine computes ntsync deadlines with */
 static uint64_t ntsync_clock( clockid_t id )
 {
     struct timespec ts;
@@ -189,7 +175,7 @@ int horizon_dup( int fd )
     return IS_SHIM(fd) ? hz_dup( fd ) : dup( fd );
 }
 
-/* SCM_RIGHTS of newlib files, BSD sockets and directory fds: hzposix sends a dup of them. */
+/* hzposix sends a dup of newlib files, BSD sockets and directory fds */
 static void __attribute__((constructor)) init_fd_passing(void)
 {
     hz_set_external_fd_ops( horizon_dup, horizon_close );
@@ -198,7 +184,7 @@ static void __attribute__((constructor)) init_fd_passing(void)
 int horizon_dup2( int fd, int fd2 )
 {
     if (IS_DIR(fd) || IS_DIR(fd2)) { errno = EBADF; return -1; }
-    if (IS_SHIM(fd) || IS_SHIM(fd2)) return hz_dup2( fd, fd2 );  /* EBADF unless both are shim */
+    if (IS_SHIM(fd) || IS_SHIM(fd2)) return hz_dup2( fd, fd2 );
     return dup2( fd, fd2 );
 }
 
@@ -221,7 +207,7 @@ int horizon_fcntl( int fd, int cmd, ... )
         }
     }
     if (!IS_SHIM(fd)) return fcntl( fd, cmd, arg );
-    switch (cmd)  /* newlib values -> Linux values (hzposix) */
+    switch (cmd)  /* newlib values to Linux values (hzposix) */
     {
     case F_GETFD: return hz_fcntl( fd, HZ_F_GETFD, 0 );
     case F_SETFD: return hz_fcntl( fd, HZ_F_SETFD, (arg & FD_CLOEXEC) ? HZ_FD_CLOEXEC : 0 );
@@ -244,9 +230,7 @@ int horizon_fstat( int fd, struct stat *st )
     if (!IS_SHIM(fd))
     {
         if (!fstat( fd, st )) return 0;
-        /* the NRO's stdin sits on libsysbase's stdnull device, which has no fstat (ENOSYS), and so
-         * does every dup of it (the wineserver gets one through SCM_RIGHTS, boots 6-7): report a
-         * character device, as /dev/null is */
+        /* stdin and its dups have no fstat (ENOSYS): report a character device, like /dev/null */
         if (errno != ENOSYS) return -1;
         memset( st, 0, sizeof(*st) );
         st->st_mode = S_IFCHR | 0666;
@@ -267,7 +251,7 @@ int horizon_socketpair( int domain, int type, int protocol, int sv[2] )
     return hz_socketpair( domain, type, protocol, sv );
 }
 
-/* struct msghdr/cmsghdr here are libounce's (BSD layout); hzposix uses the Linux layout. */
+/* libounce's msghdr has the BSD layout, hzposix wants Linux's */
 static int convert_msg( const struct msghdr *msg, struct hz_msghdr *hz, struct hz_iovec *iov,
                         unsigned char *ctl, size_t ctl_size )
 {
@@ -349,14 +333,13 @@ static int poll_fds( struct pollfd *fds, nfds_t nfds, int timeout )
 
     for (i = 0; i < nfds; i++) if (IS_SHIM(fds[i].fd)) shim++;
     if (!shim) return poll( fds, nfds, timeout );
-    /* Same layout and bit values (BSD = Linux for these six). hz_poll waits on shim and BSD
-     * socket fds together (the wineserver's main loop with Winsock sockets). */
+    /* same layout and bit values in BSD and Linux; hz_poll takes shim and BSD fds together */
     return hz_poll( (struct hz_pollfd *)fds, nfds, timeout );
 }
 
 int horizon_poll( struct pollfd *fds, nfds_t nfds, int timeout )
 {
-    /* while a SOCKS5 handshake runs, its socket stays out of the poll (horizon_socks.c) */
+    /* while a SOCKS5 handshake runs, its socket stays out of the poll */
     if (horizon_socks_handshaking()) return horizon_socks_poll( fds, nfds, timeout, poll_fds );
     return poll_fds( fds, nfds, timeout );
 }
@@ -376,7 +359,7 @@ int horizon_shutdown( int fd, int how )
 int horizon_pthread_kill( pthread_t thread, int sig )
 {
     if (pthread_equal( thread, pthread_self() )) return hz_raise( sig ) ? errno : 0;
-    /* Another thread: the suspend path is cooperative (horizon/README.md "suspend"). */
+    /* another thread: suspend is cooperative (horizon/README.md) */
     (void)sig;
     return ENOSYS;
 }
@@ -394,8 +377,6 @@ pid_t horizon_gettid(void)
 {
     return (pid_t)hz_thread_self();
 }
-
-/* ---- stand-ins for what newlib / libounce lack (see horizon.h) --------------------------- */
 
 long horizon_syscall( long nr, ... )
 {
@@ -418,7 +399,7 @@ int horizon_shm_unlink( const char *name )
     return -1;
 }
 
-struct horizon_iovec { void *iov_base; size_t iov_len; };  /* = struct iovec */
+struct horizon_iovec { void *iov_base; size_t iov_len; };
 
 ssize_t horizon_writev( int fd, const struct horizon_iovec *iov, int iovcnt )
 {
@@ -445,7 +426,7 @@ struct statfs { long f_type, f_bsize; unsigned long f_blocks, f_bfree, f_bavail,
 int horizon_fstatvfs( int fd, struct statvfs *st )
 {
     if (IS_SHIM(fd)) { errno = EINVAL; return -1; }
-    /* newlib has no fstatvfs; every Wine file lives on the SD card. */
+    /* newlib has no fstatvfs; every Wine file is on the SD card */
     return statvfs( "sdmc:/", st );
 }
 
@@ -490,7 +471,7 @@ long horizon_sysconf( int name )
     case _SC_CLK_TCK:          return 100;
     case _SC_PHYS_PAGES:
     {
-        /* heap override (horizon/README.md); HZ_RAM_MB (env.txt) reports less, for games that size their heaps by RAM */
+        /* HZ_RAM_MB (env.txt) reports less, for games that size their heaps by RAM */
         const char *mb = getenv( "HZ_RAM_MB" );
         unsigned long long ram = (mb && atoll( mb ) > 0 ? atoll( mb ) : 8879ull) * 1024 * 1024;
         return (long)(ram / 4096);
@@ -499,13 +480,8 @@ long horizon_sysconf( int name )
     }
 }
 
-/* ---- the GPU driver's allocations ------------------------------------------------------------
- * build.sh renames libouncevk.a's memalign/aligned_alloc/_memalign_r/free/realloc to these. The
- * driver takes GPU memory as big aligned blocks (16 MB segments, a 32 MB arena), marks them uncached
- * and maps them for the GPU. From the malloc heap they were a fixed share of the pool, which ran out
- * (and fragmented: no 16 MB block with 336 MB free, boot 1218c) while the lazy region still had room,
- * or the other way round. Blocks of 1 MB and up now come from the lazy region's tail (hz_lazy_alloc),
- * the pool Wine commits from; the heap remains the fallback. */
+/* build.sh renames the GPU driver's allocation calls to these. Its blocks of 1 MB and up come from
+ * the lazy region, since they ran out of or fragmented the malloc heap, which stays as fallback. */
 #include <malloc.h>
 #include <reent.h>
 #include <stdio.h>
@@ -543,7 +519,6 @@ void *hz_gpu_memalign_r( struct _reent *r, size_t align, size_t size )
     return p ? p : _memalign_r( r, align, size );
 }
 
-/* boot 1218o died writing into the first GPU block: log every lazy block given back */
 static void lazy_release_logged( const char *who, void *p )
 {
     fprintf( stderr, "nro: %s frees lazy block %p (%zu KB)\n", who, p, hz_lazy_block_size( p ) >> 10 );
@@ -569,7 +544,7 @@ void *hz_gpu_realloc( void *p, size_t n )
     return q;
 }
 
-/* Plain malloc/calloc of 1 MB and up go to the lazy region too (the driver may take segments that way). */
+/* 1 MB and up go to the lazy region too: the driver may take segments this way */
 void *hz_gpu_malloc( size_t size )
 {
     void *p = gpu_lazy( 0, size );
@@ -582,9 +557,7 @@ void *hz_gpu_calloc( size_t n, size_t size )
     return p ? p : calloc( n, size );
 }
 
-/* The driver grows its GPU memory only while the heap has room (boot 1218d: "native segment: growth of
- * 16 MB failed at step 2" with ~300-500 MB free; the heap is small now that the pool is the lazy region's).
- * Its heap figures count the lazy region's pool too. */
+/* the driver only grows while the heap has room, so count the lazy pool too */
 extern unsigned long heapGetFreeSize( void ), heapGetTotalSize( void );
 unsigned long hz_gpu_heap_free( void )
 {
@@ -603,10 +576,8 @@ unsigned long hz_gpu_heap_total( void )
     return heapGetTotalSize() + lazy_total;
 }
 
-/* FEX's JIT memory (fex FEXUnixLibHorizonJit.cpp): libnx jitCreate takes the code's source and its RW
- * staging buffer from __libnx_aligned_alloc, twice the code buffer in malloc's heap, and FEX grows the
- * buffer 16 -> 128 MB (boot 1218j died at 128 MB: "JITMemory: backend failed to allocate"). While
- * hz_jit_lazy is on for the calling thread, big ones come from the lazy region like the GPU's. */
+/* jitCreate needs twice the code buffer, too much for malloc's heap when FEX grows it.
+ * While this is set on the calling thread, big blocks come from the lazy region. */
 static __thread int jit_lazy;
 void hz_jit_lazy( int on ) { jit_lazy = on; }
 

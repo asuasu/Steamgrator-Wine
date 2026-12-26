@@ -1,23 +1,5 @@
-/* ntsync.c: Linux's ntsync driver (drivers/misc/ntsync.c, uapi linux/ntsync.h) inside this process.
- *
- * Wine (Proton 11) keeps NT events, mutexes and semaphores in the kernel through /dev/ntsync when it
- * opens, and then sets, resets and waits on them with ioctls, never asking the wineserver. Without it
- * every SetEvent and every wait is a round trip to the server thread (boot 1219n: DS3's main thread made
- * ~5100 event_op and ~3800 select calls a second, ~44 us each, ~39% of its time). Here the "kernel" is
- * this file: the device and each object are shim fds (fd.c object fds), so the server can create them
- * and hand them to ntdll over SCM_RIGHTS as it does on Linux, and close/dup work as usual.
- *
- * Semantics follow the driver:
- * - semaphore: signaled while count > 0; a wait takes one. Release past max: EOVERFLOW.
- * - mutex: signaled when unowned or owned by the waiter (count below UINT32_MAX); a wait takes it
- *   (count + 1). Unlock by a non-owner: EPERM. Kill marks it abandoned: the next wait that takes it
- *   gets EOWNERDEAD (with index set), as does MUTEX_READ.
- * - event: manual or auto-reset; a wait on an auto-reset one resets it. Pulse = set, wake, reset.
- * - WAIT_ANY: the first signaled object in array order; WAIT_ALL: all at once, no duplicates. The
- *   optional alert event counts as index count, after the objects. Waits are woken in arrival order.
- * - timeouts: absolute ns, monotonic or (NTSYNC_WAIT_REALTIME) realtime; ~0 is forever. ETIMEDOUT.
- * One lock guards every object and wait list (the driver has per-object locks; the critical sections
- * here are a few loads and stores). */
+/* Linux's ntsync driver inside this process, otherwise every SetEvent and wait is a server round trip.
+ * Semantics follow the driver (uapi linux/ntsync.h). One lock is enough, the critical sections are tiny. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,29 +12,29 @@ struct nent { struct nwait *w; uint32_t index; struct nent *prev, *next; };
 struct nlist { struct nent *head, *tail; };
 
 struct nobj {
-    int refs; /* atomic: one per open description, one per wait using the object */
+    int refs; /* atomic: one per open description, one per wait using it */
     int type;
     union {
         struct { uint32_t count, max; } sem;
         struct { uint32_t owner, count; int dead; } mutex;
         struct { int manual, signaled; } event;
     } u;
-    struct nlist any, all; /* waits on this object: WAIT_ANY ones (and alerts), WAIT_ALL ones */
+    struct nlist any, all; /* any also holds alerts */
 };
 
 struct nwait {
     hzb_cond c;
     uint32_t owner, count, index;
     int all, done, ownerdead, intr;
-    uint32_t tid;                  /* the waiting thread (hzb_thread_id, low 32 bits) */
-    struct nwait *prev_w, *next_w; /* in `blocked`, while asleep */
-    struct nobj *objs[HZ_NTSYNC_MAX_WAIT_COUNT + 1]; /* [count]: the alert event, or NULL */
+    uint32_t tid;                  /* hzb_thread_id, low 32 bits */
+    struct nwait *prev_w, *next_w; /* in `blocked` while asleep */
+    struct nobj *objs[HZ_NTSYNC_MAX_WAIT_COUNT + 1]; /* [count] is the alert event, or NULL */
     struct nent ent[HZ_NTSYNC_MAX_WAIT_COUNT + 1];
 };
 
 static hzb_mutex G;
-static struct nwait *blocked; /* G held: every wait asleep in do_wait (hz_ntsync_interrupt) */
-/* G held: interrupts sent to threads that were not asleep; that thread's next wait gets EINTR */
+static struct nwait *blocked; /* needs G, for hz_ntsync_interrupt */
+/* needs G. Interrupts for threads that weren't asleep, their next wait gets EINTR */
 #define PENDING_MAX 256
 static uint32_t pending[PENDING_MAX];
 static unsigned npending;
@@ -66,11 +48,11 @@ void hz_ntsync_set_clocks(uint64_t (*monotonic_ns)(void), uint64_t (*realtime_ns
 
 static void obj_ref(void *p) { __atomic_add_fetch(&((struct nobj *)p)->refs, 1, __ATOMIC_RELAXED); }
 
-/* also the type tag of ntsync fds for hz_fd_obj_get */
+/* also the type tag for hz_fd_obj_get */
 static void obj_release(void *p)
 {
     struct nobj *o = p;
-    if (!__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL)) free(o); /* no wait holds it: no list entry */
+    if (!__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL)) free(o); /* no wait holds it, so no list entry */
 }
 
 static struct nobj *get_obj(int fd) { return hz_fd_obj_get(fd, obj_release, obj_ref); }
@@ -101,7 +83,7 @@ static void list_del(struct nlist *l, struct nent *e)
     if (e->next) e->next->prev = e->prev; else l->tail = e->prev;
 }
 
-/* G held */
+/* needs G */
 static int signaled(const struct nobj *o, uint32_t owner)
 {
     switch (o->type) {
@@ -112,7 +94,7 @@ static int signaled(const struct nobj *o, uint32_t owner)
     return 0;
 }
 
-/* G held, o signaled for owner: take it. Returns 1 if that was an abandoned mutex. */
+/* needs G and o signaled. Returns 1 for an abandoned mutex */
 static int grab(struct nobj *o, uint32_t owner)
 {
     int dead = 0;
@@ -129,7 +111,7 @@ static int grab(struct nobj *o, uint32_t owner)
     return dead;
 }
 
-/* G held */
+/* needs G */
 static void finish(struct nwait *w, uint32_t index, int dead)
 {
     w->done = 1;
@@ -138,7 +120,7 @@ static void finish(struct nwait *w, uint32_t index, int dead)
     hzb_cond_broadcast(&w->c);
 }
 
-/* G held, w a WAIT_ALL not done: take every object if every one is signaled for w's owner */
+/* needs G, all or nothing */
 static void try_all(struct nwait *w)
 {
     uint32_t i;
@@ -149,7 +131,7 @@ static void try_all(struct nwait *w)
     finish(w, 0, dead);
 }
 
-/* G held: o changed; satisfy the waits it can, oldest first (WAIT_ALL ones first, as the driver) */
+/* needs G. Oldest first, WAIT_ALL before the rest, like the driver */
 static void wake(struct nobj *o)
 {
     for (struct nent *e = o->all.head; e; e = e->next)
@@ -274,7 +256,7 @@ static int create(int op, void *arg)
     return fail(ENOTTY);
 }
 
-/* G held; o is no device */
+/* needs G, o is no device */
 static int obj_op(struct nobj *o, int op, void *arg)
 {
     switch (op) {
@@ -345,10 +327,8 @@ static int obj_op(struct nobj *o, int op, void *arg)
 
 int hz_ntsync_open(void) { return new_obj(NT_DEV, NULL); }
 
-/* On Linux a signal interrupts a thread asleep in the driver's wait (EINTR): Wine's server sends
- * SIGUSR1 to make a thread fetch the system APCs queued to it (async I/O completions, e.g. every
- * Winsock select/recv that had to wait). Horizon has no signals between threads, so the server
- * calls this instead: the thread's wait (or, if it is running, its next one) returns EINTR. */
+/* Stands in for the server's SIGUSR1, which makes a thread fetch its system APCs.
+ * The thread's wait, or its next one, returns EINTR. */
 int hz_ntsync_interrupt(uint64_t thread)
 {
     uint32_t tid = (uint32_t)thread;

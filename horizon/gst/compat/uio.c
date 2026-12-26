@@ -1,6 +1,3 @@
-/* readv for the Horizon GStreamer build (gst/compat/include/sys/uio.h): reads each buffer in turn
- * through Wine's fd dispatcher (horizon_read, horizon/src/horizon_posix.c), stopping at a short
- * read. */
 #include <errno.h>
 #include <sys/types.h>
 #include <sys/_iovec.h>

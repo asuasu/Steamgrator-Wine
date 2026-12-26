@@ -1,16 +1,6 @@
-/* Unixlib of libarm64ecfex (the FEX x86-64 -> ARM64EC emulator the Wine PE side loads as
- * libarm64ecfex.dll). Wine's PE side calls into it through NtQueryVirtualMemory(MemoryWineLoadUnixLibByName),
- * which dlsym's "__wine_unix_call_funcs" and calls the entry at the index of FEXUnixLibFunctions.
- * On Horizon there is no dlopen: the NRO entry publishes this table with
- *   hz_dl_register("libarm64ecfex.so", {{"__wine_unix_call_funcs", fex_unix_call_funcs}, {0,0}});
- * The C symbol is fex_unix_call_funcs, not __wine_unix_call_funcs: every Wine unixlib defines that global
- * and they all link into one NRO (the dlsym string stays "__wine_unix_call_funcs").
- *
- * Only the JIT calls are implemented here. The host (Horizon/kaiHEN) never allows RWX, so FEX uses the
- * RW/RX split (fex/patches/0001): JitAllocate/JitFree/JitPublish are FEXUnixLib_HorizonJit* in
- * fex/src/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp (jitCreate + kaihenJitPublishRanges). The rest
- * of the table is not used on this target -> STATUS_NOT_SUPPORTED (shortcut: if a first boot shows FEX
- * calling one of them, implement that entry; see horizon/README.md "FEX" #2). */
+/* Unixlib of libarm64ecfex. No dlopen on Horizon, so the NRO registers this table with hz_dl_register.
+ * Not named __wine_unix_call_funcs because every unixlib defines that and they all link into one NRO.
+ * TODO: only the JIT calls are implemented, the rest return STATUS_NOT_SUPPORTED. */
 
 #include <stdint.h>
 
@@ -19,7 +9,6 @@ typedef int32_t NTSTATUS;                       /* Wine's NTSTATUS (LONG) == FEX
 
 typedef NTSTATUS (*unixlib_entry_t)( void *args );
 
-/* defined in FEXUnixLibHorizonJit.cpp (extern "C"), linked from the FEX library into the NRO */
 NTSTATUS FEXUnixLib_HorizonJitAllocate( void *args );
 NTSTATUS FEXUnixLib_HorizonJitFree( void *args );
 NTSTATUS FEXUnixLib_HorizonJitPublish( void *args );
@@ -30,7 +19,7 @@ static NTSTATUS fex_unix_not_supported( void *args )
     return STATUS_NOT_SUPPORTED;
 }
 
-/* order = enum class FEXUnixLibFunctions (fex/src/Source/Windows/UnixLib/FEXUnixLib.h) */
+/* same order as enum class FEXUnixLibFunctions */
 const unixlib_entry_t fex_unix_call_funcs[] =
 {
     fex_unix_not_supported,         /*  0  SetHardwareTSOControl */

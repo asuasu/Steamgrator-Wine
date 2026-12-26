@@ -1,9 +1,6 @@
-/* horizon_chime.h: the sound of the achievement notification, mixed over the game's own by horizon_audio.c.
- *
- * sdmc:/steamgrator/overlay/achievement.wav (16-bit PCM, 48 kHz, mono or stereo, up to 3 s) is read once, before
- * Wine starts; the app writes a default one there and the user may replace it. Our DXVK plays it by opening the
- * file (dxvk_toast.cpp; horizon_open sees the path): no Windows audio stream, and no thread for one, inside the
- * game. No libnx in here: horizon/test/chime_test.c runs it on the PC. */
+/* Achievement sound: sdmc:/steamgrator/overlay/achievement.wav (16-bit PCM, 48 kHz, mono or stereo, up to 3 s).
+ * Mixed in horizon_audio.c, so the game gets no extra audio stream or thread. No libnx here, chime_test.c runs on
+ * the PC. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +8,7 @@
 
 #define CHIME_MAX_FRAMES (48000 * 3)
 
-static int16_t *chime;                    /* interleaved */
+static int16_t *chime;
 static unsigned int chime_channels, chime_frames, chime_pos;  /* pos == frames: silent */
 
 static uint32_t chime_u32( const unsigned char *p )
@@ -71,7 +68,7 @@ static const char *chime_load( const char *path )
     return err;
 }
 
-/* From the start; 0 when there is none, or it is still playing (the file may be opened more than once) */
+/* 0 when there is none or it's still playing (the file may be opened more than once) */
 static int chime_start(void)
 {
     if (!chime || chime_pos < chime_frames) return 0;

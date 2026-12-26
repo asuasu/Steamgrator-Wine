@@ -378,9 +378,7 @@ static DWORD WINAPI dinput_thread_proc( void *params )
     SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE );
 
     di_em_win = CreateWindowW( L"DIEmWin", L"DIEmWin", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, DINPUT_instance, NULL );
-    /* steamgrator-switch2: on the Switch 2 this sometimes came back NULL ("aborted by WM_NCCREATE" with no
-     * message reaching di_em_win_wndproc; NieR's name entry, logs_nier6), and the keyboard and mouse then
-     * got no raw input for the whole run: try again a few times */
+    /* sometimes NULL on the Switch 2, and then there is no raw input for the whole run: retry */
     for (int tries = 1; !di_em_win && tries <= 5; tries++)
     {
         ERR( "DIEmWin creation failed (error %lu), try %d of 5\n", GetLastError(), tries );

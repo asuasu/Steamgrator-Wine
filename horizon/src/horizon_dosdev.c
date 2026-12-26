@@ -1,21 +1,6 @@
-/* horizon_dosdev.c: Wine's drive letters without symlinks.
- *
- * Wine reaches C: and Z: through <prefix>/dosdevices/c: -> ../drive_c and dosdevices/z: -> /, symlinks the
- * SD card's exFAT cannot hold. And newlib's libsysbase reads the text before the FIRST ':' of a path as
- * a device name, so "/steamgrator/prefix/dosdevices/c:/windows" asks for a device called
- * "/steamgrator/prefix/dosdevices/c" and every call on it fails.
- *
- * So these are devices: copies of the "sdmc" devoptab under those names whose path operations
- * rewrite the path before calling sdmc's:
- *   <prefix>/dosdevices/c:REST  ->  sdmc:<prefix>/drive_c REST
- *   <prefix>/dosdevices/z:REST  ->  sdmc:REST                    (the unix root of the SD card)
- *   dosdevices/c:REST           ->  drive_c REST                 (relative, from the prefix as cwd)
- * Every caller (ntdll, the wineserver thread, the *at glue) goes through newlib, so this one place
- * covers them all. File ops on an opened file are sdmc's own.
- *
- * shortcut: only C: and Z: (no other letters, no dosdevices/ listing); rename across devices fails
- * with EXDEV (libsysbase checks both paths are on one device). Upgrade when a game needs D: etc.
- * Compiled WITHOUT -include horizon.h. */
+/* exFAT has no symlinks and newlib takes the text before the first ':' as a device name,
+ * so dosdevices/c: and z: are devices that rewrite the path and call sdmc.
+ * Only C: and Z:; rename across them fails with EXDEV. Build without -include horizon.h. */
 #define _GNU_SOURCE  /* asprintf */
 #include <errno.h>
 #include <stdio.h>
@@ -30,7 +15,6 @@ static char dev_name[DOS_COUNT][512];
 static char dev_target[DOS_COUNT][512];
 static const devoptab_t *sdmc;
 
-/* malloc'd rewritten path, or the original pointer when path is not under this device's name */
 static char *rewrite( int i, const char *path )
 {
     size_t n = strlen( dev_name[i] );
@@ -44,7 +28,7 @@ static char *rewrite( int i, const char *path )
 
 static void done( const char *orig, char *p ) { if (p != orig) free( p ); }
 
-/* one wrapper set per device (the device index is fixed at compile time) */
+/* one set per device: the index is fixed at compile time */
 #define WRAP(I) \
 static int open_##I( struct _reent *r, void *fs, const char *path, int flags, int mode ) \
 { char *p = rewrite( I, path ); int ret; if (!p) { r->_errno = ENOMEM; return -1; } \
@@ -96,7 +80,7 @@ WRAP(2)
     dev[I].link_r = NULL; dev[I].chmod_r = NULL; dev[I].pathconf_r = NULL; \
     dev[I].symlink_r = NULL; dev[I].readlink_r = NULL;
 
-/* Register the drive devices for the prefix (WINEPREFIX: absolute, no trailing '/'). 0, or -1. */
+/* prefix: absolute, no trailing '/'. 0, or -1. */
 int horizon_dosdevices_init( const char *prefix )
 {
     int i;

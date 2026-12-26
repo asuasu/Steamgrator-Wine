@@ -1,12 +1,6 @@
-# GStreamer (with GLib, libffi and proxy-libintl as meson subprojects) for the Horizon port:
-# aarch64-none-elf, newlib + libounce, all static, linked into wine.nro as winegstreamer's unix side.
-#
-# Compiled like Wine's unix side (horizon/build.sh configure_into): horizon.h (included by the forced
-# gst/compat/include/hz_gst_compat.h, which skips it for assembly) maps the POSIX
-# names onto hzposix and the horizon_* fd dispatchers, so GLib's pipes, poll and mmap are the same
-# shim fds and arena as Wine's. Executables (meson's link probes only; tools, tests and examples are
-# off) link with libounce's switch.specs, which turns an unknown function into a link error (checked),
-# plus the self-contained fd/fs dispatchers and hzposix so that probes for pipe/poll/... succeed.
+# GStreamer for Horizon, static, linked into wine.nro. Built like Wine's unix side, so its fds and mmap are the same
+# shims.
+# switch.specs turns an unknown function into a link error, which the probes rely on.
 [binaries]
 c = 'aarch64-none-elf-gcc'
 cpp = 'aarch64-none-elf-g++'

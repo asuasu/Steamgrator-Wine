@@ -1,5 +1,4 @@
-/* Minimal <resolv.h> for the Horizon GStreamer build (gst/compat): no DNS resolver; every query
- * fails with h_errno = NO_RECOVERY (gst/compat/resolv.c). */
+/* No DNS resolver here, every query fails with NO_RECOVERY (gst/compat/resolv.c). */
 #ifndef HZ_COMPAT_RESOLV_H
 #define HZ_COMPAT_RESOLV_H
 

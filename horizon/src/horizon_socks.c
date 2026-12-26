@@ -1,29 +1,7 @@
-/* horizon_socks.c: the game's Internet traffic through the PC (SOCKS5, Steamgrator Proxy).
- *
- * The console only reaches the LAN; the user's PC runs Steamgrator Proxy. The console as a whole gets no
- * Internet, but Wine's sockets (the game's Winsock) do: TCP connects and UDP datagrams to addresses
- * outside the LAN go through the PC's SOCKS5 server, transparently. LAN (RFC 1918, link-local),
- * loopback, multicast and broadcast destinations stay direct, which also keeps Steamgrator's own
- * HTTP CONNECT traffic to the PC (STEAMGRATOR_PROXY) direct. Nothing is emulated or altered: the game
- * talks to its real servers, only routed.
- *
- * Configuration: STEAMGRATOR_SOCKS=host:port (an IPv4 address), "off" (or "0", or empty) disables it.
- * Unset: STEAMGRATOR_PROXY's host, port 1080. Neither: off.
- *
- * - TCP (horizon_connect): the socket connects to the SOCKS server instead; a thread does the SOCKS5
- *   CONNECT handshake (the wineserver, which calls connect, must not block), and until it ends the
- *   socket is hidden from poll (horizon_socks_poll), so Wine sees it writable only once the tunnel
- *   is up. getsockopt(SO_ERROR) then reports the handshake's result, getpeername the destination.
- * - UDP (horizon_socks_sendmsg/recvmsg): the first datagram to a non-LAN address opens a UDP
- *   ASSOCIATE (its TCP control connection lives as long as the socket); datagrams to non-LAN addresses
- *   go to the relay with the SOCKS UDP header, datagrams from the relay are unwrapped. A UDP connect
- *   to a non-LAN address is kept here (the BSD socket stays unconnected) and applied on send/recv.
- * - Names (horizon_getaddrinfo): resolved by the PC (Tor's SOCKS5 RESOLVE extension, command 0xF0,
- *   which proxy.py implements), so the console needs no Internet DNS; the console's own resolver is
- *   the fallback (LAN names). Why not SOCKS domain-name CONNECT: Winsock code resolves first and then
- *   connects or sends to an address, so the names never reach connect.
- * State is per socket (libsysbase handle: dup'ed fds, as the wineserver and ntdll hold, share it).
- * Compiled without horizon.h: connect/poll/sendmsg/... here are libounce's. No fault handling. */
+/* Sends the game's Internet traffic through the PC (SOCKS5), since the console only reaches the LAN.
+ * STEAMGRATOR_SOCKS=host:port (IPv4), or "off", "0" or empty. Unset: STEAMGRATOR_PROXY's host, port 1080.
+ * The handshake runs in a thread because the wineserver calls connect and must not block.
+ * The PC resolves names too, Winsock only connects to addresses. Build without horizon.h. */
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -52,16 +30,14 @@ struct redir
     struct redir *next;
     void *key;
     int udp;
-    /* TCP */
     int connecting;          /* handshake running: hidden from poll */
     int err;                 /* its result (errno), 0 = tunnel up */
     struct sockaddr_in dest;
-    /* UDP */
     int ctl;                 /* the association's TCP control connection, -1 none */
     struct sockaddr_in relay;
     uint64_t retry_at, check_at;
     int associating, closed; /* an associate() is running; the socket was closed meanwhile */
-    int has_peer;            /* a UDP connect to a non-LAN address */
+    int has_peer;
     struct sockaddr_in peer;
 };
 
@@ -70,7 +46,7 @@ static int enabled;
 static struct sockaddr_in socks_addr;
 static char socks_name[32];
 static pthread_mutex_t L = PTHREAD_MUTEX_INITIALIZER;
-static struct redir *list;  /* L */
+static struct redir *list;  /* needs L */
 static int handshaking;     /* atomic: TCP handshakes running */
 
 static uint64_t now_ms( void )
@@ -130,7 +106,7 @@ static int on( void )
     return enabled;
 }
 
-/* stays on the LAN: private, link-local, loopback, this-network, multicast, broadcast; and the PC */
+/* LAN, loopback, multicast, broadcast, and the PC itself */
 static int is_local( const struct sockaddr_in *a )
 {
     uint32_t ip = ntohl( a->sin_addr.s_addr );
@@ -158,14 +134,14 @@ static int last_ref( int fd )
     return !h || h->refcount <= 1;
 }
 
-static struct redir *find( void *key )  /* L */
+static struct redir *find( void *key )  /* needs L */
 {
     struct redir *r;
     for (r = list; r; r = r->next) if (r->key == key) return r;
     return NULL;
 }
 
-static void drop( struct redir *r )  /* L */
+static void drop( struct redir *r )  /* needs L */
 {
     struct redir **p;
     for (p = &list; *p; p = &(*p)->next) if (*p == r) { *p = r->next; break; }
@@ -173,7 +149,7 @@ static void drop( struct redir *r )  /* L */
     free( r );
 }
 
-static struct redir *get_or_add( int fd, int udp )  /* L */
+static struct redir *get_or_add( int fd, int udp )  /* needs L */
 {
     void *key = key_of( fd );
     struct redir *r = find( key );
@@ -194,7 +170,7 @@ static int socket_type( int fd )
     return getsockopt( fd, SOL_SOCKET, SO_TYPE, &type, &len ) ? -1 : type;
 }
 
-/* ---- blocking helpers on a non-blocking socket, with a deadline ------------------------------ */
+/* for non-blocking sockets, with a deadline */
 
 static int wait_fd( int fd, short ev, uint64_t deadline )
 {
@@ -223,7 +199,7 @@ static int send_all( int fd, const void *buf, size_t n, uint64_t deadline )
     return 0;
 }
 
-/* exactly n bytes: what follows the SOCKS reply is the tunnel's and stays in the socket */
+/* exactly n bytes: what follows the SOCKS reply belongs to the tunnel */
 static int recv_all( int fd, void *buf, size_t n, uint64_t deadline )
 {
     char *p = buf;
@@ -251,7 +227,7 @@ static int rep_errno( unsigned rep )
     }
 }
 
-/* after the greeting: one request, its reply up to the bound address. 0 or an errno. */
+/* call after the greeting. 0 or an errno. */
 static int socks_request( int fd, const unsigned char *req, size_t len, struct sockaddr_in *bound, uint64_t deadline )
 {
     unsigned char hello[3] = { 5, 1, 0 }, buf[262];
@@ -281,7 +257,7 @@ static int socks_request( int fd, const unsigned char *req, size_t len, struct s
     return 0;
 }
 
-/* a new blocking-style (non-blocking + deadline) TCP connection to the SOCKS server, or -1 */
+/* non-blocking socket, or -1 */
 static int dial( uint64_t deadline )
 {
     int fd = socket( AF_INET, SOCK_STREAM, 0 ), err = 0;
@@ -302,11 +278,9 @@ static int dial( uint64_t deadline )
 
 static void socks_unreachable( const char *what, int err )
 {
-    fprintf( stderr, "horizon socks: SOCKS5 endpoint %s unreachable (%s): %s failed. Is Steamgrator Proxy open on the PC?\n",
+    fprintf( stderr, "horizon socks: SOCKS5 endpoint %s unreachable (%s): %s failed. Is tools/proxy.py running on the PC?\n",
              socks_name, strerror( err ), what );
 }
-
-/* ---- TCP ----------------------------------------------------------------------------------- */
 
 struct handshake { int fd; void *key; struct sockaddr_in dest; };
 
@@ -388,8 +362,7 @@ int horizon_connect( int fd, const struct sockaddr *addr, socklen_t len )
         errno = e;
         return -1;
     }
-    /* the handshake gets its own fd (a dup: the same socket), so a close by the game meanwhile
-     * cannot hand it someone else's socket */
+    /* dup it, so a close by the game can't hand the handshake someone else's socket */
     if ((h->fd = dup( fd )) < 0) { e = errno; free( h ); errno = e; return -1; }
 
     pthread_mutex_lock( &L );
@@ -436,8 +409,8 @@ int horizon_socks_handshaking( void )
     return __atomic_load_n( &handshaking, __ATOMIC_ACQUIRE ) > 0;
 }
 
-/* poll with the sockets whose handshake is running left out (they become writable when the tunnel
- * is up, not when the proxy accepted), sleeping at most POLL_SLICE_MS so they are seen soon after */
+/* Leaves out sockets in handshake, or they'd look writable before the tunnel is up.
+ * Sleeps at most POLL_SLICE_MS so they are seen soon after. */
 int horizon_socks_poll( struct pollfd *fds, nfds_t nfds, int timeout, int (*inner)( struct pollfd *, nfds_t, int ) )
 {
     struct pollfd stackbuf[64], *sub = nfds <= 64 ? stackbuf : malloc( nfds * sizeof(*sub) );
@@ -522,7 +495,7 @@ int horizon_getpeername( int fd, struct sockaddr *addr, socklen_t *len )
     return getpeername( fd, addr, len );
 }
 
-/* before the C library's close of a BSD socket fd */
+/* call before the C library's close */
 void horizon_socks_close( int fd )
 {
     struct redir *r;
@@ -536,10 +509,7 @@ void horizon_socks_close( int fd )
     pthread_mutex_unlock( &L );
 }
 
-/* ---- UDP ----------------------------------------------------------------------------------- */
-
-/* L held on entry and on return, but not during the LAN round trip (once per socket, or after the
- * PC's proxy restarted). 0, or an errno for the send. */
+/* needs L, but releases it during the LAN round trip. 0, or an errno for the send. */
 static int associate( int fd, struct redir *r )
 {
     uint64_t now = now_ms(), deadline = now + CONTROL_MS;
@@ -565,7 +535,7 @@ static int associate( int fd, struct redir *r )
     r->associating = 1;
     pthread_mutex_unlock( &L );
 
-    /* DST: the address this socket sends from, if bound (else 0: the proxy learns the port) */
+    /* DST: the address this socket sends from, or 0 and the proxy learns the port */
     memset( &local, 0, sizeof(local) );
     if (!getsockname( fd, (struct sockaddr *)&local, &len ) && local.sin_family == AF_INET)
         memcpy( req + 8, &local.sin_port, 2 );
@@ -744,9 +714,7 @@ ssize_t horizon_socks_recvmsg( int fd, struct msghdr *msg, int flags )
     return ret;
 }
 
-/* ---- names --------------------------------------------------------------------------------- */
-
-/* Tor's RESOLVE (SOCKS5 command 0xF0): the PC's resolver gives an IPv4 address. 0 or an errno. */
+/* Tor's RESOLVE (SOCKS5 command 0xF0), IPv4 only. 0 or an errno. */
 static int socks_resolve( const char *name, struct in_addr *out )
 {
     unsigned char req[4 + 1 + 255 + 2] = { 5, 0xf0, 0, 3 };

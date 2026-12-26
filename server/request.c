@@ -561,13 +561,12 @@ static void master_socket_poll_event( struct fd *fd, int event )
         struct thread *thread = NULL;
 
 #ifdef __horizon__
-        /* the "master socket" is a pipe: horizon_server_connect writes the server end of a new
-         * socketpair (fd numbers are process-wide, one process) */
+        /* the "master socket" is a pipe that brings the server end of each new socketpair */
         extern volatile int horizon_server_stopping;  /* fd.c */
         int client;
         if (read( get_unix_fd( master_socket->fd ), &client, sizeof(client) ) != sizeof(client)) return;
         (void)dummy; (void)len;
-        if (client < 0)  /* horizon_server_stop: the process is exiting, leave main_loop */
+        if (client < 0)  /* the process is exiting, leave main_loop */
         {
             horizon_server_stopping = 1;
             return;
@@ -881,9 +880,7 @@ static void acquire_lock(void)
 }
 
 #ifdef __horizon__
-/* Horizon: the server is a thread of the game's process (horizon/README.md, "wineserver"). No
- * socket in the filesystem, no lock, no fork: new clients arrive on the read end of a pipe made
- * by the glue (horizon/src/horizon_server.c). */
+/* The server is a thread of the game's process: no socket, lock or fork, clients arrive through a pipe. */
 extern int horizon_server_master_fd(void);
 
 void open_master_socket(void)
@@ -894,8 +891,7 @@ void open_master_socket(void)
     assert( sizeof(union generic_reply) == sizeof(struct request_max_size) );
 
     if (fd == -1) fatal_error( "no connection pipe\n" );
-    /* no server dir in the filesystem: the registry (config_dir_fd) and temporary files
-     * (server_dir_fd) both use the prefix, which ntdll's setup_config_dir made before connecting */
+    /* no server dir: the registry and temporary files both use the prefix, which ntdll made before connecting */
     {
         const char *prefix = getenv( "WINEPREFIX" );
         if (!prefix || (config_dir_fd = open( prefix, O_RDONLY | O_DIRECTORY )) == -1)

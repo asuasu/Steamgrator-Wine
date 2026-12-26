@@ -721,10 +721,9 @@ static HRESULT WINAPI FilterGraph2_RemoveFilter(IFilterGraph2 *iface, IBaseFilte
 
             if (This->defaultclock && This->refClockProvider == pFilter)
             {
-                /* steamgrator-switch2, boot 87: no EC_CLOCK_CHANGED for this internal clock reset. LeyLine's
-                 * Pal.dll removes every filter, releases the graph, and then gets the notify-window message
-                 * this event posted: it calls IMediaEvent::GetEvent through the pointer it already cleared
-                 * (NULL read in Pal.dll). The application never set this clock. */
+                /* No EC_CLOCK_CHANGED for this internal reset: LeyLine's Pal.dll handles the message after
+                 * clearing
+                 * its IMediaEvent pointer and crashes. The app never set this clock. */
                 BOOL handle_clock_changed = This->HandleEcClockChanged;
 
                 This->HandleEcClockChanged = FALSE;

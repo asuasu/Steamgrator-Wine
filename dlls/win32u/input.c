@@ -1964,8 +1964,7 @@ static HWND set_focus_window( HWND hwnd, BOOL from_active )
     if (!ret) return 0;
 #ifdef __horizon__
     {
-        /* steamgrator-switch2 (boot 103): LeyLine's window was active with no focus until a touch; log
-         * who moves the focus (the caller is NtUserSetFocus, set_active_window or another win32u path) */
+        /* log who moves the focus */
         static int logged;
         if (previous != hwnd && logged++ < 40)
             ERR( "focus %p -> %p (from_active %u, caller %p)\n", previous, hwnd, from_active,

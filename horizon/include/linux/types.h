@@ -1,5 +1,4 @@
-/* linux/types.h for Horizon: so that ntsync_tmp.h (included by ntdll's sync.c and the server's
- * inproc_sync.c) parses. Its ioctls go to hzposix's /dev/ntsync emulation (horizon_ioctl). */
+/* just enough for ntsync_tmp.h to parse; its ioctls go to hzposix */
 #ifndef WINE_HORIZON_LINUX_TYPES_H
 #define WINE_HORIZON_LINUX_TYPES_H
 #include <stdint.h>

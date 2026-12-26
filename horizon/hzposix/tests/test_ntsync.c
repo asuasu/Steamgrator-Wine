@@ -1,4 +1,3 @@
-/* ntsync.c on the host: the driver's semantics as Wine's ntdll and server use them. */
 #include "test.h"
 
 static int dev;
@@ -31,7 +30,7 @@ static int mk_mutex(uint32_t owner, uint32_t count)
     return hz_ntsync_ioctl(dev, HZ_NTSYNC_CREATE_MUTEX, &a);
 }
 
-/* timeout_ms < 0: forever; 0: poll. Returns the ioctl's result; *index the index. */
+/* timeout_ms < 0: forever, 0: poll */
 static int wait_objs(int all, const int *fds, uint32_t n, int alert, uint32_t owner, int timeout_ms, uint32_t *index)
 {
     struct hz_ntsync_wait_args a;
@@ -70,7 +69,7 @@ int main(void)
     dev = hz_ntsync_open();
     assert(dev >= 0 && hz_is_ntsync_fd(dev));
 
-    /* events: auto-reset is consumed by a wait, manual is not; set/reset give the previous state */
+    /* auto-reset is consumed by a wait, manual isn't */
     {
         int a = mk_event(0, 0), m = mk_event(1, 1);
         assert(wait_objs(0, &a, 1, 0, 1, 0, &idx) == -1 && errno == ETIMEDOUT);
@@ -80,7 +79,7 @@ int main(void)
         assert(ev_read(a) == 0);
         assert(wait_objs(0, &m, 1, 0, 1, 0, &idx) == 0 && ev_read(m) == 1);
         assert(hz_ntsync_ioctl(m, HZ_NTSYNC_EVENT_RESET, &prev) == 0 && prev == 1 && ev_read(m) == 0);
-        /* pulse with nobody waiting leaves it reset */
+        /* a pulse with nobody waiting leaves it reset */
         assert(hz_ntsync_ioctl(m, HZ_NTSYNC_EVENT_PULSE, &prev) == 0 && prev == 0 && ev_read(m) == 0);
         /* wrong type */
         struct hz_ntsync_sem_args s;
@@ -91,7 +90,6 @@ int main(void)
         PASS("events: set, reset, pulse, auto-reset consumed by a wait");
     }
 
-    /* a blocked wait is woken by a set from another thread; pulse wakes it too */
     {
         int a = mk_event(0, 0);
         struct waiter w = { a, 0, NULL, 1, 7, 99, 99 };
@@ -110,7 +108,7 @@ int main(void)
         PASS("wait woken by set and by pulse from another thread");
     }
 
-    /* manual pulse wakes every waiter; auto set wakes exactly one */
+    /* manual pulse wakes everyone, auto set wakes one */
     {
         int m = mk_event(1, 0), a = mk_event(0, 0);
         struct waiter w1 = { m, 0, NULL, 1, 1, 99, 99 }, w2 = { m, 0, NULL, 1, 2, 99, 99 };
@@ -136,7 +134,6 @@ int main(void)
         PASS("manual pulse wakes all, auto set wakes one");
     }
 
-    /* semaphores: count, max, EOVERFLOW */
     {
         assert(mk_sem(3, 2) == -1 && errno == EINVAL);
         int s = mk_sem(1, 2);
@@ -153,7 +150,7 @@ int main(void)
         PASS("semaphores: take, release, max");
     }
 
-    /* mutexes: owner recursion, EPERM, kill -> EOWNERDEAD once */
+    /* a killed owner gives EOWNERDEAD only once */
     {
         assert(mk_mutex(5, 0) == -1 && errno == EINVAL);
         int m = mk_mutex(0, 0);
@@ -175,7 +172,6 @@ int main(void)
         idx = 99;
         assert(wait_objs(0, &m, 1, 0, 6, 0, &idx) == -1 && errno == EOWNERDEAD && idx == 0);
         assert(hz_ntsync_ioctl(m, HZ_NTSYNC_MUTEX_READ, &a) == 0 && a.owner == 6 && a.count == 1);
-        /* a waiter on another owner's mutex is woken by the unlock */
         struct waiter w = { m, 0, NULL, 1, 7, 99, 99 };
         HANDLE t = test_start(waiter_main, &w);
         Sleep(50);
@@ -189,7 +185,7 @@ int main(void)
         PASS("mutexes: recursion, EPERM, kill and EOWNERDEAD, wake on unlock");
     }
 
-    /* WAIT_ANY order and WAIT_ALL atomicity, duplicates refused in WAIT_ALL */
+    /* WAIT_ALL refuses duplicates */
     {
         int e1 = mk_event(1, 0), e2 = mk_event(1, 1), s = mk_sem(0, 5);
         int fds[3] = { e1, e2, s };
@@ -213,19 +209,19 @@ int main(void)
         PASS("WAIT_ANY order, WAIT_ALL takes everything at once");
     }
 
-    /* the alert: index count, after the objects; woken by a set */
+    /* the alert comes after the objects, index = count */
     {
         int e = mk_event(0, 0), al = mk_event(0, 1);
         assert(wait_objs(0, &e, 1, al, 1, 0, &idx) == 0 && idx == 1 && ev_read(al) == 0);
         assert(hz_ntsync_ioctl(e, HZ_NTSYNC_EVENT_SET, &prev) == 0);
         assert(hz_ntsync_ioctl(al, HZ_NTSYNC_EVENT_SET, &prev) == 0);
         assert(wait_objs(0, &e, 1, al, 1, 0, &idx) == 0 && idx == 0); /* objects first */
-        assert(wait_objs(1, &e, 1, al, 1, 0, &idx) == 0 && idx == 1); /* WAIT_ALL: e is reset now */
+        assert(wait_objs(1, &e, 1, al, 1, 0, &idx) == 0 && idx == 1); /* e is reset now */
         hz_close(e); hz_close(al);
         PASS("alert event as index count");
     }
 
-    /* objects pass by dup and survive the creator's close; a closed fd is EINVAL in a wait */
+    /* objects survive the creator's close */
     {
         int e = mk_event(1, 1), d = hz_dup(e);
         assert(d >= 0 && hz_is_ntsync_fd(d));
@@ -240,7 +236,6 @@ int main(void)
         PASS("dup, close, non-ntsync fds");
     }
 
-    /* timeouts: a wait with a deadline returns ETIMEDOUT after about that long */
     {
         int e = mk_event(0, 0);
         uint64_t t0 = now_ns();
@@ -251,7 +246,7 @@ int main(void)
         PASS("timeout");
     }
 
-    /* many objects (boot 1219p ran out of fds at 1024): 20000 events, the lowest free fd reused */
+    /* way past 1024 fds, the lowest free one must be reused */
     {
         enum { N = 20000 };
         static int fds[N];
@@ -270,8 +265,7 @@ int main(void)
         PASS("20000 objects, lowest free fd reused");
     }
 
-    /* interrupt (Wine's server, in place of SIGUSR1): a blocked wait returns EINTR; a thread that is
-     * not waiting gets EINTR from its next blocking wait, once; the object is left as it was */
+    /* a thread that isn't waiting gets EINTR once, from its next wait */
     {
         int e = mk_event(0, 0);
         struct waiter w = { e, 0, NULL, 1, 3, 99, 99, 0 };

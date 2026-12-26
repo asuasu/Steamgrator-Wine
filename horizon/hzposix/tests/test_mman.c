@@ -5,9 +5,8 @@
 #define PG HZ_PAGE_SIZE
 #define ANON (HZ_MAP_PRIVATE | HZ_MAP_ANONYMOUS)
 #define RW (HZ_PROT_READ | HZ_PROT_WRITE)
-/* Does touching p fault? Host only: SEH checks the protection the backend applied. Nothing on
- * Horizon catches faults (any fault kills the process); the console test reads permissions with
- * svcQueryMemory instead. clang only catches faults raised inside a call, hence the noinline. */
+/* Host only, on Horizon a fault kills the process.
+ * noinline: clang only catches faults raised inside a call. */
 static __declspec(noinline) void touch_w(volatile char *p) { *p = 1; }
 static __declspec(noinline) void touch_r(volatile char *p) { (void)*p; }
 static int faults_on_write(volatile char *p)
@@ -32,9 +31,7 @@ static void log_line(const char *line)
     printf("  log %s\n", line);
 }
 
-/* Fixed-address regions outside the arena: hz_map_fixed and MAP_FIXED routed to it. On the host
- * 0x7ffe0000 is Windows' own KUSER_SHARED_DATA (and 0x140000000 a usual .exe base), so other
- * addresses stand in for them; hztest uses the real ones on the console. */
+/* Windows owns 0x7ffe0000 and often 0x140000000, so use other addresses here */
 static void test_fixed(char *arena, size_t arena_size)
 {
     char *f = (char *)0x380000000ull;
@@ -68,7 +65,7 @@ static void test_fixed(char *arena, size_t arena_size)
     assert(hz_mmap(f + PG, PG, RW, ANON | HZ_MAP_FIXED, -1, 0) == f + PG && f[PG] == 0 && f[0] == 0x3c);
     errno = 0;
     assert(hz_mmap(f, PG, RW, ANON | HZ_MAP_FIXED_NOREPLACE, -1, 0) == HZ_MAP_FAILED && errno == EEXIST);
-    errno = 0; /* partly in the region, partly outside */
+    errno = 0; /* straddles the region */
     assert(hz_mmap(f + fs - PG, 2 * PG, RW, ANON | HZ_MAP_FIXED, -1, 0) == HZ_MAP_FAILED && errno == ENOMEM);
     assert(hz_munmap(f + 4 * PG, PG) == 0 && faults_on_read(f + 4 * PG) && !va_free(f)); /* hole: region stays */
     char *h = hz_mmap(f + 4 * PG, PG, RW, ANON, -1, 0); /* hint inside the region's hole */
@@ -84,7 +81,7 @@ static void test_fixed(char *arena, size_t arena_size)
     assert(hz_unmap_fixed(f, fs) == 0 && va_free(f));
     PASS("hz_unmap_fixed, then map again");
 
-    /* MAP_FIXED outside the arena routes to a fixed region; the last munmap drops it */
+    /* the last munmap drops the region */
     char *g = (char *)0x390000000ull;
     assert(hz_mmap(g, 0x10000, RW, ANON | HZ_MAP_FIXED, -1, 0) == g && g[0] == 0 && !va_free(g));
     g[0] = 1;
@@ -111,24 +108,22 @@ int main(void)
     void *base;
     size_t size;
     hz_set_log(log_line);
-    assert(hz_mmap_init(256u << 20) == 0); /* chosen size, before the first mmap */
+    assert(hz_mmap_init(256u << 20) == 0); /* before the first mmap */
     errno = 0;
     assert(hz_mmap_init(0) == -1 && errno == EBUSY);
     hz_mmap_arena(&base, &size);
     assert(size == 256u << 20);
-    /* the low arena: one fixed mapping at HZ_ARENA_LOW_BASE (host: VirtualAlloc there) */
     assert((uintptr_t)base == HZ_ARENA_LOW_BASE && hz_mmap_arena_fixed() && strstr(g_log, "fixed (low VA)"));
     char *b = base;
     PASS("arena init (fixed, low VA)");
 
-    /* anonymous, zeroed, writable */
     char *a = hz_mmap(NULL, 3 * PG, RW, ANON, -1, 0);
     assert(a != HZ_MAP_FAILED && (uintptr_t)a % PG == 0);
     for (unsigned i = 0; i < 3 * PG; i++) assert(a[i] == 0);
     memset(a, 0xab, 3 * PG);
     PASS("anonymous map");
 
-    /* hint inside a free range is honoured; an occupied hint falls back elsewhere */
+    /* an occupied hint falls back elsewhere */
     char *hint = b + 1000 * PG;
     char *h = hz_mmap(hint, PG, RW, ANON, -1, 0);
     assert(h == hint);
@@ -136,7 +131,6 @@ int main(void)
     assert(h2 != HZ_MAP_FAILED && h2 != hint);
     PASS("hint address");
 
-    /* MAP_FIXED_NOREPLACE refuses overlap; MAP_FIXED replaces with fresh zero pages */
     errno = 0;
     assert(hz_mmap(a + PG, PG, RW, ANON | HZ_MAP_FIXED_NOREPLACE, -1, 0) == HZ_MAP_FAILED && errno == EEXIST);
     assert(hz_mmap(a + PG, PG, RW, ANON | HZ_MAP_FIXED, -1, 0) == a + PG);
@@ -145,11 +139,11 @@ int main(void)
     assert(hz_mmap(f, 2 * PG, RW, ANON | HZ_MAP_FIXED_NOREPLACE, -1, 0) == f);
     errno = 0;
     assert(hz_mmap(a + 1, PG, RW, ANON | HZ_MAP_FIXED, -1, 0) == HZ_MAP_FAILED && errno == EINVAL);
-    errno = 0; /* straddles the arena's end: refused */
+    errno = 0; /* straddles the arena's end */
     assert(hz_mmap(b + size - PG, 2 * PG, RW, ANON | HZ_MAP_FIXED, -1, 0) == HZ_MAP_FAILED && errno == ENOMEM);
     PASS("MAP_FIXED / MAP_FIXED_NOREPLACE");
 
-    /* munmap of the middle page splits the mapping */
+    /* splits the mapping */
     assert(hz_munmap(a + PG, PG) == 0);
     assert(faults_on_read(a + PG));
     assert((unsigned char)a[0] == 0xab && (unsigned char)a[2 * PG] == 0xab);
@@ -158,7 +152,6 @@ int main(void)
     assert(faults_on_read(a) && faults_on_read(a + 2 * PG));
     PASS("munmap split");
 
-    /* mprotect: R blocks writes, NONE blocks reads, RW restores; unmapped -> ENOMEM; EXEC -> EACCES */
     char *p = hz_mmap(NULL, 2 * PG, RW, ANON, -1, 0);
     p[0] = 7;
     assert(hz_mprotect(p, PG, HZ_PROT_READ) == 0);
@@ -176,7 +169,7 @@ int main(void)
     assert(ro != HZ_MAP_FAILED && faults_on_write(ro) && ro[0] == 0);
     PASS("mprotect / PROT_EXEC refused");
 
-    /* file-backed MAP_PRIVATE copies the file; MAP_SHARED file -> ENODEV (Wine falls back to read()) */
+    /* on ENODEV Wine falls back to read() */
     const char *path = "hz_test_file.tmp";
     int fd = _open(path, _O_CREAT | _O_TRUNC | _O_RDWR | _O_BINARY, 0600);
     assert(fd >= 0);
@@ -193,7 +186,7 @@ int main(void)
     _unlink(path);
     PASS("file MAP_PRIVATE / MAP_SHARED refused");
 
-    /* memfd: every MAP_SHARED hands out the same arena memory by reference (wineserver sections) */
+    /* every MAP_SHARED gets the same memory */
     int mf = hz_memfd_create("wine", HZ_MFD_CLOEXEC);
     assert(mf >= HZ_FD_BASE);
     errno = 0;
@@ -209,7 +202,7 @@ int main(void)
     assert(hz_pwrite(mf, "\xab\xcd", 2, PG - 1) == 2);
     assert(s1[PG - 1] == (char)0xab && s1[PG] == (char)0xcd); /* pwrite shows through a view */
     char rb[2] = { 0 };
-    assert(hz_pread(mf, rb, 2, PG - 1) == 2 && rb[0] == (char)0xab && rb[1] == (char)0xcd); /* and reads back */
+    assert(hz_pread(mf, rb, 2, PG - 1) == 2 && rb[0] == (char)0xab && rb[1] == (char)0xcd);
     errno = 0;
     assert(hz_pwrite(mf, rb, 1, 2 * PG) == -1 && errno == EINVAL); /* write past end */
     assert(hz_pread(mf, rb, 1, 2 * PG) == 0); /* read at end = EOF */
@@ -217,11 +210,11 @@ int main(void)
     assert(hz_mmap(NULL, 2 * PG, RW, HZ_MAP_SHARED, mf, 2 * PG) == HZ_MAP_FAILED && errno == EINVAL); /* past the end */
     errno = 0;
     assert(hz_mmap(NULL, PG, RW, HZ_MAP_PRIVATE, mf, 0) == HZ_MAP_FAILED && errno == EINVAL); /* needs MAP_SHARED */
-    assert(hz_munmap(s1, 2 * PG) == 0 && s2[0] == 0x7e); /* munmap of a view is a no-op until close */
+    assert(hz_munmap(s1, 2 * PG) == 0 && s2[0] == 0x7e); /* no-op until close */
     assert(hz_close(mf) == 0);
     PASS("memfd MAP_SHARED by reference");
 
-    /* zero-fault design: pages are zeroed when they become accessible, never on first touch */
+    /* pages are zeroed when they become accessible, not on first touch */
     char *z = hz_mmap(NULL, 4 * PG, RW, ANON, -1, 0);
     memset(z, 0x5a, 4 * PG);
     assert(hz_munmap(z, 4 * PG) == 0);
@@ -229,12 +222,11 @@ int main(void)
     assert(zn == z && faults_on_read(z));
     assert(hz_mprotect(z + PG, 2 * PG, HZ_PROT_READ) == 0); /* exposes stale pages: zeroed first */
     assert(z[PG] == 0 && z[3 * PG - 1] == 0 && faults_on_write(z + PG) && faults_on_read(z));
-    assert(hz_mprotect(z, 4 * PG, RW) == 0); /* runs NONE+stale / R / NONE+stale in one call */
+    assert(hz_mprotect(z, 4 * PG, RW) == 0); /* mixed runs in one call */
     for (unsigned i = 0; i < 4 * PG; i++) assert(z[i] == 0);
     memset(z, 0x6b, 4 * PG);
     assert(hz_mmap(z + PG, PG, RW, ANON | HZ_MAP_FIXED, -1, 0) == z + PG); /* replace: zero again */
     assert(z[PG] == 0 && z[2 * PG - 1] == 0 && (unsigned char)z[0] == 0x6b && (unsigned char)z[2 * PG] == 0x6b);
-    /* mixed protections in one call (R, RW, NONE runs) */
     assert(hz_mprotect(z, PG, HZ_PROT_READ) == 0 && hz_mprotect(z + 2 * PG, PG, HZ_PROT_NONE) == 0);
     assert(hz_mprotect(z, 4 * PG, RW) == 0 && (unsigned char)z[2 * PG] == 0x6b && !faults_on_write(z + 2 * PG));
     assert(hz_munmap(z, 4 * PG) == 0);

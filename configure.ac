@@ -393,7 +393,7 @@ saved_CC=$CC
 saved_CFLAGS=$CFLAGS
 saved_CPPFLAGS=$CPPFLAGS
 saved_LDFLAGS=$LDFLAGS
-dnl the host LIBS (Horizon: -lounce) must not reach the PE compilers' link tests
+dnl the host LIBS must not reach the PE link tests
 saved_LIBS=$LIBS
 LIBS=""
 
@@ -649,7 +649,7 @@ LIBS=$saved_LIBS
 
 case $HOST_ARCH in
   arm|aarch64)
-    dnl Horizon (Switch 2, host_os "elf"): the PE side comes prebuilt (Proton's aarch64/ARM64EC DLLs)
+    dnl elf is Horizon (Switch 2), its PE DLLs come prebuilt from Proton
     case $host_os in
       elf*) ;;
       *) test "x$PE_ARCHS" != x || AC_MSG_ERROR([PE cross-compilation is required for $HOST_ARCH, please install clang/llvm-dlltool/lld, or llvm-mingw.]) ;;
@@ -1011,9 +1011,7 @@ case $host_os in
     ;;
 
   elf*)
-    dnl Nintendo Switch 2 homebrew (Horizon OS): devkitA64 aarch64-none-elf + libounce (newlib) + hzposix.
-    dnl One static process: the unix libs are linked into the NRO, the wineserver runs as a thread,
-    dnl no preloader, no fork/exec. wine/build.sh passes -D__horizon__ and -include horizon.h.
+    dnl Horizon (Switch 2 homebrew) has no fork/exec, so everything is one static process
     AC_PREPROC_IFELSE([AC_LANG_SOURCE([[#if !defined(__horizon__) || !defined(WINE_HORIZON_H)
 #error the Horizon target needs -D__horizon__ -include horizon.h
 #endif]])],[],
@@ -1023,8 +1021,7 @@ case $host_os in
     LDDLLFLAGS="-fPIC"
     enable_loader=${enable_loader:-no}
     enable_wine=${enable_wine:-no}
-    dnl No Vulkan loader: OunceVK is linked statically and registered under this name in the
-    dnl hzposix dlopen table, so dlopen(SONAME_LIBVULKAN) finds its vkGetInstanceProcAddr.
+    dnl OunceVK is linked statically, hzposix's dlopen finds it by this name
     ac_cv_lib_soname_vulkan=${ac_cv_lib_soname_vulkan:-libvulkan.so.1}
     ;;
 

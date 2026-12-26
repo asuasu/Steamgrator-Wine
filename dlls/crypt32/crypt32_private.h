@@ -529,8 +529,7 @@ enum unix_funcs
     unix_funcs_count,
 };
 
-/* Horizon (Switch 2) has no crypt32 unix side: without it every call fails instead of jumping through a
- * null table (no system root store, no PFX import; Steamgrator's steamclient brings its own CA bundle). */
+/* Horizon has no crypt32 unix side: fail the call instead of jumping through a null table */
 #define CRYPT32_CALL( func, params ) \
     (__wine_unixlib_handle ? WINE_UNIX_CALL( unix_ ## func, params ) : (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */)
 

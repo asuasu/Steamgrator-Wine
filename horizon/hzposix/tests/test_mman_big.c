@@ -1,5 +1,4 @@
-/* A 96 GB lazy region (HZ_LAZY_VA_GB, the app's "Reserva estendida"): Unreal 5's allocator reserves 48 GB
- * at startup, commits a few pages here and there and may give it all back. */
+/* like Unreal 5: reserves 48 GB, commits a few pages, may give it all back */
 #include "test.h"
 #include <time.h>
 

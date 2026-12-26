@@ -1,4 +1,3 @@
-/* No DNS resolver on the Horizon port (gst/compat/include/resolv.h): queries fail. */
 #include <errno.h>
 #include <resolv.h>
 

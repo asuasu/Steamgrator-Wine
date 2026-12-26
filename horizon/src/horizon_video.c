@@ -1,10 +1,6 @@
-/* horizon_video.c: the screen for the Horizon display driver (horizon/drv/horizon_drv.c).
- *
- * One libnx framebuffer on the default NWindow, RGBA8888, linear (libnx converts to the GPU layout
- * at framebufferEnd). The driver draws window surfaces into a shadow copy of the whole screen and each
- * present copies the shadow into the next framebuffer, so partial updates never show a stale buffer.
- * Compiled WITHOUT the Wine headers (libnx and Wine both define names like Handle/Mutex). Never open
- * the libnx text console with this: it holds the same window. */
+/* Windows draw into a shadow copy of the screen, so partial updates never show a stale buffer.
+ * No Wine headers here: libnx also defines Handle and Mutex. Never open the libnx console too, it holds the same
+ * window. */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,8 +16,8 @@
 
 static Framebuffer fb;
 static uint32_t *shadow;
-static int state;  /* 0 closed, 1 framebuffer open, 2 Vulkan presenter open, 3 overlay presenter open, -1 failed */
-static int gdi_on_top;  /* a GDI window (not the Vulkan one) has the focus: it goes over the game */
+static int state;  /* 0 closed, 1 framebuffer, 2 Vulkan presenter, 3 overlay presenter, -1 failed */
+static int gdi_on_top;  /* a focused GDI window goes over the game */
 static int overlay_failed;
 static NWindow overlay_win;
 static int overlay_win_open;
@@ -31,17 +27,17 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long presents;
 static void video_close(void);
 
-/* the "starting" picture (horizon_splash.c), up from wine.nro's start until the game shows something */
+/* "starting" picture, up until the game shows something */
 extern uint32_t *horizon_splash_create( const char *title, const char *name, const char *cover, const char *fonts );
 extern void horizon_splash_animate( uint32_t *px, uint64_t ms );
-static uint32_t *splash;        /* its pixels while it is up (it goes to the screen instead of the shadow) */
-static const uint32_t *notice;  /* horizon_remote.c: goes to the screen instead of anything else while the PC is away */
+static uint32_t *splash;        /* goes to the screen instead of the shadow */
+static const uint32_t *notice;  /* horizon_remote.c: replaces everything else while the PC is away */
 static u64 splash_t0;
-static volatile int splash_running;  /* its thread */
+static volatile int splash_running;
 static Thread splash_thread;
 static void splash_end( const char *why );
 
-/* the pointer: where it is, and whether to draw the arrow (shown once the stick moves it; GDI only) */
+/* the arrow shows once the stick moves it, GDI only */
 static int cursor_x = SCREEN_W / 2, cursor_y = SCREEN_H / 2, cursor_visible;
 
 static const char *const cursor_shape[] =
@@ -65,9 +61,8 @@ static const char *const cursor_shape[] =
     "      XX",
 };
 
-/* The pointer for a Vulkan game (win32u's vkQueuePresentKHR copies it into the swapchain image, since
- * the screen has one layer, the game's): 1 when it is shown, its screen position and its image (w x h,
- * 0 = transparent; black and white, the same in RGBA and BGRA). */
+/* win32u copies the pointer into the game's swapchain image, since the screen has one layer.
+ * Returns 1 when shown. Image is w x h, 0 = transparent. */
 int horizon_video_cursor( int *x, int *y, int *w, int *h, const uint32_t **pixels )
 {
     enum { CW = 11, CH = sizeof(cursor_shape) / sizeof(cursor_shape[0]) };
@@ -94,7 +89,6 @@ int horizon_video_cursor( int *x, int *y, int *w, int *h, const uint32_t **pixel
     return shown;
 }
 
-/* draw the arrow over a finished screen image (stride in pixels); colours are R/B symmetric */
 static void draw_cursor( uint32_t *buf, int stride )
 {
     int row, col;
@@ -114,18 +108,14 @@ static void draw_cursor( uint32_t *buf, int stride )
     }
 }
 
-/* ---- Vulkan presenter: GDI's way to the screen when the framebuffer can't open. The framebuffer's CPU
- * window opens its own GSV GPU session (gsvRegisterFrame, gsvOpenGpu, VM...), and once OunceVK has the
- * process's GPU session (a d3d9/DXVK launcher creates a Vulkan instance before drawing with GDI: boots
- * 61-63, LeyLine) that second session is refused (BadGfxInit). Then the shadow goes up through a
- * Vulkan swapchain on the same default window: copy buffer -> swapchain image, present. Lock held. */
+/* Vulkan presenter, for when the framebuffer can't open: its GPU session is refused
+ * once OunceVK has the process's one. needs lock */
 static struct
 {
     VkInstance inst;
     VkSurfaceKHR surf;
-    /* OunceVK's exported vkDestroySurfaceKHR looks itself up, on its first call, in the last instance created:
-     * once Zink's (no VK_KHR_surface) came after this one that gave NULL, and the exit jumped to it (2168-0001,
-     * AKIBA'S TRIP's launcher). Taken from this instance instead. */
+    /* OunceVK's exported one looks itself up in the last instance created, which may lack VK_KHR_surface (Zink's).
+     * Take it from this instance instead. */
     PFN_vkDestroySurfaceKHR destroy_surface;
     VkDevice dev;
     VkQueue queue;
@@ -138,7 +128,7 @@ static struct
     VkDeviceMemory mem;
     uint32_t *map;
     VkFence fence;
-    int swap_rb;  /* swapchain is BGRA: the shadow is RGBA */
+    int swap_rb;  /* swapchain is BGRA, the shadow is RGBA */
 } vk;
 
 static void vk_close(void)
@@ -380,10 +370,8 @@ static int vk_present(void)
     return 1;
 }
 
-/* The focused GDI window over a Vulkan game: VI2 shows one layer per display endpoint, and the game's
- * swapchain holds the default window's layer. A second window on display "default" gets its own layer,
- * selected on the endpoint "default" in the game's place, and the GDI shadow is presented there. When
- * the focus goes back, that window closes and the default window's layer is selected again. Lock held. */
+/* VI2 shows one layer per endpoint and the game holds the default window's.
+ * So a second window gets its own layer, swapped in while a GDI window has the focus. needs lock */
 static void overlay_close(void)
 {
     Vi2Layer *layer;
@@ -424,9 +412,8 @@ static int overlay_open(void)
         if (overlay_win_open) nwindowClose( &overlay_win );
         overlay_win_open = 0;
         no_second_window = 1;
-        /* boot 70: 0x1272, the process's VI2 session already has display "default" open (the default
-         * window). Then a second swapchain on the default window itself: while a modal box has the focus
-         * the game isn't presenting, and we become the layer's producer until the focus goes back. */
+        /* 0x1272: this session already has display "default" open. Use a second swapchain on the default window,
+         * the game isn't presenting while a modal box has the focus. */
         if (!vk_open( nwindowGetDefault() ))
         {
             fprintf( stderr, "horizon video: overlay on the default window failed too\n" );
@@ -440,7 +427,7 @@ static int overlay_open(void)
     return 1;
 }
 
-/* lock held */
+/* needs lock */
 static void fb_close(void)
 {
     if (state == 3)
@@ -470,10 +457,10 @@ static void video_close(void)
     fb_close();
     state = -1;
     pthread_mutex_unlock( &lock );
-    for (i = 0; i < 50 && splash_running; i++) svcSleepThread( 10000000LL );  /* it leaves on its own */
+    for (i = 0; i < 50 && splash_running; i++) svcSleepThread( 10000000LL );
 }
 
-/* lock held */
+/* needs lock */
 static int video_open(void)
 {
     Result rc;
@@ -504,7 +491,7 @@ static int video_open(void)
     return 1;
 }
 
-/* shadow (+ the pointer) to the screen; lock held, video open */
+/* needs lock, video open */
 static void present_locked(void)
 {
     const uint32_t *image = notice ? notice : shadow;
@@ -529,12 +516,10 @@ static void present_locked(void)
     }
 }
 
-/* ---- the "starting" picture. It goes up through the Vulkan presenter, never the framebuffer: that one's GPU
- * session would keep the game's Vulkan from starting (boot 63). It comes down when a Vulkan surface takes
- * the window or when a GDI window draws something: a blank window (games open one long before their first
- * frame) leaves it up. SG_SPLASH=0 in env.txt turns it off. */
+/* Goes through the Vulkan presenter: the framebuffer's GPU session would keep the game's Vulkan from starting.
+ * A blank window leaves it up, games open one long before their first frame. SG_SPLASH=0 turns it off. */
 
-/* lock held */
+/* needs lock */
 static void splash_end( const char *why )
 {
     if (!splash) return;
@@ -562,7 +547,7 @@ static void splash_main( void *arg )
     splash_running = 0;
 }
 
-/* nro_main.c, on the main thread before Wine starts */
+/* main thread, before Wine starts */
 void horizon_video_splash_start(void)
 {
     const char *title = getenv( "SG_SPLASH_TITLE" ), *off = getenv( "SG_SPLASH" );
@@ -586,32 +571,31 @@ void horizon_video_splash_start(void)
     }
     if (splash)
     {
-        /* above the main thread (0x2c): it loads for long stretches and equal priorities do not take turns */
+        /* above the main thread (0x2c): it loads for long and equal priorities don't take turns */
         splash_running = 1;
         rc = threadCreate( &splash_thread, splash_main, NULL, NULL, 0x40000, 0x2b, -2 );
         if (R_SUCCEEDED( rc )) rc = threadStart( &splash_thread );
-        if (R_FAILED( rc )) splash_running = 0;  /* a still picture then */
+        if (R_FAILED( rc )) splash_running = 0;  /* still picture then */
         fprintf( stderr, "horizon video: starting picture up in %lu ms, thread rc=0x%x\n",
                  (unsigned long)(armTicksToNs( armGetSystemTick() - t0 ) / 1000000), rc );
     }
     pthread_mutex_unlock( &lock );
 }
 
-/* px (SCREEN_W x SCREEN_H, kept by the caller) until the call with NULL. Over a Vulkan game win32u draws it. */
+/* px is SCREEN_W x SCREEN_H and stays valid until the call with NULL. win32u draws it over a Vulkan game. */
 void horizon_video_notice( const uint32_t *px )
 {
     pthread_mutex_lock( &lock );
     if (px != notice)
     {
         notice = px;
-        /* the starting picture's thread shows it by itself */
+        /* the splash thread shows it by itself */
         if (!splash && state > 0 && (px || shadow) && (!vulkan_owner || state == 3)) present_locked();
     }
     pthread_mutex_unlock( &lock );
 }
 
-/* A Vulkan surface takes the default window (VK_NN_vi_surface): the GDI framebuffer lets go of it,
- * and GDI draws nothing until horizon_video_release_window. */
+/* GDI draws nothing until horizon_video_release_window */
 void *horizon_video_take_window(void)
 {
     pthread_mutex_lock( &lock );
@@ -632,7 +616,7 @@ void horizon_video_release_window(void)
     fprintf( stderr, "horizon video: Vulkan surface gone\n" );
 }
 
-/* the driver: whether the focused window is a GDI one over the Vulkan game (1) or the game / none (0) */
+/* 1 = focused window is a GDI one over the Vulkan game */
 void horizon_video_set_gdi_on_top( int on )
 {
     pthread_mutex_lock( &lock );
@@ -652,8 +636,6 @@ void horizon_video_size( int *width, int *height )
     *height = SCREEN_H;
 }
 
-/* Copy a 32-bit BGRX (Windows DIB, top-down) rectangle to the screen at (x, y) and present.
- * src_stride in pixels. Clipped to the screen. */
 void horizon_video_blit( int x, int y, const uint32_t *src, int src_stride, int width, int height )
 {
     int row, col, blank = 1;
@@ -665,7 +647,7 @@ void horizon_video_blit( int x, int y, const uint32_t *src, int src_stride, int 
     if (width <= 0 || height <= 0) return;
 
     pthread_mutex_lock( &lock );
-    /* the shadow always follows GDI, so a window can go over the game later */
+    /* keep the shadow current, a window can go over the game later */
     if (!shadow && !(shadow = calloc( SCREEN_W * SCREEN_H, sizeof(*shadow) )))
     {
         pthread_mutex_unlock( &lock );
@@ -691,7 +673,6 @@ void horizon_video_blit( int x, int y, const uint32_t *src, int src_stride, int 
     pthread_mutex_unlock( &lock );
 }
 
-/* paint a screen rectangle the desktop colour (black) and present: a window left it */
 void horizon_video_clear( int x, int y, int width, int height )
 {
     int row, col;
@@ -715,39 +696,32 @@ void horizon_video_clear( int x, int y, int width, int height )
     pthread_mutex_unlock( &lock );
 }
 
-/* ---- input: the touch screen and (while no game owns the screen) the left stick drive the pointer.
- * Polled from the GUI thread's message loop (the driver's ProcessEvents; win32u wakes message waits every
- * 16 ms on Horizon). Touch: the first finger is the pointer, down = left button. Stick: moves the
- * pointer, its click (L3) is the left button. */
+/* Polled from the GUI thread's message loop.
+ * Touch: first finger is the pointer. Left stick moves it too while no game owns the screen, L3 clicks. */
 static PadState pad;
 static int input_ready;
 static u64 last_tick;
 static float stick_fx, stick_fy, wheel_f;
-static u64 pad_held;      /* buttons at the last poll */
-static int wheel_steps;   /* right stick: wheel notches not yet sent */
-/* a game reads the controller itself (XInput: xinput_get_state below): then the pad is neither mouse nor
- * keyboard. Set by the first XInput poll and kept (one game per process). */
+static u64 pad_held;
+static int wheel_steps;   /* wheel notches not sent yet */
+/* A game that reads XInput owns the pad: no mouse or keyboard from it. Set by the first poll and kept. */
 static int pad_claimed;
-volatile int horizon_trace_on;  /* nro_main.c's log writer drops "fex: " lines while 0 */
-/* the console keyboard (below the pointer code) */
+volatile int horizon_trace_on;  /* nro_main.c drops "fex: " log lines while 0 */
 static u64 kbd_mask;
 static void kbd_poll( u64 held );
 static int kbd_hides_pad( void );
 
-/* The Joy-Con 2 as a mouse (its optical sensor, slid on a table): the system's Nmouse service gives the
- * merged pointer of both Joy-Cons and a USB mouse, already in screen pixels. Its buttons (by default L/ZL
- * or R/ZR) are the left/right buttons and the stick of that Joy-Con scrolls. While it tracks, the pad
- * keys of those buttons and the sticks are left out, so one press isn't also Shift/Ctrl/Alt or a cursor
- * jump. Docked with no touch screen this is the pointer (boot 104). */
-static int nmouse_ready;           /* 1: initialized, -1: failed (no retry) */
-static int nmouse_have;            /* nmouse_handle is valid */
+/* Joy-Con 2 as a mouse, through the Nmouse service (already in screen pixels).
+ * While it tracks, its buttons and the sticks are left out of the pad keys, so one press isn't two things. */
+static int nmouse_ready;
+static int nmouse_have;
 static HidNmouseHandle nmouse_handle;
 static u64 nmouse_last_sample, nmouse_retry_tick, nmouse_active_until;
 static s32 nmouse_x = -1, nmouse_y = -1;
 static u32 nmouse_buttons;
 static int nmouse_active;          /* tracked within the last second */
 
-/* lock held; returns the pointer buttons (bit 0 left, bit 1 right) and moves the cursor */
+/* needs lock. Returns buttons: bit 0 left, bit 1 right */
 static int nmouse_poll( u64 now, float dt, int *redraw )
 {
     HidNmouseState states[16];
@@ -765,7 +739,7 @@ static int nmouse_poll( u64 now, float dt, int *redraw )
     }
     if (R_FAILED( hidGetNmouseStates( nmouse_handle, states, 16, &total ) ))
     {
-        nmouse_have = 0;  /* the device went away: look for it again */
+        nmouse_have = 0;
         nmouse_active = 0;
         return 0;
     }
@@ -792,7 +766,7 @@ static int nmouse_poll( u64 now, float dt, int *redraw )
         fprintf( stderr, "horizon input: Joy-Con mouse %s\n", nmouse_active ? "idle" : "tracking" );
     nmouse_active = now < nmouse_active_until;
     if (!nmouse_active) return 0;
-    /* the stick of the mouse Joy-Con scrolls: up to ~12 notches/s, like the right stick */
+    /* up to ~12 notches/s, like the right stick */
     if (wheel)
     {
         wheel_f += (wheel > 0 ? 1.0f : -1.0f) * 0.012f * dt;
@@ -807,7 +781,7 @@ static int nmouse_poll( u64 now, float dt, int *redraw )
     return b;
 }
 
-/* lock held: the pad, touch and Nmouse services, once (from the GUI thread or the first XInput poll) */
+/* needs lock. From the GUI thread or the first XInput poll */
 static void input_init_locked( void )
 {
     Result rc;
@@ -827,10 +801,10 @@ static void input_init_locked( void )
     input_ready = 1;
 }
 
-static volatile int kbd_full_busy;  /* the full-screen keyboard's thread is running */
-static volatile int touch_mute;     /* touches ignored until the screen is released (keyboard closing) */
+static volatile int kbd_full_busy;
+static volatile int touch_mute;     /* ignore touches until the finger lifts (keyboard closing) */
 
-/* returns 1 when the pointer moved or its button changed; *x, *y screen pixels, *buttons bit 0 = left */
+/* 1 when the pointer moved or its button changed. buttons bit 0 = left */
 int horizon_input_poll( int *x, int *y, int *buttons )
 {
     static int last_x = -1, last_y = -1, last_buttons;
@@ -857,8 +831,7 @@ int horizon_input_poll( int *x, int *y, int *buttons )
     memset( &touch, 0, sizeof(touch) );
     if (hidGetTouchScreenStates( &touch, 1 ) && touch.count > 0 && touch_mute)
     {
-        /* the finger that pressed the full-screen keyboard's OK is still down: not a click on the game
-         * (boot 1219q: it clicked at 342,139, outside the name box, and the box lost focus) */
+        /* the finger that pressed the keyboard's OK is still down, not a click on the game */
     }
     else if (touch.count > 0)
     {
@@ -875,7 +848,6 @@ int horizon_input_poll( int *x, int *y, int *buttons )
     }
     else if ((b = nmouse_poll( now, dt, &redraw )) || nmouse_active)
     {
-        /* the Joy-Con mouse has the pointer */
     }
     else if (!pad_claimed)
     {
@@ -885,7 +857,7 @@ int horizon_input_poll( int *x, int *y, int *buttons )
 
         if (mag > 0.15f * 0.15f)
         {
-            /* up to ~1000 px/s at full tilt, gentle near the dead zone */
+            /* up to ~1000 px/s, gentle near the dead zone */
             float speed = mag * 1.0f;
             stick_fx += sx * speed * dt;
             stick_fy += sy * speed * dt;
@@ -904,12 +876,11 @@ int horizon_input_poll( int *x, int *y, int *buttons )
             }
         }
         if (padGetButtons( &pad ) & HidNpadButton_StickL) b |= 1;
-        if (padGetButtons( &pad ) & HidNpadButton_ZR) b |= 2;  /* right button */
+        if (padGetButtons( &pad ) & HidNpadButton_ZR) b |= 2;
     }
     kbd_poll( padGetButtons( &pad ) );
     pad_held = (pad_claimed || kbd_hides_pad()) ? 0 : padGetButtons( &pad ) & ~kbd_mask;
-    /* R3 (right stick click, otherwise unused) switches the FEX syscall trace's log lines on and off;
-     * Minus + R3 once a game owns the pad (R3 is its button then) */
+    /* R3 toggles the FEX syscall trace log, Minus + R3 once a game owns the pad */
     {
         static int r3_was_down;
         u64 held = padGetButtons( &pad );
@@ -921,11 +892,11 @@ int horizon_input_poll( int *x, int *y, int *buttons )
         }
         r3_was_down = r3;
     }
-    /* the Joy-Con mouse's buttons are its clicks, not Shift/Ctrl/Alt */
+    /* these are mouse clicks now, not Shift/Ctrl/Alt */
     if (nmouse_active) pad_held &= ~(u64)(HidNpadButton_L | HidNpadButton_R | HidNpadButton_ZL | HidNpadButton_ZR);
     if (!pad_claimed && !nmouse_active)
     {
-        /* right stick up/down: the mouse wheel, up to ~12 notches/s */
+        /* up to ~12 notches/s */
         HidAnalogStickState rs = padGetStickPos( &pad, 1 );
         float ry = rs.y / (float)JOYSTICK_MAX;
         if (ry > 0.3f || ry < -0.3f)
@@ -950,29 +921,25 @@ int horizon_input_poll( int *x, int *y, int *buttons )
     return changed;
 }
 
-/* ---- the console's keyboard over the game: Minus + L3 shows it, Minus + L3 again hides it. The inline
- * keyboard applet draws itself over our layer and reports every change of its text; the change goes to the
- * game as typed characters (backspaces for what was erased, then the new characters, as KEYEVENTF_UNICODE
- * input from horizon_input_text), so the game's own text field fills as one types. Its OK button also
- * sends Enter and hides it; its cancel button only hides it (what was typed stays). While it is up the game
- * reads a neutral pad. If the inline applet does not start, the full-screen keyboard (swkbdShow) runs on a
- * thread of its own instead: it covers the game until OK or cancel, then its text and Enter are typed. */
+/* Console keyboard over the game, toggled with Minus + L3. Text goes to the game as typed characters.
+ * OK also sends Enter, cancel only hides it. The game reads a neutral pad meanwhile.
+ * If the inline applet doesn't start, the full-screen one runs on its own thread. */
 #define KBD_COMBO (HidNpadButton_Minus | HidNpadButton_StickL)
 enum { KBD_NONE, KBD_INLINE, KBD_FULL, KBD_FAILED };
-static int kbd_mode;              /* lock held */
-static int kbd_visible;           /* the inline keyboard is up, or is being brought up */
+static int kbd_mode;              /* needs lock */
+static int kbd_visible;           /* up, or being brought up */
 static int kbd_appear_pending;    /* show it once the applet reports Initialized */
-/* kbd_mask (declared above): combo buttons hidden from the game until released */
+/* kbd_mask: combo buttons hidden from the game until released */
 static SwkbdInline kbd;
-static uint16_t kbd_sent[256];    /* UTF-16 text already typed into the game */
+static uint16_t kbd_sent[256];    /* UTF-16 already typed into the game */
 static int kbd_sent_len;
-static struct { unsigned short vk, ch; } kbd_queue[512];  /* vk != 0: that key; else the character ch */
+static struct { unsigned short vk, ch; } kbd_queue[512];  /* vk != 0: that key, else the character ch */
 static int kbd_queue_len;
-static u64 kbd_shown_tick;        /* when the combo asked for the inline keyboard */
+static u64 kbd_shown_tick;
 static Thread kbd_full_thread;
 
-/* after the full-screen keyboard: the pad stays neutral for the game until every button is released
- * (boot 1219r: A or B, the buttons that close it, also take DS3's name box out of edit) */
+/* pad stays neutral until every button is released: the A or B that closes the keyboard
+ * would also close the game's text box */
 static volatile int kbd_pad_hold;
 
 static void kbd_push( unsigned short vk, unsigned short ch )
@@ -985,7 +952,7 @@ static void kbd_push( unsigned short vk, unsigned short ch )
     }
 }
 
-/* UTF-8 to UTF-16, at most max units */
+/* max in UTF-16 units */
 static int kbd_utf16( const char *s, uint16_t *out, int max )
 {
     const unsigned char *p = (const unsigned char *)s;
@@ -1007,7 +974,7 @@ static int kbd_utf16( const char *s, uint16_t *out, int max )
     return n;
 }
 
-/* lock held: type the difference between what the game has and str */
+/* needs lock. Types the difference between what the game has and str */
 static void kbd_sync( const char *str )
 {
     uint16_t now[256];
@@ -1020,7 +987,7 @@ static void kbd_sync( const char *str )
     kbd_sent_len = len;
 }
 
-/* the inline applet's replies, from swkbdInlineUpdate (lock held) */
+/* called from swkbdInlineUpdate, lock held */
 static void kbd_changed( const char *str, SwkbdChangedStringArg *arg )
 {
     (void)arg;
@@ -1072,13 +1039,13 @@ static void kbd_full_main( void *arg )
     kbd_full_busy = 0;
 }
 
-/* lock held: start the full-screen keyboard on its own thread (it blocks until OK or cancel) */
+/* needs lock. Own thread, it blocks until OK or cancel */
 static void kbd_full_start( void )
 {
     static int created;
 
     if (kbd_full_busy) return;
-    if (created)  /* the last run's thread has ended (kbd_full_busy is 0) */
+    if (created)  /* the last run's thread has ended */
     {
         threadWaitForExit( &kbd_full_thread );
         threadClose( &kbd_full_thread );
@@ -1101,15 +1068,13 @@ static void kbd_full_start( void )
     created = 1;
 }
 
-/* lock held: the combo was pressed */
+/* needs lock */
 static void kbd_toggle( void )
 {
     Result rc;
 
-    /* boot 1219l: the inline keyboard reached Shown and its sound played, but nothing was on screen:
-     * swkbdInlineLaunch starts it in SwkbdInlineMode_UserDisplay, where the process must fetch its image
-     * (swkbdInlineGetImage) and draw it, which nothing here does. The full-screen keyboard is drawn by the
-     * system: the default. HZ_KBD_INLINE=1 still tries the inline one. */
+    /* The inline keyboard needs the process to fetch and draw its image, which nothing here does.
+     * So full-screen is the default, HZ_KBD_INLINE=1 still tries the inline one. */
     if (kbd_mode == KBD_NONE && !(getenv( "HZ_KBD_INLINE" ) && *getenv( "HZ_KBD_INLINE" ) == '1'))
     {
         fprintf( stderr, "horizon keyboard: the full-screen keyboard\n" );
@@ -1125,7 +1090,7 @@ static void kbd_toggle( void )
             if (R_FAILED( rc )) swkbdInlineClose( &kbd );
             else
             {
-                /* libnx: these are set after swkbdInlineLaunch */
+                /* libnx: must be set after swkbdInlineLaunch */
                 swkbdInlineSetChangedStringCallback( &kbd, kbd_changed );
                 swkbdInlineSetDecidedEnterCallback( &kbd, kbd_entered );
                 swkbdInlineSetDecidedCancelCallback( &kbd, kbd_cancelled );
@@ -1154,7 +1119,7 @@ static void kbd_toggle( void )
     }
 }
 
-/* lock held, every input poll: the combo, and the inline applet's replies */
+/* needs lock, every input poll */
 static void kbd_poll( u64 held )
 {
     static int combo_was_down;
@@ -1193,14 +1158,13 @@ static void kbd_poll( u64 held )
             SwkbdAppearArg arg;
             swkbdInlineMakeAppearArg( &arg, SwkbdType_Normal );
             swkbdInlineAppearArgSetStringLenMax( &arg, 255 );
-            kbd_sent_len = 0;  /* a new text: what the game had before is the game's */
+            kbd_sent_len = 0;  /* new text: what the game had before is the game's */
             swkbdInlineSetInputText( &kbd, "" );
             swkbdInlineAppear( &kbd, &arg );
             kbd_appear_pending = 0;
             fprintf( stderr, "horizon keyboard: appear sent\n" );
         }
-        /* boot 1219k: launched (rc 0) and the combo read, but nothing on screen. Not Shown within 2 s of the
-         * combo: give up on the inline applet and bring up the full-screen keyboard */
+        /* not Shown within 2 s: give up on the inline applet, use the full-screen one */
         if (kbd_visible && st != SwkbdState_Shown && armTicksToNs( armGetSystemTick() - kbd_shown_tick ) > 2000000000ULL)
         {
             fprintf( stderr, "horizon keyboard: inline not shown after 2 s (state %d): the full-screen one from now on\n", (int)st );
@@ -1212,19 +1176,14 @@ static void kbd_poll( u64 held )
     }
 }
 
-/* the game sees no buttons while the keyboard is up, nor the combo until it is released */
+/* hide the pad while the keyboard is up, and the combo until released */
 static int kbd_hides_pad( void )
 {
     return kbd_visible || kbd_full_busy || kbd_pad_hold;
 }
 
-/* the typed text, one key event per call and spaced in time: vks[0] != 0 is that key, else chars[0] is a
- * character; *up says press (0) or release (1). Boot 1219r: all 6 characters and Enter went down and up
- * in one instant and none reached DS3's name box; a game that reads the keyboard's state once a frame
- * (DirectInput GetDeviceState) never sees such a key down, so each one is held 50 ms (over one frame
- * at 20 fps; boot 1219s: 70 ms worked) with a gap before the next. Logs nier3: 50 ms was too short for
- * NieR: DirectInput took in the down and the up together (its thread handles WM_INPUT late), and the game
- * read no state in between; held 100 ms, 60 ms apart. */
+/* One key event per call: vks[0] != 0 is a key, else chars[0] is a character. *up: 0 press, 1 release.
+ * Spaced in time, games that poll the keyboard once a frame miss short presses. 50 ms was too short for NieR. */
 int horizon_input_text( unsigned short *vks, unsigned short *chars, int *up )
 {
     static int key_down;
@@ -1256,9 +1215,8 @@ int horizon_input_text( unsigned short *vks, unsigned short *chars, int *up )
     return n;
 }
 
-/* ---- the pad as a keyboard (while no game reads the controller itself): Windows virtual-key codes.
- * A Enter, B Esc, X Space, Y Backspace, D-pad arrows, L Shift, R Ctrl, ZL Alt, + Tab, - F1.
- * (L3 is the left mouse button, ZR the right one, the right stick the wheel: horizon_input_poll.) */
+/* The pad as a keyboard, while no game reads the controller itself.
+ * L3, ZR and the right stick are the mouse: horizon_input_poll. */
 static const struct { u64 button; unsigned short vk; int repeat; } key_map[] =
 {
     { HidNpadButton_A, 0x0d, 0 },       /* VK_RETURN */
@@ -1276,8 +1234,7 @@ static const struct { u64 button; unsigned short vk; int repeat; } key_map[] =
     { HidNpadButton_Minus, 0x70, 0 },   /* VK_F1 */
 };
 
-/* key changes since the last call (after horizon_input_poll): vks[i] with downs[i] 1 = press, 0 = release;
- * no key repeats (a held button is one press). *wheel: notches (+ up). */
+/* call after horizon_input_poll. downs: 1 press, 0 release, no repeats. *wheel in notches, + up */
 int horizon_input_keys( unsigned short *vks, int *downs, int max, int *wheel )
 {
     static u64 last_held, repeat_tick;
@@ -1312,10 +1269,8 @@ int horizon_input_keys( unsigned short *vks, int *downs, int max, int *wheel )
     return n;
 }
 
-/* ---- XInput: the unix side of xinput1_*.dll (wine/patches/0039), player 1 = the console pad. The first
- * poll claims the pad: from then on it is neither mouse nor keyboard. Buttons by position, as SDL3 and
- * Steam Input do by default: B (bottom) is Xbox A, A (right) B, Y (left) X, X (top) Y. ZL/ZR are digital:
- * the triggers are 0 or 255. No rumble (XInputSetState is a no-op on the PE side). */
+/* Player 1 is the console pad, the first poll claims it. Buttons by position like SDL3 and Steam Input.
+ * ZL/ZR are digital, so triggers are 0 or 255. No rumble. */
 typedef struct { uint32_t packet; uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } xinput_state;  /* = XINPUT_STATE */
 _Static_assert( sizeof(xinput_state) == 16, "XINPUT_STATE layout" );
 
@@ -1342,7 +1297,7 @@ static int16_t xinput_axis( s32 v )
     return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
 }
 
-/* unix call 0: args = XINPUT_STATE * (the PE side's own local) */
+/* unix call 0, args = XINPUT_STATE * */
 static int32_t xinput_get_state( void *args )
 {
     static xinput_state last;
@@ -1361,11 +1316,11 @@ static int32_t xinput_get_state( void *args )
         pthread_mutex_unlock( &lock );
         return (int32_t)0xc000009d;  /* STATUS_DEVICE_NOT_CONNECTED */
     }
-    kbd_poll( padGetButtons( &pad ) );  /* the combo seen here too: the game must not get it either */
+    kbd_poll( padGetButtons( &pad ) );  /* check the combo here too, the game must not get it */
     held = padGetButtons( &pad ) & ~kbd_mask;
     ls = padGetStickPos( &pad, 0 );
     rs = padGetStickPos( &pad, 1 );
-    if (kbd_hides_pad())  /* the console keyboard has the pad: a neutral one for the game */
+    if (kbd_hides_pad())  /* the keyboard has the pad: neutral one for the game */
     {
         held = 0;
         memset( &ls, 0, sizeof(ls) );
@@ -1377,14 +1332,13 @@ static int32_t xinput_get_state( void *args )
     cur.lt = (held & HidNpadButton_ZL) ? 255 : 0;
     cur.rt = (held & HidNpadButton_ZR) ? 255 : 0;
     cur.lx = xinput_axis( ls.x );
-    cur.ly = xinput_axis( ls.y );  /* both up = positive */
+    cur.ly = xinput_axis( ls.y );  /* up is positive */
     cur.rx = xinput_axis( rs.x );
     cur.ry = xinput_axis( rs.y );
     cur.packet = last.packet;
     if (memcmp( &cur, &last, sizeof(cur) )) cur.packet++;
     last = cur;
-    /* every 5 s while a game polls: how often, and what it got (Neptunia, logs nep4: polled once at least,
-     * yet the pad did nothing in game) */
+    /* log every 5 s how often the game polls and what it got */
     {
         static u64 window_start;
         static unsigned int polls;
@@ -1407,7 +1361,7 @@ static int32_t xinput_get_state( void *args )
     return 0;
 }
 
-/* the same for the console pad's HID device (ntdll unix/hidpad.c, patch 0043): an XINPUT_STATE, 0 when connected */
+/* for ntdll's hidpad.c: fills an XINPUT_STATE, 0 when connected */
 int horizon_pad_xinput( void *state )
 {
     return xinput_get_state( state );
@@ -1421,7 +1375,7 @@ static const hz_dl_sym xinput_syms[] =
     { NULL, NULL }
 };
 
-/* found by basename when ntdll loads each builtin xinput (xinput9_1_0 forwards to xinput1_4) */
+/* ntdll finds it by basename. xinput9_1_0 forwards to xinput1_4 */
 static void __attribute__((constructor)) register_xinput( void )
 {
     static const char *const names[] = { "xinput1_1.so", "xinput1_2.so", "xinput1_3.so", "xinput1_4.so", "xinputuap.so" };

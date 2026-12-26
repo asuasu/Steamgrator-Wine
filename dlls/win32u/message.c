@@ -481,8 +481,7 @@ static LRESULT dispatch_win_proc_params( struct win_proc_params *params, size_t 
     thread_info->recursion_count--;
 
 #ifdef __horizon__
-    /* steamgrator-switch2: NieR's DirectInput window ("DIEmWin") was sometimes aborted by WM_NCCREATE
-     * with no message reaching its procedure (logs_nier6, also nier1/nier4): say where it stops */
+    /* log where window creation gets aborted */
     if (status) ERR( "horizon: winproc for %p msg %#x: callback failed %#x\n", params->hwnd, params->msg, (unsigned)status );
     else if (params->msg == WM_NCCREATE && ret_len < sizeof(result))
         ERR( "horizon: winproc for %p WM_NCCREATE: callback gave %u bytes\n", params->hwnd, (unsigned)ret_len );
@@ -3405,7 +3404,7 @@ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT change
     BOOL drained = FALSE;
 
 #ifdef __horizon__
-    /* no driver fd for the server to watch (touch/pad are polled): always ask the driver */
+    /* no driver fd to watch (touch and pad are polled), always ask the driver */
     drained = user_driver->pProcessEvents( events_mask );
 #else
     if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
@@ -3494,7 +3493,7 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
 
 #ifdef __horizon__
-    /* input is polled, nothing signals the queue for it: wait in 16 ms slices and poll the driver */
+    /* input is polled and nothing signals the queue: wait in 16 ms slices */
     for (;;)
     {
         LARGE_INTEGER slice;

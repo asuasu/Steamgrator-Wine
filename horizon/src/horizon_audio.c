@@ -1,13 +1,6 @@
-/* horizon_audio.c: /dev/dsp and /dev/mixer for Wine's wineoss.drv (oss.c), on the console's audio out.
- *
- * mmdevapi loads wineoss.drv, whose unix side (oss.c, built against horizon/include/sys/soundcard.h)
- * talks OSS 4 to these fds. Each /dev/dsp open is a stream: what it writes is converted to the console's
- * format (48 kHz, stereo, 16-bit) into its own FIFO, and one thread mixes the FIFOs into audout buffers
- * of 10 ms. If audout can't be opened the thread still consumes the FIFOs at 48 kHz (silence), so a
- * game that needs a playback device keeps running.
- *
- * Also the MIDI entries of oss.c's tables (ossmidi.c isn't built: no OSS sequencer): no MIDI devices.
- * Compiled WITHOUT the Wine headers (libnx and Wine both define names like Handle/Mutex). */
+/* /dev/dsp and /dev/mixer for wineoss.drv. Without audout the streams are still consumed (silence),
+ * so a game that needs a playback device keeps running. No MIDI devices.
+ * No Wine headers here: libnx also defines Handle and Mutex. */
 #define HZ_OSS_IMPLEMENTATION
 #include <errno.h>
 #include <malloc.h>
@@ -37,17 +30,17 @@ struct dsp
 {
     int used;
     int fmt, rate, channels, frame_bytes;
-    uint32_t step, phase;                 /* source frames per output frame, 16.16 */
+    uint32_t step, phase;
     int16_t prev[2], cur[2];
     int16_t fifo[FIFO_FRAMES * 2];
-    unsigned int head, count;             /* output frames */
+    unsigned int head, count;
 };
 
 static struct dsp dsps[MAX_STREAMS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int mixer_volume = 100 | (100 << 8);
 static int thread_started, audout_ok;
-static volatile int stop_mixer;  /* horizon_audio_shutdown: the mixer leaves its loop */
+static volatile int stop_mixer;
 static Thread mix_thread;
 static unsigned long chunks, underruns;
 
@@ -97,7 +90,6 @@ static int16_t sample( const unsigned char *p, int fmt )
     }
 }
 
-/* output frames a stream's FIFO holds, in its own frames */
 static unsigned int queued_source_frames( const struct dsp *d )
 {
     return (unsigned int)(((uint64_t)d->count * d->rate + OUT_RATE - 1) / OUT_RATE);
@@ -108,14 +100,14 @@ static unsigned int capacity_source_frames( const struct dsp *d )
     return (unsigned int)d->rate * DEVICE_MS / 1000;
 }
 
-extern int horizon_remote_lost(void);  /* horizon_remote.c */
+extern int horizon_remote_lost(void);
 
 static void mix_chunk( int16_t *out )
 {
     int32_t acc[CHUNK_FRAMES * 2];
     int i, j, active = 0;
 
-    if (horizon_remote_lost())  /* the game is paused: silence, and its streams stay where they are */
+    if (horizon_remote_lost())  /* paused: play silence and leave the streams where they are */
     {
         memset( out, 0, CHUNK_FRAMES * 4 );
         return;
@@ -160,7 +152,6 @@ static void mix_main( void *arg )
     Result rc;
     int i;
 
-    /* libnx opens the default audio out (aud:u's manager on Switch 2) in audoutInitialize */
     rc = audoutInitialize();
     if (R_SUCCEEDED(rc))
     {
@@ -215,10 +206,8 @@ static void mix_main( void *arg )
     }
 }
 
-/* Process exit (nro_main.c release_process_memory). The mixer is a plain libnx thread, outside hzposix's
- * list: nothing paused or ended it, and it kept running the NRO's code after hbloader handed that memory
- * to hbmenu, whose screen then stayed black (boots 115-120; hello32, which plays no sound, came back
- * fine in boot 121). Stop it, then the audio out. */
+/* The mixer is a plain libnx thread that nothing else stops.
+ * Left running, it would execute NRO code after hbloader hands that memory to hbmenu. */
 void horizon_audio_shutdown(void)
 {
     Result rc = 0;
@@ -248,7 +237,6 @@ static void start_mixer(void)
     fprintf( stderr, "horizon audio: mixer thread rc=0x%x\n", rc );
 }
 
-/* The achievement notification's sound (horizon_chime.h). Before Wine starts: */
 void horizon_audio_load_chime(void)
 {
     static const char path[] = "sdmc:/steamgrator/overlay/achievement.wav";
@@ -258,7 +246,7 @@ void horizon_audio_load_chime(void)
     else fprintf( stderr, "horizon audio: achievement sound: %u ms, %u ch\n", chime_frames / 48, chime_channels );
 }
 
-/* horizon_open, on every file: DXVK opens the sound's file when it shows a notification */
+/* DXVK opens the sound's file when it shows a notification */
 void horizon_audio_file_opened( const char *path )
 {
     int start;
@@ -508,7 +496,7 @@ int hz_oss_ioctl( int fd, unsigned long request, ... )
     return -1;
 }
 
-/* ---- MIDI: none (the entries oss.c's tables expect from ossmidi.c) ---- */
+/* no MIDI, but oss.c's tables expect these entries */
 #define MODM_GETNUMDEVS 1
 #define MIDM_GETNUMDEVS 53
 #define DRVM_INIT       100
@@ -529,7 +517,7 @@ int oss_midi_release( void *args ) { return 0; }
 int oss_midi_out_message( void *args )
 {
     struct midi_message_params *p = args;
-    if (p->notify) *p->notify = 0;  /* send_notify */
+    if (p->notify) *p->notify = 0;
     *p->err = midi_result( p->msg );
     return 0;
 }

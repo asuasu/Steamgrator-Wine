@@ -1,22 +1,6 @@
-/*
- * The console pad as a HID device: a wired Xbox 360 pad, as Windows' xusb22 shows it to HID
- * (\\?\HID#VID_045E&PID_028E&IG_00#...). Horizon (Switch 2) has no HID stack (no winebus, hidclass or
- * winedevice: one process), so the pad only existed through XInput (patch 0039). Games that find their pad by
- * enumerating HID devices saw none: Unity's legacy input (UnityPlayer.dll: SetupDi / GetRawInputDeviceList,
- * then for a path with "IG_" XInput by slot) and so InControl, e.g. The Stanley Parable: Ultra Deluxe.
- *
- * Patch 0043 (Steamgrator). The device is the registry entries hidpad_registry() describes
- * (nro_main.c writes them) plus this file: NtCreateFile of the device path gives a handle (an empty mailslot),
- * NtReadFile gives an input report each time the pad changes, as xusb22 does (patch 0048: Unity 2018's legacy
- * input refreshes its joystick buttons, through XInput, only when a report arrives: AKIBA'S TRIP took the arrows
- * but no button) and NtDeviceIoControlFile answers the HID ioctls hidclass.sys would: collection
- * information and descriptor (the preparsed data Wine's own hidparse.sys builds: wine/tools/hidpad_preparsed.c),
- * strings, input report. win32u (raw input), setupapi, hid.dll and dinput read it unchanged.
- *
- * Only when WINE_HORIZON_HID_PAD=1 (nro_main.c: the game's input.hid_pad, by default on for Unity games):
- * SDL's RAWINPUT joystick driver takes an "IG_" device from WM_INPUT reports, which this device does not send,
- * and would then drop the XInput pad those games use now. Off, the path is not found, as before.
- */
+/* The console pad as a wired Xbox 360 HID device. Horizon has no HID stack, and Unity's legacy input
+ * only finds pads by enumerating HID. nro_main.c writes the registry entries.
+ * Only with WINE_HORIZON_HID_PAD=1: SDL would take this device and drop the XInput pad. */
 
 #if 0
 #pragma makedep unix
@@ -45,10 +29,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
 #include "hidpad_data.h"
 
-/* horizon_video.c: the pad as an XINPUT_STATE (16 bytes), 0 when connected */
+/* horizon_video.c: fills an XINPUT_STATE, 0 when connected */
 extern int horizon_pad_xinput( void *state ) __attribute__((weak));
 
-/* the device path, as win32u and setupapi open it (after \??\), up to the interface GUID */
+/* up to the interface GUID */
 static const WCHAR hidpad_prefixW[] = u"\\??\\HID#VID_045E&PID_028E&IG_00#";
 static const WCHAR hidpad_productW[] = u"Controller (XBOX 360 For Windows)";
 static const WCHAR hidpad_manufacturerW[] = u"Microsoft";
@@ -57,7 +41,7 @@ static const WCHAR hidpad_manufacturerW[] = u"Microsoft";
 static pthread_mutex_t hidpad_mutex = PTHREAD_MUTEX_INITIALIZER;
 static HANDLE hidpad_handles[HIDPAD_MAX_HANDLES];
 
-/* reads waiting for the pad to change, oldest first for each handle */
+/* oldest first for each handle */
 #define HIDPAD_REPORT_SIZE 13
 #define HIDPAD_MAX_READS 4
 struct hidpad_read
@@ -71,7 +55,7 @@ struct hidpad_read
 static struct hidpad_file
 {
     BOOL               sync;                       /* opened without FILE_FLAG_OVERLAPPED */
-    BYTE               last[HIDPAD_REPORT_SIZE];   /* the report this handle got last */
+    BYTE               last[HIDPAD_REPORT_SIZE];   /* last report this handle got */
     unsigned int       count;
     struct hidpad_read reads[HIDPAD_MAX_READS];
 } hidpad_files[HIDPAD_MAX_HANDLES];                /* same index as hidpad_handles */
@@ -112,7 +96,7 @@ static BOOL is_hidpad_handle( HANDLE handle )
     return ret;
 }
 
-/* NtCreateFile: STATUS_NOT_FOUND when the name is not the pad's (the caller goes on) */
+/* STATUS_NOT_FOUND when the name isn't the pad's */
 NTSTATUS hidpad_create_file( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io,
                              ULONG options )
 {
@@ -126,8 +110,7 @@ NTSTATUS hidpad_create_file( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUT
     if (!is_hidpad_name( attr )) return STATUS_NOT_FOUND;
     if (!hidpad_on()) return STATUS_OBJECT_NAME_NOT_FOUND;
 
-    /* a mailslot of its own: a handle a read can wait on (as on a pad that sends nothing; no timeout: forever),
-     * closed as usual */
+    /* an empty mailslot gives a real handle that reads can wait on */
     snprintf( nameA, sizeof(nameA), "\\??\\MAILSLOT\\horizon_hidpad_%u",
               (unsigned int)InterlockedIncrement( &hidpad_serial ) );
     ascii_to_unicode( nameW, nameA, strlen( nameA ) + 1 );
@@ -165,8 +148,7 @@ NTSTATUS hidpad_create_file( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUT
     return STATUS_SUCCESS;
 }
 
-/* whether a game's memory can still be written: a thread that ended with a read waiting took its stack with
- * it, and a fault can't be caught here */
+/* a thread that ended with a read waiting took its stack with it, and a fault can't be caught here */
 static BOOL hidpad_writable( void *ptr, SIZE_T size )
 {
     MEMORY_BASIC_INFORMATION info;
@@ -177,7 +159,7 @@ static BOOL hidpad_writable( void *ptr, SIZE_T size )
     return virtual_check_buffer_for_write( ptr, size );
 }
 
-/* finish a read taken out of its file (no lock held: the event and the completion can be server calls) */
+/* call without the lock, the event and completion can be server calls */
 static void hidpad_complete( const struct hidpad_read *read, NTSTATUS status, const BYTE *report )
 {
     ULONG size = status ? 0 : HIDPAD_REPORT_SIZE;
@@ -194,7 +176,7 @@ static void hidpad_complete( const struct hidpad_read *read, NTSTATUS status, co
     if (read->cvalue) hidpad_add_completion( read->handle, read->cvalue, status, size, TRUE );
 }
 
-/* take out the reads of a file: all of them or the one with this iosb. Called with the lock. */
+/* all reads, or the one with this iosb. needs the lock */
 static unsigned int hidpad_take_reads( struct hidpad_file *file, client_ptr_t iosb, struct hidpad_read *reads )
 {
     unsigned int i, kept = 0, taken = 0;
@@ -209,7 +191,7 @@ static unsigned int hidpad_take_reads( struct hidpad_file *file, client_ptr_t io
     return taken;
 }
 
-/* NtClose, before the handle goes: forget it, and end its reads as closing the device does */
+/* call before the handle goes, ends its reads like the device would */
 void hidpad_close( HANDLE handle )
 {
     struct hidpad_read reads[HIDPAD_MAX_READS];
@@ -228,7 +210,7 @@ void hidpad_close( HANDLE handle )
     for (i = 0; i < count; i++) hidpad_complete( &reads[i], STATUS_CANCELLED, NULL );
 }
 
-/* NtCancelIoFile(Ex): io NULL = every read of the handle. STATUS_NOT_FOUND: none (the caller goes on) */
+/* io NULL = every read of the handle. STATUS_NOT_FOUND if there are none */
 NTSTATUS hidpad_cancel( HANDLE handle, IO_STATUS_BLOCK *io )
 {
     struct hidpad_read reads[HIDPAD_MAX_READS];
@@ -247,8 +229,8 @@ NTSTATUS hidpad_cancel( HANDLE handle, IO_STATUS_BLOCK *io )
     return count ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
-/* NtReadFile: STATUS_NOT_FOUND when the handle is not the pad's. The pad changed since the handle's last report:
- * the new one at once. Else an overlapped read waits for hidpad_pump and another one waits here. */
+/* STATUS_NOT_FOUND when the handle isn't the pad's.
+ * Overlapped reads wait for hidpad_pump, others wait here. */
 NTSTATUS hidpad_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, ULONG_PTR cvalue, IO_STATUS_BLOCK *io,
                       void *buffer, ULONG length )
 {
@@ -261,7 +243,7 @@ NTSTATUS hidpad_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, ULONG_PT
     if (apc) return STATUS_NOT_FOUND;  /* ReadFileEx: not done, it waits on the mailslot */
     if (length < HIDPAD_REPORT_SIZE) return STATUS_INVALID_BUFFER_SIZE;  /* as hidclass.sys */
     if (!virtual_check_buffer_for_write( buffer, HIDPAD_REPORT_SIZE )) return STATUS_ACCESS_VIOLATION;
-    event = (HANDLE)((ULONG_PTR)event & ~(ULONG_PTR)3);  /* the low bit: no completion wanted (cvalue is 0) */
+    event = (HANDLE)((ULONG_PTR)event & ~(ULONG_PTR)3);  /* low bit: no completion wanted (cvalue is 0) */
     if (event) NtResetEvent( event, NULL );
 
     for (;;)
@@ -307,8 +289,7 @@ NTSTATUS hidpad_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, ULONG_PT
     return STATUS_SUCCESS;
 }
 
-/* give the waiting reads the new report when the pad changed. From the driver's ProcessEvents
- * (horizon_drv.c): each time a program looks at its messages, at most once every 2 ms. */
+/* called from the driver's ProcessEvents, at most once every 2 ms */
 void hidpad_pump(void)
 {
     static LONG64 last_time;
@@ -344,8 +325,8 @@ void hidpad_pump(void)
     }
 }
 
-/* the input report of hidpad_descriptor: report ID 0, X Y Rx Ry Z (16 bits, 0..65535, Y down), 10 buttons,
- * a hat (1 = up, clockwise; 0 = none), 2 bits padding */
+/* Layout of hidpad_descriptor: report ID 0, X Y Rx Ry Z (16 bits, Y down), 10 buttons,
+ * hat (1 = up, clockwise, 0 = none), 2 bits padding */
 static void hidpad_report( BYTE report[HIDPAD_REPORT_SIZE] )
 {
     struct { UINT32 packet; UINT16 buttons; BYTE lt, rt; INT16 lx, ly, rx, ry; } xs;
@@ -381,7 +362,7 @@ static NTSTATUS copy_out( IO_STATUS_BLOCK *io, void *out, ULONG out_size, const 
     return STATUS_SUCCESS;
 }
 
-/* NtDeviceIoControlFile: STATUS_NOT_FOUND when the handle is not the pad's */
+/* STATUS_NOT_FOUND when the handle isn't the pad's */
 NTSTATUS hidpad_ioctl( HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io, ULONG code, void *in, ULONG in_size,
                        void *out, ULONG out_size )
 {
@@ -393,7 +374,7 @@ NTSTATUS hidpad_ioctl( HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io, ULONG c
     {
     case IOCTL_HID_GET_WINE_RAWINPUT_HANDLE:
     {
-        UINT32 rawinput = 0x5a0d;  /* win32u's handle for the device: any one, not 1 or 2 (mouse, keyboard) */
+        UINT32 rawinput = 0x5a0d;  /* any value but 1 or 2 (mouse, keyboard) */
         status = copy_out( io, out, out_size, &rawinput, sizeof(rawinput) );
         break;
     }

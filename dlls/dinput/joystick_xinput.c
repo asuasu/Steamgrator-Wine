@@ -1,16 +1,6 @@
-/*
- * DirectInput joystick over XInput (Horizon: the console pad)
- *
- * Horizon has no HID stack, so joystick_hid.c finds no device and a game that reads its pad
- * through DirectInput8 sees none (Neptunia Re;Birth1, logs nep6: EnumDevices type 0 found only the
- * mouse and the keyboard). On Windows an XInput pad is a DirectInput device too; this shows the
- * pad XInput already serves (xinput unix call 0) the way Windows' driver does,
- * "Controller (XBOX 360 For Windows)": X/Y left stick, Z both triggers, Rx/Ry right stick,
- * one POV (d-pad), 10 buttons A B X Y LB RB Back Start LS RS.
- *
- * Enumerating does not touch XInput: the first XInput read makes the console pad the game's
- * controller (horizon_video.c), so it happens on the first poll of an acquired device only.
- */
+/* DirectInput joystick over XInput. Horizon has no HID stack, so joystick_hid.c finds nothing.
+ * Same layout as Windows' "Controller (XBOX 360 For Windows)".
+ * The first XInput read claims the console pad, so only do it when an acquired device is polled. */
 
 #include <stdarg.h>
 #include <string.h>
@@ -30,7 +20,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dinput);
 
-/* {5e0b2c1a-7d3f-4b8e-9c4a-1f6d2e8a3b70} */
 static const GUID xpad_instance_guid = {0x5e0b2c1a, 0x7d3f, 0x4b8e, {0x9c, 0x4a, 0x1f, 0x6d, 0x2e, 0x8a, 0x3b, 0x70}};
 #define XPAD_VIDPID MAKELONG( 0x045e, 0x028e )
 
@@ -188,7 +177,7 @@ static BOOL init_object_properties( struct dinput_device *device, UINT index, st
     return DIENUM_CONTINUE;
 }
 
-/* logical value to the application's range, with its dead zone and saturation (as joystick_hid.c) */
+/* same as joystick_hid.c */
 static LONG scale_axis( LONG value, const struct object_properties *p )
 {
     double ctr = (p->logical_min + p->logical_max) / 2.0, half = (p->logical_max - p->logical_min) / 2.0;
@@ -263,7 +252,7 @@ static HRESULT xpad_poll( IDirectInputDevice8W *iface )
     for (i = 0; i < XPAD_OBJECTS; ++i)
     {
         xpad_object( &instance, i );
-        if (i <= XPAD_POV)   /* axes and the POV are LONG, buttons a BYTE */
+        if (i <= XPAD_POV)   /* axes and POV are LONG, buttons BYTE */
         {
             LONG *cur = (LONG *)(impl->base.device_state + instance.dwOfs);
             if (*cur == values[i]) continue;
@@ -374,7 +363,6 @@ HRESULT xpad_create_device( struct dinput *dinput, const GUID *guid, IDirectInpu
     if (FAILED(hr = dinput_device_init_device_format( &impl->base.IDirectInputDevice8W_iface ))) goto failed;
     xpad_enum_objects( &impl->base.IDirectInputDevice8W_iface, &filter, DIDFT_ALL, init_object_properties, NULL );
 
-    /* at rest: axes centred, no POV, no button */
     for (i = 0; i < XPAD_AXES; ++i)
         *(LONG *)(impl->base.device_state + DIJOFS_X + 4 * i) = 32767;
     *(LONG *)(impl->base.device_state + DIJOFS_POV( 0 )) = -1;

@@ -1,10 +1,5 @@
-/* hz_mbedtls_rng.h: the random source of the mbedTLS unix sides (bcrypt, crypt32, secur32) on Horizon.
- *
- * One CTR_DRBG (AES-256) per module, seeded and reseeded from horizon_crypto_random() in
- * horizon/src/horizon_unixlibs_crypto.c (the csrng service: the kernel's CSPRNG). There is no
- * fallback to a weaker source: if csrng cannot be reached, seeding fails and so does the operation
- * that needed randomness (key generation, signing, TLS), with an error status, never a weak key.
- * mbedTLS is built without MBEDTLS_THREADING_C, so the DRBG is behind its own mutex. */
+/* Random source for the mbedTLS unix sides. No weaker fallback: if csrng fails, the operation fails.
+ * mbedTLS is built without MBEDTLS_THREADING_C, so the DRBG has its own mutex. */
 #ifndef HZ_MBEDTLS_RNG_H
 #define HZ_MBEDTLS_RNG_H
 
@@ -12,7 +7,7 @@
 #include <pthread.h>
 #include <mbedtls/ctr_drbg.h>
 
-/* horizon/src/horizon_unixlibs_crypto.c: fills buf from csrng; 0 on success */
+/* fills buf from csrng; 0 on success */
 extern int horizon_crypto_random( void *buf, size_t len );
 
 struct hz_drbg

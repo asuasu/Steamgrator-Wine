@@ -1,5 +1,4 @@
-/* dlopen/dlsym over a static registry: everything is linked into one NRO, so "loading" a .so
- * is finding its symbol table by basename. Nothing is ever unloaded. */
+/* everything is linked into one NRO, so dlopen just finds a static symbol table by basename */
 #include <stdio.h>
 #include <string.h>
 #include "backend.h"
@@ -32,7 +31,7 @@ int hz_dl_register(const char *name, const hz_dl_sym *table)
 
 void *hz_dlopen(const char *path, int flags)
 {
-    (void)flags; /* everything is already bound: LAZY/NOW/GLOBAL/LOCAL make no difference */
+    (void)flags; /* everything is already bound, flags don't matter */
     if (!path) return &global;
     const char *base = path;
     for (const char *p = path; *p; p++)

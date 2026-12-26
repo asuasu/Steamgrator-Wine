@@ -1,7 +1,4 @@
-/* Minimal <arpa/nameser.h> for the Horizon GStreamer build (gst/compat): newlib and libounce have
- * none, and GLib's GIO wants the DNS constants for its resolver. There is no DNS resolver here
- * (res_query fails, gst/compat/resolv.c); GStreamer only reads local files. Values are the RFC/BIND
- * ones. */
+/* newlib and libounce have none and GIO wants the DNS constants. There is no resolver, res_query fails. */
 #ifndef HZ_COMPAT_ARPA_NAMESER_H
 #define HZ_COMPAT_ARPA_NAMESER_H
 

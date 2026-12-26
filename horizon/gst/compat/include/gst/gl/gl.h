@@ -1,6 +1,4 @@
-/* <gst/gl/gl.h> for winegstreamer's unix side on Horizon: GStreamer is built without gst-gl (no
- * desktop GL/EGL display here). gst_gl_display_new() returns NULL, so wg_init_gstreamer leaves
- * gl_display NULL and every parser takes winegstreamer's own non-OpenGL path (use_opengl false). */
+/* GStreamer is built without gst-gl. A NULL display makes winegstreamer take its non-OpenGL path. */
 #ifndef HZ_COMPAT_GST_GL_H
 #define HZ_COMPAT_GST_GL_H
 

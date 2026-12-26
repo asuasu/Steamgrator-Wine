@@ -1,4 +1,4 @@
-# The build runs in a Linux container: no line ending conversion on Windows (Horizon port)
+# built in a Linux container, keep LF on Windows
 * -text
 
 [attr]generated gitlab-generated linguist-generated=true

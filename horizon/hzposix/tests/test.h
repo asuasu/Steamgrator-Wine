@@ -1,4 +1,4 @@
-/* Shared by the host tests: always-on asserts and a small thread helper (Win32 host). */
+/* keep asserts on in release builds */
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>

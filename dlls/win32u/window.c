@@ -473,10 +473,8 @@ WND *get_win_ptr( HWND hwnd )
         if (is_desktop_window( hwnd )) win = WND_DESKTOP;
     }
 #ifdef __horizon__
-    /* No explorer: the server makes the desktop and message windows in this process (get_desktop_window,
-     * force), but no client WND exists for them, so the lookup gave NULL and GetWindowRect/GetClientRect
-     * of the desktop failed (wintest32, boot 60; LeyLine centred its window on garbage). Treat them as
-     * every non-explorer process sees them: WND_DESKTOP, sized from the monitors. */
+    /* No explorer: the server makes the desktop windows in this process but they have no client WND.
+     * Treat them as WND_DESKTOP, like any non-explorer process does. */
     else if (!win && is_desktop_window( hwnd )) win = WND_DESKTOP;
 #endif
     return win;

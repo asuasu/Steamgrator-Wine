@@ -1460,8 +1460,7 @@ static WCHAR *get_initial_directory(void)
 
     pwd = getenv( "PWD" );
 #ifdef __horizon__
-    /* the unix cwd stays in the prefix (server.c, server_connect): nro_main.c puts the game's folder in PWD.
-     * DS3 (boot 1217l) opened Data1.bhd relative to the prefix and panicked: "EBL mount failed". */
+    /* the unix cwd stays in the prefix, nro_main.c puts the game's folder in PWD */
     if (pwd && *pwd == '/') cwd = NULL;
 #endif
     if (cwd)
@@ -1609,7 +1608,7 @@ static void horizon_set_qword( HANDLE key, const char *name, ULONG64 value )
     NtSetValueKey( key, &str, 0, REG_QWORD, &value, sizeof(value) );
 }
 
-/* create (volatile, as wineboot's HARDWARE keys) or open: root 0 and an absolute path */
+/* volatile, like wineboot's HARDWARE keys. root 0 means an absolute path */
 static NTSTATUS horizon_key( HANDLE *key, HANDLE root, const char *path, BOOL create )
 {
     WCHAR pathW[128];
@@ -1626,15 +1625,12 @@ static NTSTATUS horizon_key( HANDLE *key, HANDLE root, const char *path, BOOL cr
     return status;
 }
 
-/* wineboot's HKLM\Hardware\Description\System\CentralProcessor\<n> "CP xxxx" values
- * (create_id_reg_keys_arm64): FEX's ARM64EC frontend reads the CPU ID registers from there and
- * dies without them. EL0 cannot read the EL1 ID registers on Horizon (an undefined instruction),
- * so these are what every Cortex-A78C has, never more (more would make the JIT emit an undefined
- * instruction): ARMv8.2 CRC32, LSE atomics, RDM, DotProd; DPB, LRCPC; FP16; no AES/SHA (the
- * crypto extension is optional), no SVE, no LSE2. CTR_EL0 is readable and read. */
+/* FEX reads the CPU ID registers from these keys and dies without them. wineboot would write them.
+ * EL0 can't read the registers on Horizon, so use what every Cortex-A78C has.
+ * Never claim more, the JIT would emit undefined instructions. */
 static void horizon_create_cpu_keys(void)
 {
-    /* NtCreateKey makes only the last component (seen: c0000034 on the whole path) */
+    /* NtCreateKey makes only the last component */
     static const char * const parents[] =
     {
         "\\Registry\\Machine\\Hardware",
@@ -1658,12 +1654,12 @@ static void horizon_create_cpu_keys(void)
         if ((status = horizon_key( &key, 0, path, TRUE ))) break;
         horizon_set_qword( key, "CP 4000", 0x410fd4b0 );        /* MIDR_EL1: Cortex-A78C r0p0 */
         horizon_set_qword( key, "CP 4020", 0x111111 );          /* ID_AA64PFR0_EL1 */
-        horizon_set_qword( key, "CP 4030", 0x10100010210000ull ); /* ID_AA64ISAR0_EL1: + TS=1 (FlagM: cfinv, rmif, setf8 ran on the console, constbench) */
-        horizon_set_qword( key, "CP 4031", 0x200001 );          /* ID_AA64ISAR1_EL1: LRCPC=2 (ldapur ran on the console, constbench) */
+        horizon_set_qword( key, "CP 4030", 0x10100010210000ull ); /* ID_AA64ISAR0_EL1, TS=1 (FlagM works on the console) */
+        horizon_set_qword( key, "CP 4031", 0x200001 );          /* ID_AA64ISAR1_EL1, LRCPC=2 (ldapur works on the console) */
         horizon_set_qword( key, "CP 5801", ctr );               /* CTR_EL0 */
         NtClose( key );
     }
-    /* bring-up milestone: open it back the way FEX does (RegOpenKeyExA in its WinAPI shim) */
+    /* open it back the way FEX does */
     if (!(reopen_machine = horizon_key( &hklm, 0, "\\Registry\\Machine", FALSE )))
     {
         if (!(reopen_cpu0 = horizon_key( &key, hklm, "Hardware\\Description\\System\\CentralProcessor\\0", FALSE )))
@@ -1695,9 +1691,8 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     int count = 1;
 
 #ifdef __horizon__
-    /* no second process (NtCreateUserProcess below fails): the prefix is never initialised by
-     * wineboot. nro_main sets WINEBOOTSTRAPMODE, so the loader takes builtins from lib/wine for
-     * system32 files that are not there (is_builtin_path, find_builtin_without_file). */
+    /* No second process, so wineboot never sets up the prefix.
+     * nro_main sets WINEBOOTSTRAPMODE so the loader takes builtins from lib/wine. */
     virtual_init_user_shared_data();
     horizon_create_cpu_keys();
     return;

@@ -69,7 +69,7 @@ struct arm64_thread_data
 {
     BOOL suspend_pending;
 #ifdef __horizon__
-    LONG hz_suspend_rung;   /* NtSuspendThread asked this thread to stop (horizon_ring_suspend) */
+    LONG hz_suspend_rung;   /* NtSuspendThread asked this thread to stop */
 #endif
 };
 
@@ -83,7 +83,7 @@ static inline struct arm64_thread_data *arm64_thread_data(void)
 /***********************************************************************
  * signal context platform-specific definitions
  */
-#if defined(linux) || defined(__horizon__)  /* Horizon: hzposix gives the Linux arm64 frame */
+#if defined(linux) || defined(__horizon__)  /* hzposix gives the Linux arm64 frame */
 
 /* All Registers access - only for local access */
 # define REG_sig(reg_name, context) ((context)->uc_mcontext.reg_name)
@@ -265,7 +265,7 @@ static void syscall_frame_fixup_for_fastpath( struct syscall_frame *frame )
  */
 static BOOL save_fpu( NEON128 vregs[32], ULONG *fpcr, ULONG *fpsr, const ucontext_t *sigcontext )
 {
-#if defined(linux) || defined(__horizon__)  /* Horizon: hzposix gives the Linux arm64 frame */
+#if defined(linux) || defined(__horizon__)  /* hzposix gives the Linux arm64 frame */
     struct fpsimd_context *fp = get_fpsimd_context( sigcontext );
 
     if (!fp) return FALSE;
@@ -291,7 +291,7 @@ static BOOL save_fpu( NEON128 vregs[32], ULONG *fpcr, ULONG *fpsr, const ucontex
  */
 static void restore_fpu( const CONTEXT *context, ucontext_t *sigcontext )
 {
-#if defined(linux) || defined(__horizon__)  /* Horizon: hzposix gives the Linux arm64 frame */
+#if defined(linux) || defined(__horizon__)  /* hzposix gives the Linux arm64 frame */
     struct fpsimd_context *fp = get_fpsimd_context( sigcontext );
 
     if (!fp) return;
@@ -361,13 +361,8 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 
 
 #ifdef __horizon__
-/* steamgrator-switch2: Horizon has no SIGUSR1, so a suspend asked by NtSuspendThread reached only a
- * thread waiting in the server (server/thread.c stop_thread). A thread running x86 code or waiting in
- * ntsync never stopped, its context stayed pending, and the GetThreadContext that follows waited
- * forever: Unity's garbage collector (SuspendThread + GetThreadContext on every thread) froze the
- * game for good (Sexy Saint Emily, logs_new1). The thread now stops itself at the next of: the FEX
- * suspend doorbell (JIT block boundary -> NtContinue, or leaving simulation -> NtYieldExecution) and
- * an ntsync wait, which the server interrupts. horizon/README.md, FEX integration #1. */
+/* No SIGUSR1 on Horizon, so NtSuspendThread only stopped threads waiting in the server and Unity's GC froze.
+ * The thread now stops itself at the FEX suspend doorbell or in an ntsync wait. See horizon/README.md. */
 void horizon_ring_suspend( TEB *teb )
 {
     struct arm64_thread_data *data = (struct arm64_thread_data *)((struct ntdll_thread_data *)&teb->GdiTebBatch)->cpu_data;
@@ -377,7 +372,7 @@ void horizon_ring_suspend( TEB *teb )
     if (cpu_area && cpu_area->SuspendDoorbell) __atomic_store_n( cpu_area->SuspendDoorbell, 1, __ATOMIC_SEQ_CST );
 }
 
-/* ask the server whether a suspend is pending for this thread; on TRUE wait_suspend must follow */
+/* on TRUE, wait_suspend must follow */
 BOOL horizon_suspend_pending( BOOL rung_only )
 {
     struct arm64_thread_data *data = arm64_thread_data();
@@ -387,7 +382,7 @@ BOOL horizon_suspend_pending( BOOL rung_only )
            == STATUS_THREAD_WAS_SUSPENDED;
 }
 
-/* inside a syscall: stop here with the syscall frame's context, as usr1_handler does on Linux */
+/* stop here with the syscall frame's context, as usr1_handler does on Linux */
 void horizon_suspend_in_syscall( BOOL rung_only )
 {
     static LONG logged;
@@ -415,8 +410,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
     NTSTATUS status;
 
 #ifdef __horizon__
-    /* the FEX doorbell trap comes here with the x64 context (HOST_TRAP_SUSPEND_DOORBELL): the
-     * pending suspend that usr1_handler marks on Linux is asked of the server instead */
+    /* FEX's doorbell trap lands here with the x64 context. No usr1_handler to mark the suspend, so ask the server */
     if (!arm64_data->suspend_pending && cpu_area && !cpu_area->InSyscallCallback && !cpu_area->InSimulation &&
         horizon_suspend_pending( TRUE ))
         arm64_data->suspend_pending = TRUE;
@@ -1528,7 +1522,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     PSTATE_sig(sigcontext) = frame->cpsr;
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = frame->x[i];
 
-#if defined(linux) || defined(__horizon__)  /* Horizon: hzposix gives the Linux arm64 frame */
+#if defined(linux) || defined(__horizon__)  /* hzposix gives the Linux arm64 frame */
     {
         struct fpsimd_context *fp = get_fpsimd_context( sigcontext );
         struct sve_context *sve = get_sve_context( sigcontext );
@@ -1639,18 +1633,12 @@ void signal_init_process(void)
 void syscall_dispatcher_return_slowpath(void)
 {
 #ifdef __horizon__
-    /* hzposix's raise() hands the handler no register state, so usr2_handler cannot redirect the
-     * return: do its work on the syscall frame, and the dispatcher reloads restore_flags after this
-     * call. wintest boot 24: NtContinue to x64 code (after a VEH) jumped to the x64 address as
-     * ARM64 code. Emulated target: return to KiUserEmulationDispatcher with the context on the
-     * stack, as usr2_handler does. Shortcut: x16/x17 become pc/sp (the fast path needs that; Linux
-     * restores them exactly), which only matters to native code that resumes with live x16/x17. */
+    /* raise() gives usr2_handler no registers here, so do its work on the syscall frame.
+     * x16/x17 become pc/sp, unlike Linux. Only matters to native code resuming with live x16/x17. */
     struct syscall_frame *frame = get_syscall_frame();
 
-    /* the flag can be stale: NtSetContextThread sets it for an emulated pc, and then e.g.
-     * call_user_exception_dispatcher points the frame at KiUserExceptionDispatcher (EC code).
-     * usr2_handler decides from frame->pc, and so must this (boot 26: the exception dispatcher
-     * got a zeroed record and context). */
+    /* the flag can be stale when the frame was pointed at EC code since, so decide from frame->pc like
+     * usr2_handler */
     frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     if (is_emulated_code( frame->pc ))
     {
@@ -1862,7 +1850,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n\t"
-                   "ldr w16, [sp, #0x10c]\n"   /* Horizon: the slowpath returns (x16 is clobbered) */
+                   "ldr w16, [sp, #0x10c]\n"   /* the slowpath returns (x16 is clobbered) */
                    "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
                    "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
@@ -1870,7 +1858,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "ccmp x13, x14, #0, eq\n\t"     /* frame->x17 == frame->sp? */
                    "beq 1f\n\t"                    /* take slowpath if unequal */
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n\t"
-                   "ldr w16, [sp, #0x10c]\n"   /* Horizon: the slowpath returns (x16 is clobbered) */
+                   "ldr w16, [sp, #0x10c]\n"   /* the slowpath returns (x16 is clobbered) */
                    "1:\tldp x0, x1, [sp, #0x00]\n\t"
                    "ldp x2, x3, [sp, #0x10]\n\t"
                    "ldp x4, x5, [sp, #0x20]\n\t"
@@ -1955,10 +1943,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
  */
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "hint 34\n\t" /* bti c */
-                   /* Horizon port: a DLL whose unix side is not in the NRO (dnsapi, crypt32, ...) keeps a NULL
-                    * handle and some call it anyway (dnsapi's get_serverlist from iphlpapi's GetNetworkParams,
-                    * Neptunia's steamclient). On Linux the read below faults into an exception; here nothing catches
-                    * faults and the process dies. Fail the call as an unloaded library instead. */
+                   /* Horizon: a DLL without its unix side has a NULL handle and some call it anyway.
+                    * The read below would kill the process, so fail the call. */
                    "cbz x0, 9f\n\t"
                    "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
                    "stp x18, x19, [x10, #0x90]\n\t"

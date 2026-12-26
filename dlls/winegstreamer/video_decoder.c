@@ -1687,6 +1687,15 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, U
             IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, FALSE);
     }
 
+    {
+        /* The app's "Compatible video mode" (horizon_accel.c). Unreal's Electra decodes on its own D3D11 device and shares the
+         * texture, which DXVK can't do on Horizon: the video is all green. When the decoder is not D3D11 aware the game
+         * takes the picture from system memory. */
+        const char *sysmem = getenv("WINE_HORIZON_VIDEO_SYSMEM");
+        if (sysmem && !strcmp(sysmem, "1"))
+            IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, FALSE);
+    }
+
     if (FAILED(hr = MFCreateAttributes(&decoder->output_attributes, 0)))
         goto failed;
     if (FAILED(hr = wg_sample_queue_create(&decoder->wg_sample_queue)))

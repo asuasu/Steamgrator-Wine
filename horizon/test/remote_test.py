@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Host test of horizon_remote.c (Linux, gcc):  python3 horizon/test/remote_test.py
-Plays the PC (the protocol of proxy/library.cpp), including going away in the middle of a read."""
+"""Host test of horizon_remote.c (Linux, gcc): python3 horizon/test/remote_test.py
+Plays the PC, including going away in the middle of a read.
+"""
 import os, socket, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -96,7 +97,7 @@ def main():
         run(1)
         run(2)
 
-        def drop(what):   # the program was closed: connections refused, then it is opened again
+        def drop(what):   # program closed: connections refused until it opens again
             nonlocal pc
             if what == "READY":
                 pc.close()
@@ -104,7 +105,7 @@ def main():
                 pc = PC(pc.port)
         run(3, drop)
 
-        def mute(what):   # the Wi-Fi went away: nobody answers, nothing is closed
+        def mute(what):   # Wi-Fi gone: nobody answers, nothing is closed
             pc.mute = what == "READY"
         run(3, mute)
         run(5, lambda w: pc.close())

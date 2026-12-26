@@ -1,4 +1,4 @@
-/* Host check of horizon_chain.c's rules: cc chain_test.c */
+/* Host check: cc chain_test.c */
 #define _GNU_SOURCE
 #define HORIZON_CHAIN_TEST
 #include "../src/horizon_chain.c"

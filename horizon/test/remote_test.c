@@ -1,4 +1,4 @@
-/* Host test of horizon_remote.c: remote_test.py makes the game, plays the PC and runs this. */
+/* run by remote_test.py, which makes the game and plays the PC */
 #define _GNU_SOURCE
 #define HORIZON_REMOTE_TEST
 #include "../src/horizon_remote.c"
@@ -63,7 +63,7 @@ static int s_dirnext( struct _reent *r, DIR_ITER *it, char *name, struct stat *s
     while ((e = readdir( *(DIR **)it->dirStruct )) && e->d_name[0] == '.') ;
     if (!e) { r->_errno = ENOENT; return -1; }
     strcpy( name, e->d_name );
-    memset( st, 0, sizeof(*st) );  /* as libnx's fsdev_dirnext: it never checks for NULL */
+    memset( st, 0, sizeof(*st) );  /* like libnx's fsdev_dirnext, which never checks for NULL */
     return 0;
 }
 static int s_dirclose( struct _reent *r, DIR_ITER *it ) { return closedir( *(DIR **)it->dirStruct ); }
@@ -79,7 +79,6 @@ void horizon_video_notice( const uint32_t *px ) { if (px) notices++; else cleare
 uint32_t *horizon_notice_create( const char *a, const char *b, const char *c ) { return malloc( 4 ); }
 static int draw( const uint32_t *px, int w, int h ) { drawn++; assert( !gpu_users ); return draws_ok; }
 
-/* a file through the device */
 struct h { void *fs; };
 static struct h xopen( const char *p, int fl ) { struct h h = { malloc( 64 ) }; if (cur->open_r( r, h.fs, p, fl, 0666 ) == -1) { free( h.fs ); h.fs = NULL; } return h; }
 static void xclose( struct h h ) { assert( !cur->close_r( r, h.fs ) ); free( h.fs ); }
@@ -179,7 +178,7 @@ static void overlay(void)
     assert( !strcmp( ls( G ), "Data,cfg,empty.txt,game.exe,vazia" ) && !strcmp( ls( G "/vazia" ), "" ) && !strcmp( ls( G "/nada" ), "none" ) );
     assert( !on_host( G "/Data" ) );
 
-    h = xopen( G "/cfg/game.ini", O_RDWR );   /* open for writing, only read: nothing is copied */
+    h = xopen( G "/cfg/game.ini", O_RDWR );   /* opened for writing but only read: nothing is copied */
     assert( cur->read_r( r, h.fs, b, 3 ) == 3 && !on_host( G "/cfg/game.ini" ) );
     assert( cur->write_r( r, h.fs, "XY", 2 ) == 2 && on_host( G "/cfg/game.ini" ) );
     assert( cur->seek_r( r, h.fs, 0, SEEK_CUR ) == 5 );
@@ -254,7 +253,7 @@ int main( int argc, char **argv )
         assert( !strcmp( ls( G "/Data" ), "Ação.txt,a.txt,big.pak,novo.txt,sub" ) );
         puts( "ok  the next run finds it as it was left" );
     }
-    if (step == 3)  /* the PC goes away and comes back (remote_test.py) */
+    if (step == 3)  /* the PC goes away and comes back */
     {
         int64_t t0;
         horizon_remote_set_notice( draw );
@@ -277,7 +276,7 @@ int main( int argc, char **argv )
         assert( reader_ok && waiter_through && gpu_through && cleared == 1 );
         puts( "ok  back: every thread went on, the file read is whole" );
     }
-    if (step == 5)  /* the end while the PC is away */
+    if (step == 5)  /* exit while the PC is away */
     {
         puts( "READY" );
         while (!lost) nap( 10 );

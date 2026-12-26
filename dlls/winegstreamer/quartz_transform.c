@@ -1073,11 +1073,7 @@ HRESULT mpeg_layer3_decoder_create(IUnknown *outer, IUnknown **out)
     return hr;
 }
 
-/* Color Space Converter (quartz's CLSID_Colour): uncompressed video in, RGB out, through GStreamer's
- * videoconvert (wg_transform). Wine has no such quartz filter, and wrapping colorcnv's DMO gives a filter
- * without pins (its IMediaObject is stubbed): LeyLine's Pal.dll inserts this filter between the video
- * decoder and VMR9 for every movie and drops the movie when it finds no pins (steamgrator-switch2,
- * boot 84). */
+/* quartz's CLSID_Colour through videoconvert: wrapping colorcnv's DMO gives a filter without pins. */
 static HRESULT color_converter_sink_query_accept(struct transform *filter, const AM_MEDIA_TYPE *mt)
 {
     struct wg_format format;
