@@ -452,6 +452,21 @@ stage_nro() {
     aarch64-none-elf-objcopy --redefine-sym malloc=hz_jit_malloc --redefine-sym free=hz_jit_free \
         --redefine-sym kaihenJitPublishRanges=kaihenJitPublishRanges_real \
         "$DEVKITPRO/portlibs/switch2/lib/kaihen-jit.o" "$d/kaihen-jit.o" || return 1
+    # libounce's allocator with horizon/libounce-malloc.patch: small blocks failed with hundreds of MB free.
+    # This object defines all of libounce.a's malloc.o, so the linker never takes that one.
+    local ounce=${LIBOUNCE_SRC:-$ROOT/build/src/libounce/nx}
+    if [ ! -f "$ounce/source/switch2/malloc/malloc.c" ]; then
+        echo "nro: no libounce source at $ounce (run fetch.py, or set LIBOUNCE_SRC)"; return 1
+    fi
+    rm -rf "$d/ounce" && mkdir -p "$d/ounce/external" "$d/ounce/source/switch2" &&
+        cp -r "$ounce/include" "$d/ounce/" && cp -r "$ounce/external/mimalloc" "$d/ounce/external/" &&
+        cp -r "$ounce/source/switch2/malloc" "$d/ounce/source/switch2/" &&
+        patch -s -d "$d/ounce" -p1 <"$ROOT/libounce-malloc.patch" &&
+        aarch64-none-elf-gcc -g -O2 -DNDEBUG=1 $cpu -mtp=soft -fPIC -ftls-model=local-exec -ffunction-sections -fdata-sections \
+            -ffile-prefix-map="$d/ounce"=libounce -D__SWITCH__ -D__SWITCH2__ -DLIBNX_NO_DEPRECATION \
+            -I"$d/ounce/include" -I"$d/ounce/external/mimalloc/include" -iquote "$d/ounce/include/switch" \
+            -c "$d/ounce/source/switch2/malloc/malloc.c" -o "$d/ounce_malloc.o" &&
+        aarch64-none-elf-objcopy --wildcard --localize-symbol='mi_*' --localize-symbol='_mi_*' --localize-symbol='__mi_*' "$d/ounce_malloc.o" || return 1
     # report-all: in a PIE an unresolved symbol would silently become a dynamic import.
     # -fPIE picks the pic multilib of newlib/libstdc++, else -z text fails.
     aarch64-none-elf-g++ -specs="$DEVKITPRO/libounce/switch.specs" $cpu -fPIE -g -Wl,--gc-sections \
@@ -459,7 +474,7 @@ stage_nro() {
         "$OUT"/obj/dlls/ntdll/unix/*.o "$d/server.o" "$d/win32u.o" "$d/winevulkan.o" "$d/opengl32.o" "$d/wineoss.o" "$d/winegstreamer.o" "$d/ws2_32_unix.o" "$d/dnsapi_unix.o" "$d/nsiproxy_unix.o" "$d/crypt32_unix.o" "$d/bcrypt_unix.o" "$d/secur32_unix.o" "$OUT"/horizon/*.o "$OUT/fex/FEXUnixLibHorizonJit.o" \
         "$hz" "$ROOT/relocgen/build/switch2/librelocgen.a" -Wl,--start-group $gstlibs "$DEVKITPRO"/portlibs/switch/lib/libfreetype.a "$DEVKITPRO"/portlibs/switch/lib/libharfbuzz.a \
         "$DEVKITPRO"/portlibs/switch/lib/libpng16.a "$DEVKITPRO"/portlibs/switch/lib/libbz2.a "$DEVKITPRO"/portlibs/switch/lib/libz.a         "$DEVKITPRO"/portlibs/switch/lib/libmbedtls.a "$DEVKITPRO"/portlibs/switch/lib/libmbedx509.a "$DEVKITPRO"/portlibs/switch/lib/libmbedcrypto.a -Wl,--end-group \
-        -L"$DEVKITPRO/portlibs/switch2/lib" -L"$DEVKITPRO/libounce/lib" "$d/libouncevk_hz.a" -lstdc++ "$d/kaihen-jit.o" -lounce -lm \
+        -L"$DEVKITPRO/portlibs/switch2/lib" -L"$DEVKITPRO/libounce/lib" "$d/libouncevk_hz.a" -lstdc++ "$d/kaihen-jit.o" "$d/ounce_malloc.o" -lounce -lm \
         >"$LOGS/nro.log" 2>&1 || { grep -E 'undefined reference|multiple definition|error' "$LOGS/nro.log" | sort -u | head -40; return 1; }
     nacptool --create "Wine test" steamgrator 0.0.1 "$d/wine.nacp" >>"$LOGS/nro.log" 2>&1 &&
         elf2nro "$d/wine.elf" "$d/wine.nro" --nacp="$d/wine.nacp" >>"$LOGS/nro.log" 2>&1 ||

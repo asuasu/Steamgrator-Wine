@@ -26,6 +26,7 @@ MESON = "1.6.1"
 SOURCES = [
     ("capstone", "https://github.com/capstone-engine/capstone", "52c66920fc7bfa15fd9626dfd9f646c698aaa99b"),
     ("gstreamer", "https://github.com/GStreamer/gstreamer.git", "fea5694389465beb0db27ded66e40c9be4e705bf"),
+    ("libounce", "https://github.com/ouncebrew/libounce", "27783dd8117436e4fb40c7811058dba04a34d28f"),
 ]
 
 

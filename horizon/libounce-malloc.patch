@@ -1,0 +1,22 @@
+--- a/external/mimalloc/src/bitmap.c
++++ b/external/mimalloc/src/bitmap.c
+@@ -1880,6 +1880,19 @@
+     }
+   }
+   mi_bfield_cycle_iterate_end(X);
++  // Steamgrator: any chunk will do before failing. The bins above keep the unused end of a huge block's
++  // last chunk (up to 31 MiB) from every other size, so small blocks failed with hundreds of MiB free.
++  for (size_t chunk_idx = 0; chunk_idx < mi_bbitmap_chunk_count(bbitmap); chunk_idx++) {
++    mi_bchunk_t* chunk = &bbitmap->chunks[chunk_idx];
++    size_t cidx;
++    bool did_temp_clear_bits = false;
++    if (mi_bchunk_all_are_clear_relaxed(chunk)) continue;
++    if ((*on_find)(chunk, n, &cidx, &did_temp_clear_bits)) {
++      *pidx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
++      return true;
++    }
++    if (did_temp_clear_bits) mi_bbitmap_chunkmap_set(bbitmap, chunk_idx, false);
++  }
+   return false;
+ }
+ 
