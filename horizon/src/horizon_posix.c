@@ -483,98 +483,9 @@ long horizon_sysconf( int name )
 /* build.sh renames the GPU driver's allocation calls to these. Its blocks of 1 MB and up come from
  * the lazy region, since they ran out of or fragmented the malloc heap, which stays as fallback. */
 #include <malloc.h>
-#include <reent.h>
 #include <stdio.h>
 
-#define GPU_LAZY_MIN ((size_t)1 << 20)
-
-static void *gpu_lazy( size_t align, size_t size )
-{
-    static int logged_ok, logged_fail;
-    void *p;
-    if (size < GPU_LAZY_MIN) return NULL;
-    p = hz_lazy_alloc( size, align );
-    if (p && !logged_ok++)
-        fprintf( stderr, "nro: GPU memory from the lazy region (first block %zu KB at %p)\n", size >> 10, p );
-    if (!p && !logged_fail++)
-        fprintf( stderr, "nro: GPU block of %zu KB (align %zu) not in the lazy region, malloc instead\n", size >> 10, align );
-    return p;
-}
-
-void *hz_gpu_memalign( size_t align, size_t size )
-{
-    void *p = gpu_lazy( align, size );
-    return p ? p : memalign( align, size );
-}
-
-void *hz_gpu_aligned_alloc( size_t align, size_t size )
-{
-    void *p = gpu_lazy( align, size );
-    return p ? p : aligned_alloc( align, size );
-}
-
-void *hz_gpu_memalign_r( struct _reent *r, size_t align, size_t size )
-{
-    void *p = gpu_lazy( align, size );
-    return p ? p : _memalign_r( r, align, size );
-}
-
-static void lazy_release_logged( const char *who, void *p )
-{
-    fprintf( stderr, "nro: %s frees lazy block %p (%zu KB)\n", who, p, hz_lazy_block_size( p ) >> 10 );
-    hz_lazy_release( p );
-}
-
-void hz_gpu_free( void *p )
-{
-    if (hz_lazy_owns( p )) lazy_release_logged( "GPU", p );
-    else free( p );
-}
-
-void *hz_gpu_realloc( void *p, size_t n )
-{
-    size_t old;
-    void *q;
-    if (!hz_lazy_owns( p )) return realloc( p, n );
-    old = hz_lazy_block_size( p );
-    if ((q = malloc( n ))) {
-        memcpy( q, p, old < n ? old : n );
-        lazy_release_logged( "GPU realloc", p );
-    }
-    return q;
-}
-
-/* 1 MB and up go to the lazy region too: the driver may take segments this way */
-void *hz_gpu_malloc( size_t size )
-{
-    void *p = gpu_lazy( 0, size );
-    return p ? p : malloc( size );
-}
-
-void *hz_gpu_calloc( size_t n, size_t size )
-{
-    void *p = (size && n > ((size_t)-1) / size) ? NULL : gpu_lazy( 0, n * size ); /* hz_lazy_alloc zeroes */
-    return p ? p : calloc( n, size );
-}
-
-/* the driver only grows while the heap has room, so count the lazy pool too */
-extern unsigned long heapGetFreeSize( void ), heapGetTotalSize( void );
-unsigned long hz_gpu_heap_free( void )
-{
-    return heapGetFreeSize() + hz_mmap_lazy_free();
-}
-
-unsigned long hz_gpu_heap_total( void )
-{
-    static unsigned long lazy_total; /* pool minus heap: fixed after startup (the stats walk the region) */
-    if (!lazy_total)
-    {
-        size_t mapped = 0, total = 0, used = 0, heap = 0;
-        hz_mmap_lazy_stats( &mapped, &total, &used, &heap );
-        lazy_total = total > heap ? total - heap : 1;
-    }
-    return heapGetTotalSize() + lazy_total;
-}
+extern void hz_lazy_release_logged( const char *who, void *p );  /* horizon_gpumem.c */
 
 /* jitCreate needs twice the code buffer, too much for malloc's heap when FEX grows it.
  * While this is set on the calling thread, big blocks come from the lazy region. */
@@ -597,7 +508,7 @@ void *__libnx_aligned_alloc( size_t alignment, size_t size )
 
 void __libnx_free( void *p )
 {
-    if (hz_lazy_owns( p )) lazy_release_logged( "libnx (JIT)", p );
+    if (hz_lazy_owns( p )) hz_lazy_release_logged( "libnx (JIT)", p );
     else free( p );
 }
 

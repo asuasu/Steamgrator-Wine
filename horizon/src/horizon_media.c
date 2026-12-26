@@ -67,7 +67,7 @@ static void *lend( size_t size, size_t align )
     static atomic_int logged;
     void *p = hz_lazy_alloc( size, align );
     if (!p) return NULL;
-    atomic_store( &borrow_mode, 1 );
+    atomic_compare_exchange_strong( &borrow_mode, &(int){ 0 }, 1 );  /* 2 stays: a rescue lends with the option off too */
     atomic_fetch_add( &lazy_bytes, (long)hz_lazy_block_size( p ) );
     atomic_fetch_add( &lazy_blocks, 1 );
     if (!atomic_fetch_add( &logged, 1 ))
@@ -383,4 +383,29 @@ void *hz_media_realloc( void *p, size_t size )
         hz_media_free( p );
     }
     return q;
+}
+
+/* For horizon_gpumem.c, when malloc refused: works with HZ_MEDIA_LAZY=0 too. Not zeroed. */
+void *hz_rescue_alloc( size_t align, size_t size )
+{
+    if (align < 16) align = 16;
+    if (size >= MEDIA_LAZY_MIN || align > PAGE) return hz_lazy_alloc( size, align );
+    borrowing();                /* settles the option before lend() does */
+    ARENA_LOCK();
+    no_pool = 0;                /* always ask the pool, the caller has nowhere else to go */
+    ARENA_UNLOCK();
+    return arena_alloc( size, align );
+}
+
+/* 0 if p is not in the arena */
+size_t hz_rescue_size( void *p )
+{
+    return chunk_of( p ) ? borrowed_size( p ) : 0;
+}
+
+int hz_rescue_free( void *p )
+{
+    struct chunk *c = chunk_of( p );
+    if (c) arena_free( c, p );
+    return c != NULL;
 }

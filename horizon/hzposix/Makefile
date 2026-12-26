@@ -2,7 +2,7 @@
 # make lib  : libhzposix.a for Horizon, inside the devkit image
 
 SRC   := src/mman.c src/fd.c src/signal.c src/dl.c src/thread.c src/ntsync.c
-TESTS := mman mman_fallback mman_move mman_seal mman_lazy mman_big media fd signal dl thread ntsync
+TESTS := mman mman_fallback mman_move mman_seal mman_lazy mman_big media gpumem fd signal dl thread ntsync
 
 HOSTCC     ?= clang
 HOSTCFLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -D_CRT_SECURE_NO_WARNINGS
@@ -14,6 +14,7 @@ test: $(TESTS:%=build/host/test_%.exe)
 	@echo "hzposix host tests: $(words $(TESTS))/$(words $(TESTS)) suites passed"
 
 build/host/test_media.exe: ../src/horizon_media.c
+build/host/test_gpumem.exe: ../src/horizon_media.c ../src/horizon_gpumem.c
 build/host/test_%.exe: tests/test_%.c tests/test.h $(SRC) src/backend_host.c src/backend.h include/hzposix.h
 	@mkdir -p build/host
 	$(HOSTCC) $(HOSTCFLAGS) -o $@ $< $(SRC) src/backend_host.c -lws2_32
