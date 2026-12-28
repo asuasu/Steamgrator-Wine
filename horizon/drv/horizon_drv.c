@@ -1,5 +1,4 @@
-/* Horizon display driver, linked into win32u since there is no explorer to load a .drv.
- * Vulkan and GL surfaces use the same window as the framebuffer, which gives it up while they live. */
+/* Horizon display driver, linked into win32u. Vulkan and GL use the same window as the framebuffer. */
 #if 0
 #pragma makedep unix
 #endif
@@ -112,8 +111,7 @@ static BOOL get_window_visible( HWND hwnd, RECT *rect )
     return ret;
 }
 
-/* Nobody paints the desktop here, so clear where the window was.
- * win32u sends WM_PAINT to whatever got uncovered. */
+/* Nobody paints the desktop here, so clear where the window was. */
 static void clear_old_rect( HWND hwnd, const RECT *new_rect )
 {
     RECT old;
@@ -220,8 +218,7 @@ static BOOL HORIZON_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *su
     return TRUE;
 }
 
-/* There's no window manager to give focus, and some games pause while unfocused.
- * Activation has to run on the window's own thread. */
+/* No window manager to give focus, and some games pause without it. */
 static HWND activate_hwnd;
 
 static BOOL can_activate( HWND hwnd )
@@ -232,7 +229,7 @@ static BOOL can_activate( HWND hwnd )
     return !(ex_style & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
 }
 
-/* An active window can still lack keyboard focus, and the pad's buttons are keys. */
+/* an active window can still lack keyboard focus */
 static void activate_if_unfocused(void)
 {
     static HWND logged;
@@ -276,8 +273,7 @@ static void activate_if_unfocused(void)
     }
     if (fg == hwnd && info.hwndFocus == hwnd)
     {
-        /* Some games wait for a first mouse move. The server has no pointer position until then,
-         * so move it once per focused window. */
+        /* Some games wait for a first mouse move. */
         static HWND moved_for;
         if (moved_for != hwnd)
         {
@@ -380,7 +376,7 @@ static LONG HORIZON_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_
     return DISP_CHANGE_SUCCESSFUL;
 }
 
-/* win32_surface becomes VK_NN_vi_surface on the default window; one surface at a time owns the screen */
+/* one surface at a time owns the screen */
 
 typedef struct
 {
@@ -490,8 +486,7 @@ static UINT HORIZON_VulkanInit( UINT version, void *vulkan_handle, const struct 
     return STATUS_SUCCESS;
 }
 
-/* win32u's egldrv does formats, contexts and pbuffers; only the window surface is ours.
- * One surface owns the screen at a time, as with Vulkan. */
+/* win32u's egldrv does the rest, only the window surface is ours */
 
 static const struct egl_platform *gl_egl;
 static const struct opengl_funcs *gl_funcs;
@@ -545,7 +540,7 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
         opengl_drawable_release( previous );
         *drawable = NULL;
     }
-    /* take it before the client surface exists: its destroy gives it back */
+    /* take it first, the surface's destroy gives it back */
     window = horizon_video_take_window();
     if (!(client = client_surface_create( sizeof(struct client_surface), &horizon_client_funcs, hwnd )))
     {
@@ -553,7 +548,7 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
         return FALSE;
     }
     gl = opengl_drawable_create( sizeof(*gl), &horizon_gl_drawable_funcs, format, client );
-    /* count it now: a failure below uncounts it in horizon_client_destroy */
+    /* count it now, horizon_client_destroy uncounts it on failure */
     if (vulkan_hwnd != hwnd) vulkan_hwnd_surfaces = 0;
     vulkan_hwnd = hwnd;
     vulkan_hwnd_surfaces++;
@@ -598,7 +593,6 @@ static UINT HORIZON_OpenGLInit( UINT version, const struct opengl_funcs *opengl_
     return STATUS_SUCCESS;
 }
 
-/* Called from message waits and peeks, without QS_DRIVER; waits wake every 16 ms for it. */
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static int input_buttons;
 
@@ -610,13 +604,12 @@ static BOOL HORIZON_ProcessEvents( DWORD mask )
 
     activate_if_unfocused();
     hidpad_pump();
-    if (horizon_chain_due())  /* it started another program and stayed: end it as ExitProcess does */
+    if (horizon_chain_due())  /* it started another program and stayed, so end it */
     {
         NtTerminateProcess( 0, 0 );
         NtTerminateProcess( GetCurrentProcess(), 0 );
     }
-    /* Held until everything is sent, or two threads could deliver a key's up before its down.
-     * trylock because sending can run hooks on other threads. */
+    /* Hold it until everything is sent, or a key could go up before down. */
     if (pthread_mutex_trylock( &input_lock )) return FALSE;
     moved = horizon_input_poll( &x, &y, &buttons );
     keys = horizon_input_keys( vks, downs, ARRAY_SIZE(vks), &wheel );

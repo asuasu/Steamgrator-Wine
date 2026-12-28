@@ -3404,7 +3404,7 @@ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT change
     BOOL drained = FALSE;
 
 #ifdef __horizon__
-    /* no driver fd to watch (touch and pad are polled), always ask the driver */
+    /* no driver fd to watch, always ask the driver */
     drained = user_driver->pProcessEvents( events_mask );
 #else
     if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
@@ -3493,7 +3493,7 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
 
 #ifdef __horizon__
-    /* input is polled and nothing signals the queue: wait in 16 ms slices */
+    /* nothing signals the queue for input, so wait in short slices */
     for (;;)
     {
         LARGE_INTEGER slice;

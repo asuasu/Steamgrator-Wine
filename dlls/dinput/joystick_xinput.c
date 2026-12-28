@@ -1,6 +1,4 @@
-/* DirectInput joystick over XInput. Horizon has no HID stack, so joystick_hid.c finds nothing.
- * Same layout as Windows' "Controller (XBOX 360 For Windows)".
- * The first XInput read claims the console pad, so only do it when an acquired device is polled. */
+/* DirectInput joystick over XInput, for Horizon. Same layout as the Xbox 360 pad on Windows. */
 
 #include <stdarg.h>
 #include <string.h>

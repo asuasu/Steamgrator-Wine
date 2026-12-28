@@ -494,7 +494,7 @@ static void init_paths(void)
     Dl_info info;
 
 #ifdef __horizon__
-    /* One static NRO: no dladdr and no file for ntdll.so, so use a fixed tree on the SD */
+    /* one static NRO, so use a fixed tree on the SD */
     if (!(dll_dir = getenv( "WINEDLLDIR" ))) dll_dir = LIBDIR "/wine";  /* configure --prefix, the SD tree */
     dll_dir = strdup( dll_dir );
     ntdll_dir = build_path( dll_dir, get_so_dir(current_machine) + 1 );
@@ -1985,7 +1985,7 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine, void **mod
 
     status = open_main_image( nt_name, module, &main_image_info, loadorder, load_machine );
 #ifdef __horizon__
-    /* Nothing maps below 0x8000000, so an i386 exe never gets its base. Not an error, it gets relocated. */
+    /* Nothing maps this low on Horizon, the exe gets relocated. */
     if (status == STATUS_IMAGE_NOT_AT_BASE)
     {
         MESSAGE( "wine: horizon: main exe mapped at %p, not at its base\n", *module );
@@ -2942,8 +2942,10 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
     main_argv = argv;
 
     init_paths();
+#ifndef __horizon__  /* no exec, and the environment is shared by every program */
     if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
     unsetenv( "WINELOADERNOEXEC" );
+#endif
 
 #ifdef RLIMIT_NOFILE
     set_max_limit( RLIMIT_NOFILE );

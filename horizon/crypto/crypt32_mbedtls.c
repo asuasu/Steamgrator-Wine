@@ -1,23 +1,6 @@
-/*
- * crypt32 unix side for Horizon (Switch 2), backed by mbedTLS 2.28 instead of GnuTLS.
+/* crypt32's unix side on mbedTLS 2.28, which has no PKCS#12 parser, so there is one here. RSA keys only.
  *
- * Same unix call table as wine/src/dlls/crypt32/unixlib.c (process_attach, process_detach,
- * open_cert_store, import_store_key, import_store_cert, close_cert_store, enum_root_certs) and the
- * same WoW64 table, so crypt32's PE side is unchanged.
- *
- * - enum_root_certs: the PEM bundle on the SD (the root store code of unixlib.c, reading the file
- *   into memory instead of fdopen, which does not know Horizon's shim fds).
- * - open_cert_store: a PKCS#12 parser of its own over mbedTLS ASN.1 / ciphers (mbedTLS 2.28 has no
- *   PKCS#12 container parser): MAC check (HMAC-SHA1/224/256/384/512), PBE-SHA1 3DES/2DES/RC4/RC2
- *   (RC2 implemented here, RFC 2268) and PBES2 (PBKDF2-HMAC, AES-CBC / DES-EDE3-CBC / DES-CBC),
- *   keyBag, pkcs8ShroudedKeyBag, certBag (X.509), safeContentsBag. RSA keys only, like the GnuTLS
- *   backend. DER only (no BER indefinite lengths).
- *
- * Root store code: Copyright 2019 Hans Leidekker for CodeWeavers (LGPL 2.1 or later, as Wine).
- *
- * Horizon cannot catch memory faults: every length read from the blob is checked against its
- * enclosing bounds (mbedtls_asn1_get_* do that), every output size against the caller's size.
- */
+ * Root store code: Copyright 2019 Hans Leidekker for CodeWeavers (LGPL 2.1 or later, as Wine). */
 
 #if 0
 #pragma makedep unix
@@ -100,8 +83,7 @@ static void free_password( struct pfx_password *pw )
     memset( pw, 0, sizeof(*pw) );
 }
 
-/* mode 0: the password given, NULL counts as "". mode 1: zero-length KDF input,
- * which some exporters mean by "no password". Windows tries both too. */
+/* mode 0: the password given. mode 1: empty input, some exporters mean "no password" by it. */
 static BOOL make_password( const WCHAR *str, int mode, struct pfx_password *pw )
 {
     static const WCHAR empty[] = { 0 };
@@ -387,7 +369,6 @@ static int cipher_decrypt( enum pbe_cipher cipher, const unsigned char *key, siz
     return -1;
 }
 
-/* PBES2-params ::= SEQUENCE { keyDerivationFunc, encryptionScheme } */
 static int pbes2_decrypt( unsigned char *p, const unsigned char *end, const struct pfx_password *pw,
                           const unsigned char *in, size_t len, unsigned char *out, size_t *out_len )
 {
@@ -404,7 +385,6 @@ static int pbes2_decrypt( unsigned char *p, const unsigned char *end, const stru
     if (mbedtls_asn1_get_tag( &p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE )) return -1;
     end = p + n;
 
-    /* PBKDF2 { salt OCTET STRING, iterationCount INTEGER, keyLength INTEGER OPTIONAL, prf DEFAULT hmacWithSHA1 } */
     if (mbedtls_asn1_get_tag( &p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE )) return -1;
     kdf_end = p + n;
     if (mbedtls_asn1_get_tag( &p, kdf_end, &kdf_oid.len, MBEDTLS_ASN1_OID )) return -1;
@@ -483,7 +463,6 @@ static int pbes2_decrypt( unsigned char *p, const unsigned char *end, const stru
     return ret;
 }
 
-/* pkcs-12PbeParams ::= SEQUENCE { salt OCTET STRING, iterations INTEGER } */
 static int pkcs12_pbe_decrypt( unsigned int scheme, unsigned char *p, const unsigned char *end,
                                const struct pfx_password *pw, const unsigned char *in, size_t len,
                                unsigned char *out, size_t *out_len )
@@ -619,7 +598,7 @@ static int add_pfx_key( struct cert_store_data *data, const unsigned char *der, 
         mbedtls_pk_free( &pk );
         return -2;
     }
-    data->key = pk;  /* the context owns a heap pointer: moving the struct moves the key */
+    data->key = pk;  /* moving the struct would move the key */
     data->have_key = TRUE;
     return 0;
 }
@@ -627,7 +606,6 @@ static int add_pfx_key( struct cert_store_data *data, const unsigned char *der, 
 static int parse_safe_contents( struct cert_store_data *data, unsigned char *p, const unsigned char *end,
                                 const struct pfx_password *pw, int depth );
 
-/* SafeBag ::= SEQUENCE { bagId OID, bagValue [0] EXPLICIT ANY, bagAttributes SET OF Attribute OPTIONAL } */
 static int parse_safe_bag( struct cert_store_data *data, unsigned char *p, const unsigned char *end,
                            const struct pfx_password *pw, int depth )
 {
@@ -647,7 +625,6 @@ static int parse_safe_bag( struct cert_store_data *data, unsigned char *p, const
 
     if (oid_is( &bag_id, oid_shrouded_bag, sizeof(oid_shrouded_bag) ))
     {
-        /* EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm, encryptedData OCTET STRING } */
         unsigned char *seq_end, *plain;
         size_t enc_len, plain_len;
         int ret;
@@ -674,7 +651,6 @@ static int parse_safe_bag( struct cert_store_data *data, unsigned char *p, const
 
     if (oid_is( &bag_id, oid_cert_bag, sizeof(oid_cert_bag) ))
     {
-        /* CertBag ::= SEQUENCE { certId OID, certValue [0] EXPLICIT OCTET STRING } */
         mbedtls_asn1_buf cert_id;
         unsigned char *seq_end;
 
@@ -759,8 +735,6 @@ static unsigned char *get_octets( unsigned char **p, const unsigned char *end, s
     return ret;
 }
 
-/* EncryptedData ::= SEQUENCE { version, SEQUENCE { contentType OID,
- *     contentEncryptionAlgorithm, encryptedContent [0] IMPLICIT OCTET STRING OPTIONAL } } */
 static int parse_encrypted_data( struct cert_store_data *data, unsigned char *p, const unsigned char *end,
                                  const struct pfx_password *pw )
 {
@@ -820,7 +794,6 @@ static int parse_encrypted_data( struct cert_store_data *data, unsigned char *p,
     return ret;
 }
 
-/* MacData ::= SEQUENCE { mac DigestInfo, macSalt OCTET STRING, iterations INTEGER DEFAULT 1 } */
 static int verify_mac( unsigned char *p, const unsigned char *end, const struct pfx_password *pw,
                        const unsigned char *content, size_t content_len )
 {
@@ -1097,7 +1070,7 @@ static NTSTATUS import_store_key( void *args )
 
     if (!ok)
     {
-        /* a prime longer than half the modulus: CAPI's layout cannot hold it */
+        /* doesn't fit CAPI's layout */
         memset( params->buf, 0, size );
         return STATUS_INVALID_PARAMETER;
     }
@@ -1200,7 +1173,7 @@ static BOOL base64_to_cert( const char *str, size_t len )
         /* When padding starts, data is not acceptable */
         if (hasPadding && d != BASE64_DECODE_PADDING) return FALSE;
 
-        /* Padding after a full block (like "VVVV=") is ok and stops decoding */
+        /* padding after a full block stops decoding */
         if (d == BASE64_DECODE_PADDING && (valid & 3) == 0) break;
 
         valid++;
@@ -1247,7 +1220,6 @@ static BOOL base64_to_cert( const char *str, size_t len )
 
 #define MAX_BUNDLE_SIZE (16 * 1024 * 1024)
 
-/* NUL-terminated. newlib's stdio straight on the SD (no shim fds). */
 static char *read_file( const char *path, size_t *len )
 {
     FILE *f;
@@ -1332,7 +1304,7 @@ static void import_certs_from_path( const char *path, BOOL allow_dir )
     }
 }
 
-/* The bundle the frontend keeps on the SD, then the Unix locations. First non-empty wins, like unixlib.c. */
+/* The file on the SD first, then the usual Unix places. */
 static const char * const CRYPT_knownLocations[] = {
  "/steamgrator/wine/cacert.pem",
  "/steamgrator/wine/steam/cacert.pem",

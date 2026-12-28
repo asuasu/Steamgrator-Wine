@@ -1,6 +1,5 @@
-# GStreamer for Horizon, static, linked into wine.nro. Built like Wine's unix side, so its fds and mmap are the same
-# shims.
-# switch.specs turns an unknown function into a link error, which the probes rely on.
+# Static GStreamer for Horizon. switch.specs turns an unknown function into a link error, the probes need
+# that.
 [binaries]
 c = 'aarch64-none-elf-gcc'
 cpp = 'aarch64-none-elf-g++'

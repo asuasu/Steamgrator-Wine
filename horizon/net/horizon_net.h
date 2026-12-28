@@ -1,5 +1,5 @@
-/* Plain C types only: Wine's headers and switch.h both define Event, Mutex, ... and can't be mixed.
- * Every function always fills its whole output, even with no network. */
+/* Plain C types only, Wine's headers and switch.h can't be mixed. The output is always filled, even with no
+ * network. */
 #ifndef HORIZON_NET_H
 #define HORIZON_NET_H
 
@@ -20,7 +20,7 @@ struct horizon_net_info
     unsigned int  mac_real;
 };
 
-/* cached briefly: nifm is an IPC round trip and iphlpapi asks many times per call */
+/* cached for a moment, iphlpapi asks many times per call */
 void horizon_net_get_info( struct horizon_net_info *info );
 
 /* cryptographically random, for DNS query ids */

@@ -1,12 +1,12 @@
-/* everything is linked into one NRO, so dlopen just finds a static symbol table by basename */
+/* everything is in one NRO, so dlopen looks in a table */
 #include <stdio.h>
 #include <string.h>
 #include "backend.h"
 #include "hzposix.h"
 
-#define MAX_LIBS 64
+#define MAX_LIBS 128
 
-struct lib { const char *name; const hz_dl_sym *table; };
+struct lib { const char *name; const hz_dl_sym *table; int process; };
 static hzb_mutex lock;
 static struct lib libs[MAX_LIBS];
 static int nlibs;
@@ -24,7 +24,7 @@ int hz_dl_register(const char *name, const hz_dl_sym *table)
 {
     hzb_mutex_lock(&lock);
     int ok = nlibs < MAX_LIBS;
-    if (ok) libs[nlibs++] = (struct lib){ name, table };
+    if (ok) libs[nlibs++] = (struct lib){ name, table, hz_process() };
     hzb_mutex_unlock(&lock);
     return ok ? 0 : -1;
 }
@@ -39,7 +39,7 @@ void *hz_dlopen(const char *path, int flags)
     hzb_mutex_lock(&lock);
     struct lib *l = NULL;
     for (int i = 0; i < nlibs && !l; i++)
-        if (!strcmp(libs[i].name, base)) l = &libs[i];
+        if (libs[i].process == hz_process() && !strcmp(libs[i].name, base)) l = &libs[i];
     hzb_mutex_unlock(&lock);
     if (!l) set_err("%s: cannot open shared object file: not in the static registry", path);
     return l;
@@ -57,7 +57,7 @@ void *hz_dlsym(void *handle, const char *sym)
     void *addr = NULL;
     hzb_mutex_lock(&lock);
     if (handle == HZ_RTLD_DEFAULT || handle == &global)
-        for (int i = 0; i < nlibs && !addr; i++) addr = lookup(&libs[i], sym);
+        for (int i = 0; i < nlibs && !addr; i++) { if (libs[i].process == hz_process()) addr = lookup(&libs[i], sym); }
     else
         addr = lookup(handle, sym);
     hzb_mutex_unlock(&lock);

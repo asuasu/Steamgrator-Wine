@@ -141,8 +141,7 @@ struct device_memory
 };
 
 #ifdef __horizon__
-/* Memory imported from host pointers in the WoW64 arena. Nothing destroys the device at exit and the GPU
- * would keep the pages mapped, so horizon_vulkan_release_host_memory frees it before the arena goes. */
+/* The GPU keeps these pages mapped, so free them at exit before the arena goes. */
 static struct list hz_host_memory = LIST_INIT( hz_host_memory );
 static pthread_mutex_t hz_host_memory_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -252,15 +251,13 @@ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
 }
 
 #ifdef __horizon__
-/* Horizon has one native window with one producer, so a second swapchain (a movie player's) would fail.
- * It takes the window from one idle for HZ_STEAL_IDLE_MS, whose acquire/present then return OUT_OF_DATE so the
- * owner
- * recreates it. All host swapchain use needs hz_swapchain_lock. */
+/* Horizon has one window, so a new swapchain takes it from an idle one. The old owner gets OUT_OF_DATE and
+ * recreates it. Needs hz_swapchain_lock. */
 #define HZ_STEAL_IDLE_MS 250
 static pthread_mutex_t hz_swapchain_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list hz_swapchains = LIST_INIT( hz_swapchains );
 
-/* horizon_remote.c: while the PC is away nobody gives work to the GPU and its thread draws a notice */
+/* horizon_remote.c: no GPU work while the PC is away */
 extern int horizon_remote_active(void);
 extern int horizon_remote_gpu_enter(void);
 extern void horizon_remote_gpu_leave( int entered );
@@ -309,7 +306,7 @@ static BOOL hz_steal_window(void)
     return stolen;
 }
 
-/* At exit, before the arena goes and libounce retires the GPU: anything left alive keeps the GPU in use. */
+/* At exit, before the arena goes: anything left alive keeps the GPU in use. */
 void horizon_vulkan_release_host_memory(void)
 {
     struct device_memory *memory, *next;
@@ -487,9 +484,7 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
             break;
         }
 #ifdef __horizon__
-        /* OunceVK's host-pointer type is not COHERENT, which DXVK asks for. DXVK can't start without a 32-bit
-         * mapping,
-         * so settle for host-visible. */
+        /* The driver has no COHERENT type here and DXVK can't start without one, so accept host-visible. */
         if (i == physical_device->memory_properties.memoryTypeCount)
         {
             static int told;
@@ -1186,7 +1181,7 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
     ALL_VK_INSTANCE_EXTS
 #undef USE_VK_EXT
 #ifdef __horizon__
-    /* VK_NN_vi_surface is not in Wine's extension list, so add it here */
+    /* not in Wine's list */
     if (instance->obj.extensions.has_VK_KHR_surface) extensions[count++] = "VK_NN_vi_surface";
 #endif
 
@@ -1531,7 +1526,7 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
     }
     else if (physical_device->external_memory_align)
     {
-        /* Core since 1.1: a driver may not list the KHR name, and asking for an unlisted one fails vkCreateDevice. */
+        /* Core since 1.1, so a driver may not list the KHR name. */
         device->extensions.has_VK_KHR_external_memory = physical_device->extensions.has_VK_KHR_external_memory;
         device->extensions.has_VK_EXT_external_memory_host = 1;
     }
@@ -3483,8 +3478,7 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
 }
 
 #ifdef __horizon__
-/* The driver calls any extent but the full screen suboptimal, and DXVK would recreate the swapchain every frame.
- * Matching the client rect is the best we can do. */
+/* The driver calls everything but full screen suboptimal, and DXVK would recreate the swapchain every frame. */
 static VkResult horizon_mask_suboptimal( VkResult res, struct swapchain *swapchain, struct surface *surface )
 {
     RECT client_rect;
@@ -3758,8 +3752,7 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
 }
 
 #ifdef __horizon__
-/* Horizon only gives us one layer, the game's, so there is no cursor over a Vulkan game.
- * Copy the pointer into the swapchain image right before the present. */
+/* Horizon gives us one layer, so draw the cursor into the game's image. */
 extern int horizon_video_cursor( int *x, int *y, int *w, int *h, const uint32_t **pixels );
 
 #define HZ_CURSOR_IMAGES 16
@@ -3886,7 +3879,7 @@ static void hz_draw_cursor( struct vulkan_queue *queue, struct swapchain *swapch
     if (!horizon_video_cursor( &x, &y, &w, &h, &pixels )) return;
     width = swapchain->extents.width;
     height = swapchain->extents.height;
-    /* the pointer is in 1280x720 screen pixels, the swapchain may be another size */
+    /* the pointer is in 1280x720 pixels */
     x = x * width / 1280;
     y = y * height / 720;
 
@@ -4008,8 +4001,7 @@ static BOOL hz_notice_pixel( VkFormat format, uint32_t in, uint32_t *out )
     }
 }
 
-/* Called by horizon_remote.c's thread, not a Wine one: no ERR here. Everybody else is held in
- * horizon_remote_gpu_enter, and every step is waited for. 1: shown */
+/* Not a Wine thread, so no ERR here. Returns 1 if shown. */
 static int hz_remote_notice( const uint32_t *px, int w, int h )
 {
     VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -4272,9 +4264,7 @@ static VkResult queue_present( VkQueue client_queue, const VkPresentInfoKHR *cli
             if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
         }
 #ifdef __horizon__
-        /* The driver calls any extent but the full screen suboptimal, and DXVK would recreate the swapchain every
-         * frame.
-         * Size changes are still caught below. */
+        /* See above. Size changes are still caught below. */
         else if (swapchain_res == VK_SUBOPTIMAL_KHR && extents_equals( &swapchain->extents, &client_rect ))
         {
             static int once;

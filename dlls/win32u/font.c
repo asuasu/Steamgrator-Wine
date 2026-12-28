@@ -3766,7 +3766,7 @@ static UINT get_glyph_index_linked( struct gdi_font **font, UINT glyph )
     {
         if (!child->private && !font_funcs->load_font( child ))
         {
-            /* it has no face, the next character would crash on it: go on without this font */
+            /* no face, go on without this font */
             list_remove( &child->entry );
             free_gdi_font( child );
             continue;

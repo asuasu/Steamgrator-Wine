@@ -1,6 +1,4 @@
-/* Achievement sound: sdmc:/steamgrator/overlay/achievement.wav (16-bit PCM, 48 kHz, mono or stereo, up to 3 s).
- * Mixed in horizon_audio.c, so the game gets no extra audio stream or thread. No libnx here, chime_test.c runs on
- * the PC. */
+/* Achievement sound, mixed in horizon_audio.c. No libnx here, chime_test.c runs on the PC. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,7 +66,7 @@ static const char *chime_load( const char *path )
     return err;
 }
 
-/* 0 when there is none or it's still playing (the file may be opened more than once) */
+/* 0 when there is none or it's still playing */
 static int chime_start(void)
 {
     if (!chime || chime_pos < chime_frames) return 0;

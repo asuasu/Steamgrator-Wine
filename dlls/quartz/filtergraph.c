@@ -721,9 +721,7 @@ static HRESULT WINAPI FilterGraph2_RemoveFilter(IFilterGraph2 *iface, IBaseFilte
 
             if (This->defaultclock && This->refClockProvider == pFilter)
             {
-                /* No EC_CLOCK_CHANGED for this internal reset: LeyLine's Pal.dll handles the message after
-                 * clearing
-                 * its IMediaEvent pointer and crashes. The app never set this clock. */
+                /* No EC_CLOCK_CHANGED here, the app never set this clock and LeyLine crashes on it. */
                 BOOL handle_clock_changed = This->HandleEcClockChanged;
 
                 This->HandleEcClockChanged = FALSE;

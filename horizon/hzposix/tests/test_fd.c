@@ -179,7 +179,7 @@ static void test_external_fds(void)
     PASS("SCM_RIGHTS of external (C-library) fds");
 }
 
-/* clients ping-pong with one polling server like Wine, while fd numbers get reused */
+/* like Wine: many clients and one server, reusing fd numbers */
 #define STRESS_CLIENTS 8
 #define STRESS_ROUNDS 3000
 static int stress_sp[STRESS_CLIENTS][2];
@@ -233,7 +233,7 @@ static void *stress_churn(void *arg)
         assert(hz_write(p[1], "z", 1) == 1);
         assert(hz_poll(&pf, 1, 0) == 1);
         assert(hz_close(p[0]) == 0 && hz_close(p[1]) == 0);
-        pf.fd = p[0] + 1; /* maybe stale or someone else's: any answer is fine, just no crash */
+        pf.fd = p[0] + 1; /* any answer is fine, just no crash */
         hz_poll(&pf, 1, 0);
     }
     return NULL;

@@ -3,7 +3,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
-/* malloc refuses blocks of refuse_from bytes up to refuse_to, like mimalloc with a heap in pieces */
+/* malloc refuses this range, like a heap in pieces */
 static atomic_size_t refuse_from = SIZE_MAX, refuse_to = SIZE_MAX;
 static atomic_int plain_frees;
 static int refused(size_t n) { return n >= refuse_from && n < refuse_to; }

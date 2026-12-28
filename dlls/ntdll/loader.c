@@ -1498,13 +1498,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 }
 
 
-/*************************************************************************
- *		free_tls_slot
- *
- * Free the module TLS slot on unload.
- * The loader_section must be locked while calling this function.
- */
-/* saved at load like Windows does, a module may rewrite its own PE header later */
+/* saved at load, a module may change its own PE header later */
 static IMAGE_TLS_DIRECTORY *module_tls_dir( const LDR_DATA_TABLE_ENTRY *mod )
 {
     ULONG i;
@@ -1516,6 +1510,12 @@ static IMAGE_TLS_DIRECTORY *module_tls_dir( const LDR_DATA_TABLE_ENTRY *mod )
     return NULL;
 }
 
+/*************************************************************************
+ *		free_tls_slot
+ *
+ * Free the module TLS slot on unload.
+ * The loader_section must be locked while calling this function.
+ */
 static void free_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 {
     IMAGE_TLS_DIRECTORY *dir;
@@ -4135,7 +4135,7 @@ void WINAPI LdrShutdownProcess(void)
  */
 void WINAPI RtlExitUserProcess( DWORD status )
 {
-    /* Horizon: ExitProcess can hang here, so log who holds the loader lock */
+    /* the exit can hang here, log who holds the lock */
     if (!RtlTryEnterCriticalSection( &loader_section ))
     {
         ERR( "exit %lu: loader lock held by thread %04lx (count %ld), waiting\n", status,

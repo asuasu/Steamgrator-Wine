@@ -383,8 +383,7 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
 #if defined(__aarch64__) || defined(__arm64ec__)
-    /* Horizon (QpcBypassEnabled 0x81): read cntpct_el0 without a syscall.
-     * Keep the formula equal to monotonic_counter in unix/sync.c. */
+    /* Horizon: read the counter without a syscall. Keep equal to monotonic_counter in unix/sync.c. */
     if (user_shared_data->QpcBypassEnabled == 0x81)
     {
         ULONGLONG t;

@@ -1,16 +1,13 @@
 diff --git a/rpmalloc/rpmalloc.c b/rpmalloc/rpmalloc.c
-index e68262e..7987c2e 100644
+index b083087..eb7daa4 100644
 --- a/rpmalloc/rpmalloc.c
 +++ b/rpmalloc/rpmalloc.c
-@@ -168,16 +168,30 @@ madvise(caddr_t, size_t, int);
+@@ -168,22 +168,32 @@ madvise(caddr_t, size_t, int);
  
  #define SMALL_BLOCK_SIZE_LIMIT (4 * 1024)
  #define MEDIUM_BLOCK_SIZE_LIMIT (256 * 1024)
 +#ifdef RPMALLOC_SMALL_SPANS
-+// Switch 2: 4 MB spans (below) hold one 4 MB large page. Every class must fit at least two blocks in it:
-+// a page of one block is full as soon as it is allocated, and freeing that block runs
-+// page_available_to_free on a page that is in no available list (NULL page->prev: boots 1218k-p died
-+// there, x0 = the page). So the largest large class is 1.75 MB; anything bigger is a huge allocation.
++// Two blocks must fit in a span, or freeing the only one crashes.
 +#define LARGE_BLOCK_SIZE_LIMIT (1792 * 1024)
 +#else
  #define LARGE_BLOCK_SIZE_LIMIT (8 * 1024 * 1024)
@@ -28,24 +25,18 @@ index e68262e..7987c2e 100644
  #define SMALL_PAGE_SIZE_SHIFT 16
  #define SMALL_PAGE_SIZE (1 << SMALL_PAGE_SIZE_SHIFT)
  #define SMALL_PAGE_MASK (~((uintptr_t)SMALL_PAGE_SIZE - 1))
-+// Switch 2, boots 1217y/z: 1 MB medium pages (and 1 MB large ones) were followed by a silent death after a
-+// ~5 MB huge allocation on the main thread; back to 4 MB until that is understood.
++// TODO: 1 MB pages crashed after a big allocation, don't know why.
  #define MEDIUM_PAGE_SIZE_SHIFT 22
  #define MEDIUM_PAGE_SIZE (1 << MEDIUM_PAGE_SIZE_SHIFT)
  #define MEDIUM_PAGE_MASK (~((uintptr_t)MEDIUM_PAGE_SIZE - 1))
-@@ -186,7 +200,10 @@ madvise(caddr_t, size_t, int);
- // backed memory, and every thread heap maps its own spans. A 256 MB span (512 MB reserved to align
- // it) per page type per thread ran the process out of memory at the second thread. 16 MB spans
- // with one 16 MB large page still hold the largest block (LARGE_BLOCK_SIZE_LIMIT, 8 MB).
+ #ifdef RPMALLOC_SMALL_SPANS
+ // Every reserved byte is real memory on the Switch 2, so keep spans small.
 -#define LARGE_PAGE_SIZE_SHIFT 24
-+// Boot 82: 16 MB spans were still too much. Every thread heap maps one span per page type it uses (up
-+// to 48 MB a thread, all of it backed), and once the menu movie started its DirectShow and GStreamer
-+// threads the process ran out of memory. 4 MB spans: a 4 MB medium page and a 4 MB large page.
 +#define LARGE_PAGE_SIZE_SHIFT 22
  #else
  #define LARGE_PAGE_SIZE_SHIFT 26
  #endif
-@@ -194,7 +211,7 @@ madvise(caddr_t, size_t, int);
+@@ -191,7 +201,7 @@ madvise(caddr_t, size_t, int);
  #define LARGE_PAGE_MASK (~((uintptr_t)LARGE_PAGE_SIZE - 1))
  
  #ifdef RPMALLOC_SMALL_SPANS
@@ -54,7 +45,7 @@ index e68262e..7987c2e 100644
  #else
  #define SPAN_SIZE (256 * 1024 * 1024)
  #endif
-@@ -597,8 +614,14 @@ static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
+@@ -594,8 +604,14 @@ static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
      MCLASS(2048),   MCLASS(2560),   MCLASS(3072),   MCLASS(3584),   MCLASS(4096),   MCLASS(5120),   MCLASS(6144),
      MCLASS(7168),   MCLASS(8192),   MCLASS(10240),  MCLASS(12288),  MCLASS(14336),  MCLASS(16384),  LCLASS(20480),
      LCLASS(24576),  LCLASS(28672),  LCLASS(32768),  LCLASS(40960),  LCLASS(49152),  LCLASS(57344),  LCLASS(65536),
@@ -71,14 +62,12 @@ index e68262e..7987c2e 100644
  
  //! Threshold number of pages for when free pages are decommitted
  static uint32_t global_page_free_overflow[4] = {0, 0, 0, 0};
-@@ -812,8 +835,58 @@ os_set_page_name(void* address, size_t size) {
+@@ -809,8 +825,56 @@ os_set_page_name(void* address, size_t size) {
    rp_name_hook(name, address, size);
  }
  
 +#if PLATFORM_WINDOWS
-+// Switch 2 (boots 1218k-m): FEX dies writing a freed rpmalloc span (page init, 0x80 apart from a 4 MiB
-+// boundary) long after the reservation was released. Log every map, unmap and failed commit to Wine's log
-+// (__wine_dbg_output) to find which span is reused after its unmap.
++// Finds which span is written after its unmap.
 +static void
 +rp_log(const char* what, const void* a, size_t b, size_t c, size_t d) {
 +	static int (__cdecl * out)(const char*);
@@ -130,15 +119,13 @@ index e68262e..7987c2e 100644
  	size_t map_size = size + alignment;
  #if PLATFORM_WINDOWS
  	// Ok to MEM_COMMIT - according to MSDN, "actual physical pages are not allocated unless/until the virtual addresses
-@@ -823,9 +896,70 @@ os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+@@ -820,9 +884,65 @@ os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
  	DWORD do_commit = 0;
  #else
  	DWORD do_commit = MEM_COMMIT;
 +#endif
 +#ifdef RPMALLOC_SMALL_SPANS
-+	// Switch 2, boot 76: once threads come and go the 64-bit area is a row of aligned 16 MB holes, where
-+	// the oversized reservation below finds no room. Try the exact size first: top-down it usually lands
-+	// in such a hole, already aligned.
++	// This often finds no room, the exact size usually does.
 +	if (alignment && !os_huge_pages) {
 +		void* exact = VirtualAlloc(0, size, MEM_RESERVE | do_commit | MEM_TOP_DOWN, PAGE_READWRITE);
 +		if (exact && !((uintptr_t)exact & (uintptr_t)(alignment - 1))) {
@@ -154,10 +141,8 @@ index e68262e..7987c2e 100644
  	void* ptr =
  	    VirtualAlloc(0, map_size, (os_huge_pages ? MEM_LARGE_PAGES : 0) | MEM_RESERVE | do_commit | MEM_TOP_DOWN, PAGE_READWRITE);
 +#ifdef RPMALLOC_SMALL_SPANS
-+	// Switch 2: every reserved byte is backed memory, so the alignment slack (a whole second span: 32 MB for
-+	// each 16 MB span, up to three spans per thread) ran LeyLine out of memory (boot 73). Release the
-+	// oversized reservation and take exactly the aligned span inside it; a racing thread can take that
-+	// hole, so retry a few times before keeping the slack.
++	// The rest would be wasted memory, so take only the aligned part. Another thread can take it first, so try a few
++	// times.
 +	if (ptr && alignment && !os_huge_pages) {
 +		int attempt;
 +		for (attempt = 0; attempt < 4 && ptr; attempt++) {
@@ -173,8 +158,7 @@ index e68262e..7987c2e 100644
 +			ptr = VirtualAlloc(0, map_size, MEM_RESERVE | do_commit | MEM_TOP_DOWN, PAGE_READWRITE);
 +		}
 +	}
-+	// No hole of size + alignment and no aligned exact fit from the top: walk the free regions above
-+	// 4 GB for one that holds an aligned span.
++	// No room so far, so look for a free region above 4 GB.
 +	if (!ptr && alignment && !os_huge_pages) {
 +		MEMORY_BASIC_INFORMATION mbi;
 +		uintptr_t addr = (uintptr_t)1 << 32;
@@ -201,7 +185,7 @@ index e68262e..7987c2e 100644
  	os_set_page_name(ptr, map_size);
  #else
  	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_UNINITIALIZED;
-@@ -912,6 +1046,7 @@ os_mcommit(void* address, size_t size) {
+@@ -909,6 +1029,7 @@ os_mcommit(void* address, size_t size) {
  		return;
  #if PLATFORM_WINDOWS
  	if (!VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE)) {

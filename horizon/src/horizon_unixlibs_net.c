@@ -1,6 +1,4 @@
-/* Registers the network unixlibs and gives them the console's network (nifm, set:cal).
- * No winedevice.exe to load nsiproxy.sys, so nsi.dll loads "nsiproxy.so" and calls it directly.
- * Build without -include horizon.h. */
+/* Registers the network unixlibs and reads the console's network. Build without -include horizon.h. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,8 +53,7 @@ static int parse_mac( const char *str, unsigned char out[6] )
     return 1;
 }
 
-/* Wi-Fi MAC from set:cal, else a fixed local one so whatever a game derives from it stays the same.
- * HORIZON_NET_MAC=xx:xx:xx:xx:xx:xx sets one, HORIZON_NET_MAC=fake skips set:cal. */
+/* The console's MAC, or a fixed one. HORIZON_NET_MAC=xx:xx:xx:xx:xx:xx sets it. */
 static void get_mac( void )
 {
     static const unsigned char fake[6] = { 0x02, 0x48, 0x5a, 0x00, 0x00, 0x01 };  /* 02:'H':'Z' */

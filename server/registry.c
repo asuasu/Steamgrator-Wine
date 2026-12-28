@@ -105,6 +105,7 @@ struct key
 #define KEY_WOWREFLECT 0x0010  /* key is a Wow64 shared and reflected key (used for Software\Classes) */
 #define KEY_PREDEF   0x0020  /* key is marked as predefined */
 #define KEY_WOWSHARE 0x0040  /* key is Wow64 shared */
+#define KEY_MODULE   0x0080  /* key exists only because of an optional module (Horizon) */
 
 #define OBJ_KEY_WOW64 0x100000 /* magic flag added to attributes for WoW64 redirection */
 
@@ -116,7 +117,13 @@ struct key_value
     unsigned int      type;    /* value type */
     data_size_t       len;     /* value data length in bytes */
     void             *data;    /* pointer to value data */
+    struct key_value *base;    /* what to save instead, when the value comes from an optional module (Horizon) */
 };
+
+/* All games share the registry files, so what a module brings is never saved. The prefix's own value stays
+ * behind it. */
+static struct key_value not_in_prefix;
+static int loading_module;
 
 #define MIN_SUBKEYS  8   /* min. number of allocated subkeys per key */
 #define MIN_VALUES   8   /* min. number of allocated values per key */
@@ -342,15 +349,72 @@ static int grow_subkeys( struct key *key )
     return 1;
 }
 
-/* save a registry and all its subkeys to a text file */
-static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
+/* the value that goes to the registry file, NULL if none does */
+static const struct key_value *saved_value( const struct key_value *value )
+{
+    if (!value->base) return value;
+    return value->base == &not_in_prefix ? NULL : value->base;
+}
+
+static void free_base( struct key_value *value )
+{
+    if (value->base != &not_in_prefix && value->base)
+    {
+        free( value->base->data );
+        free( value->base );
+    }
+    value->base = NULL;
+}
+
+/* move the prefix's value out of the way of the module's */
+static int keep_base( struct key_value *value )
+{
+    struct key_value *base;
+
+    if (value->base) return 1;
+    if (!(base = memdup( value, sizeof(*value) ))) return 0;
+    value->base = base;  /* name still belongs to value */
+    value->data = NULL;
+    value->len  = 0;
+    return 1;
+}
+
+static int is_module_only( const struct key *key )
 {
     int i;
 
-    if (key->flags & KEY_VOLATILE) return;
+    if (!(key->flags & KEY_MODULE)) return 0;
+    for (i = 0; i <= key->last_subkey; i++)
+        if (!(key->subkeys[i]->flags & KEY_VOLATILE) && !is_module_only( key->subkeys[i] )) return 0;
+    return 1;
+}
+
+static int saved_value_count( const struct key *key )
+{
+    int i, count = 0;
+
+    for (i = 0; i <= key->last_value; i++) if (saved_value( &key->values[i] )) count++;
+    return count;
+}
+
+static int has_own_subkeys( const struct key *key )
+{
+    int i;
+
+    for (i = 0; i <= key->last_subkey; i++) if (!is_module_only( key->subkeys[i] )) return 1;
+    return 0;
+}
+
+/* save a registry and all its subkeys to a text file */
+static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
+{
+    const struct key_value *value;
+    int i;
+
+    if ((key->flags & KEY_VOLATILE) || is_module_only( key )) return;
     /* save key if it has either some values or no subkeys, or needs special options */
     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
-    if ((key->last_value >= 0) || (key->last_subkey == -1) || key->class || (key->flags & KEY_SYMLINK))
+    if (saved_value_count( key ) || !has_own_subkeys( key ) || key->class || (key->flags & KEY_SYMLINK))
     {
         fprintf( f, "\n[" );
         if (key != base) dump_path( key, base, f );
@@ -363,7 +427,8 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
             fprintf( f, "\"\n" );
         }
         if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
-        for (i = 0; i <= key->last_value; i++) dump_value( &key->values[i], f );
+        for (i = 0; i <= key->last_value; i++)
+            if ((value = saved_value( &key->values[i] ))) dump_value( value, f );
     }
     for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f );
 }
@@ -673,6 +738,7 @@ static void key_destroy( struct object *obj )
     {
         free( key->values[i].name );
         free( key->values[i].data );
+        free_base( &key->values[i] );
     }
     free( key->values );
     for (i = 0; i <= key->last_subkey; i++)
@@ -727,6 +793,7 @@ static struct key *create_key_object( struct object *parent, const struct unicod
                 return NULL;
             }
             else key->flags |= KEY_DIRTY;
+            if (loading_module) key->flags |= KEY_MODULE;
         }
     }
     return key;
@@ -1174,6 +1241,7 @@ static struct key_value *insert_value( struct key *key, const struct unicode_str
     value->namelen = name->len;
     value->len     = 0;
     value->data    = NULL;
+    value->base    = loading_module ? &not_in_prefix : NULL;
     return value;
 }
 
@@ -1194,7 +1262,7 @@ static void set_value( struct key *key, const struct unicode_str *name,
     if ((value = find_value( key, name, &index )))
     {
         /* check if the new value is identical to the existing one */
-        if (value->type == type && value->len == len &&
+        if (!value->base && value->type == type && value->len == len &&
             value->data && !memcmp( value->data, data, len ))
         {
             if (debug_level > 1) dump_operation( key, value, "Skip setting" );
@@ -1227,6 +1295,8 @@ static void set_value( struct key *key, const struct unicode_str *name,
     value->type  = type;
     value->len   = len;
     value->data  = ptr;
+    free_base( value );
+    key->flags &= ~KEY_MODULE;
     touch_key( key, REG_NOTIFY_CHANGE_LAST_SET );
     if (debug_level > 1) dump_operation( key, value, "Set" );
 }
@@ -1334,6 +1404,7 @@ static void delete_value( struct key *key, const struct unicode_str *name )
     if (debug_level > 1) dump_operation( key, value, "Delete" );
     free( value->name );
     free( value->data );
+    free_base( value );
     for (i = index; i < key->last_value; i++) key->values[i] = key->values[i + 1];
     key->last_value--;
     touch_key( key, REG_NOTIFY_CHANGE_LAST_SET );
@@ -1636,6 +1707,7 @@ static int load_value( struct key *key, const char *buffer, struct file_load_inf
     struct key_value *value;
 
     if (!(value = parse_value_name( key, buffer, &len, info ))) return 0;
+    if (loading_module && !keep_base( value )) return 0;
     if (!(res = get_data_type( buffer + len, &type, &parse_type ))) goto error;
     buffer += len + res;
 
@@ -1771,6 +1843,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
             else file_read_error( "Value without key", &info );
             break;
         case '#':   /* option */
+            if (loading_module) break;  /* they would change the prefix's keys */
             if (subkey) load_key_option( subkey, p, &info );
             else if (!load_global_option( p, &info )) goto done;
             break;
@@ -1813,6 +1886,31 @@ static void load_registry( struct key *key, obj_handle_t handle )
         else file_set_error();
     }
 }
+
+#ifdef __horizon__
+extern const char *horizon_module_file( unsigned int i, const char *name, char *buf, size_t size );
+
+/* add the modules' keys to a loaded branch, the first module wins */
+static void load_modules( const char *name, struct key *key )
+{
+    char path[128];
+    unsigned int i = 0;
+    FILE *f;
+
+    while (horizon_module_file( i, name, path, sizeof(path) )) i++;
+    loading_module = 1;
+    while (i--)
+    {
+        if (!(f = fopen( horizon_module_file( i, name, path, sizeof(path) ), "r" ))) continue;
+        load_keys( key, path, f, 0 );
+        fclose( f );
+        clear_error();
+    }
+    loading_module = 0;
+}
+#else
+static void load_modules( const char *name, struct key *key ) { }
+#endif
 
 /* load one of the initial registry files */
 static int load_init_registry_from_file( const char *filename, struct key *key )
@@ -1957,6 +2055,7 @@ void init_registry(void)
     }
     else if (prefix_type == PREFIX_UNKNOWN)
         prefix_type = PREFIX_32BIT;
+    load_modules( "system.reg", hklm );
 
     init_supported_machines();
 
@@ -1977,6 +2076,7 @@ void init_registry(void)
         fatal_error( "could not create HKEY_CURRENT_USER registry key\n" );
     free( current_user_path );
     load_init_registry_from_file( "user.reg", hkcu );
+    load_modules( "user.reg", hkcu );
 
     /* set the shared flag on Software\Classes\Wow6432Node for all platforms */
     for (i = 1; i < supported_machines_count; i++)
@@ -2078,6 +2178,7 @@ static data_size_t serialize_value( const struct key_value *value, char *buf )
 /* save a registry key with subkeys to a buffer */
 static data_size_t serialize_key( const struct key *key, char *buf )
 {
+    const struct key_value *value;
     data_size_t size;
     int subkey_count, i;
 
@@ -2086,11 +2187,11 @@ static data_size_t serialize_key( const struct key *key, char *buf )
     size = sizeof(data_size_t) + key->obj.name->len + sizeof(data_size_t) + key->classlen + sizeof(int) + sizeof(int)
            + sizeof(unsigned int) + sizeof(timeout_t);
     for (i = 0; i <= key->last_value; i++)
-        size += serialize_value( &key->values[i], buf ? buf + size : NULL );
+        if ((value = saved_value( &key->values[i] ))) size += serialize_value( value, buf ? buf + size : NULL );
     subkey_count = 0;
     for (i = 0; i <= key->last_subkey; i++)
     {
-        if (key->subkeys[i]->flags & KEY_VOLATILE) continue;
+        if ((key->subkeys[i]->flags & KEY_VOLATILE) || is_module_only( key->subkeys[i] )) continue;
         size += serialize_key( key->subkeys[i], buf ? buf + size : NULL );
         ++subkey_count;
     }
@@ -2106,7 +2207,7 @@ static data_size_t serialize_key( const struct key *key, char *buf )
     memcpy( buf, key->class, key->classlen );
     buf += key->classlen;
 
-    *(int *)buf = key->last_value + 1;
+    *(int *)buf = saved_value_count( key );
     buf += sizeof(int);
 
     *(int *)buf = subkey_count;
@@ -2201,6 +2302,9 @@ static int save_branch( struct key *key, const char *filename )
         close( fd );
         goto done;
     }
+#ifdef __horizon__
+    setvbuf( f, NULL, _IOFBF, 256 * 1024 );  /* the default writes take over 2 s on the SD */
+#endif
 
     if (debug_level > 1)
     {
@@ -2215,21 +2319,7 @@ static int save_branch( struct key *key, const char *filename )
     {
         /* if successfully written, rename to final name */
 #ifdef __horizon__
-        /* Horizon can't rename over an existing file: move the old one aside and put it back
-         * if the rename fails, so a failed save never loses the registry. */
-        if (ret)
-        {
-            char bak[64];
-            snprintf( bak, sizeof(bak), "%s.bak", filename );
-            unlink( bak );
-            if (rename( filename, bak ) && errno != ENOENT) ret = 0;
-            else if (rename( tmp, filename )) { rename( bak, filename ); ret = 0; }
-            else unlink( bak );
-        }
-#else
-#ifdef __horizon__
-        /* Horizon can't rename over an existing file: move the old one aside and put it back
-         * if the rename fails, so a failed save never loses the registry. */
+        /* Horizon can't rename over an existing file, so move the old one aside first. */
         if (ret)
         {
             char bak[64];
@@ -2241,7 +2331,6 @@ static int save_branch( struct key *key, const char *filename )
         }
 #else
         if (ret) ret = !rename( tmp, filename );
-#endif
 #endif
         if (!ret) unlink( tmp );
     }

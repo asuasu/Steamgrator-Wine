@@ -1,6 +1,5 @@
-/* Unixlib of libarm64ecfex. No dlopen on Horizon, so the NRO registers this table with hz_dl_register.
- * Not named __wine_unix_call_funcs because every unixlib defines that and they all link into one NRO.
- * TODO: only the JIT calls are implemented, the rest return STATUS_NOT_SUPPORTED. */
+/* FEX's unixlib, registered with hz_dl_register. Every unixlib uses the same table name, so this one has
+ * another. */
 
 #include <stdint.h>
 

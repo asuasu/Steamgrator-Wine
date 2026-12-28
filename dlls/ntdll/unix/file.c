@@ -3025,7 +3025,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     mutex_lock( &dir_mutex );
 
 #ifdef __horizon__
-    /* The cwd is process-wide and the wineserver is a thread here, so no fchdir. Use absolute paths. */
+    /* The server is a thread here and shares the cwd, so no fchdir. */
     cwd = -1;
     dir_path = horizon_dirfd_path( fd );
     if (1)

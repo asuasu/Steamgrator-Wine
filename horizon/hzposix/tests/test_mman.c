@@ -5,8 +5,7 @@
 #define PG HZ_PAGE_SIZE
 #define ANON (HZ_MAP_PRIVATE | HZ_MAP_ANONYMOUS)
 #define RW (HZ_PROT_READ | HZ_PROT_WRITE)
-/* Host only, on Horizon a fault kills the process.
- * noinline: clang only catches faults raised inside a call. */
+/* Host only. noinline: clang only catches faults raised inside a call. */
 static __declspec(noinline) void touch_w(volatile char *p) { *p = 1; }
 static __declspec(noinline) void touch_r(volatile char *p) { (void)*p; }
 static int faults_on_write(volatile char *p)
@@ -31,7 +30,7 @@ static void log_line(const char *line)
     printf("  log %s\n", line);
 }
 
-/* Windows owns 0x7ffe0000 and often 0x140000000, so use other addresses here */
+/* Windows uses the real addresses, so try others here */
 static void test_fixed(char *arena, size_t arena_size)
 {
     char *f = (char *)0x380000000ull;
@@ -214,7 +213,7 @@ int main(void)
     assert(hz_close(mf) == 0);
     PASS("memfd MAP_SHARED by reference");
 
-    /* pages are zeroed when they become accessible, not on first touch */
+    /* zeroed when they become accessible */
     char *z = hz_mmap(NULL, 4 * PG, RW, ANON, -1, 0);
     memset(z, 0x5a, 4 * PG);
     assert(hz_munmap(z, 4 * PG) == 0);

@@ -1,6 +1,5 @@
-/* /dev/dsp and /dev/mixer for wineoss.drv. Without audout the streams are still consumed (silence),
- * so a game that needs a playback device keeps running. No MIDI devices.
- * No Wine headers here: libnx also defines Handle and Mutex. */
+/* /dev/dsp and /dev/mixer for wineoss.drv. Without audio the game still runs, in silence. No Wine headers
+ * here, they clash with libnx. */
 #define HZ_OSS_IMPLEMENTATION
 #include <errno.h>
 #include <malloc.h>
@@ -206,8 +205,7 @@ static void mix_main( void *arg )
     }
 }
 
-/* The mixer is a plain libnx thread that nothing else stops.
- * Left running, it would execute NRO code after hbloader hands that memory to hbmenu. */
+/* Nothing else stops the mixer, and it can't run after the exit. */
 void horizon_audio_shutdown(void)
 {
     Result rc = 0;

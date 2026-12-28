@@ -401,9 +401,27 @@ static BOOL is_unix_console_handle( HANDLE handle )
 /***********************************************************************
  *           spawn_process
  */
+#ifdef __horizon__
+extern const char *horizon_process_refusal( const char *path );      /* horizon_process.c */
+extern int horizon_process_start( char **argv, int socket );
+#endif
+
+
+/***********************************************************************
+ *           spawn_process
+ */
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info )
 {
+#ifdef __horizon__
+    static char loader[] = "wine";
+    char **args = build_argv( &params->CommandLine, 1 );
+
+    /* stdio, the environment and the folder come through the server's startup info */
+    if (!args) return STATUS_NO_MEMORY;
+    args[0] = loader;
+    return horizon_process_start( args, socketfd ) ? STATUS_INSUFFICIENT_RESOURCES : STATUS_SUCCESS;
+#endif
     NTSTATUS status = STATUS_SUCCESS;
     int stdin_fd = -1, stdout_fd = -1;
     pid_t pid;
@@ -470,12 +488,6 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
  */
 NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
-#ifdef __horizon__
-    return STATUS_NOT_SUPPORTED;  /* one process: no fork, no exec */
-#endif
-#ifdef __horizon__
-    return STATUS_NOT_SUPPORTED;  /* one process: no fork, no exec */
-#endif
 #ifdef __horizon__
     return STATUS_NOT_SUPPORTED;  /* one process: no fork, no exec */
 #endif
@@ -715,8 +727,7 @@ BOOL horizon_chain_is_handle( HANDLE handle )
     return handle && (handle == chain_process || handle == chain_thread);
 }
 
-/* The program hasn't started, so give this process and thread with wait and query access only.
- * Ending "the child" must not end the caller. */
+/* The program hasn't started, so give our own handles, without rights to end us. */
 static NTSTATUS horizon_chain_result( HANDLE *process, HANDLE *thread, PS_ATTRIBUTE_LIST *ps_attr )
 {
     SIZE_T i, count = (ps_attr->TotalLength - sizeof(ps_attr->TotalLength)) / sizeof(PS_ATTRIBUTE);
@@ -783,12 +794,16 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     obj_handle_t *handles, *jobs;
 
 #ifdef __horizon__
-    /* No fork or exec: a launcher and its game take turns. Fail the rest before the server makes
-     * a process object that would wait forever for its client. */
+    /* a launcher and its game take turns. Fail the rest here, the server would wait for a client that never
+     * comes. */
+    if (!horizon_processes_enabled())
+    {
+    /* No fork or exec: a launcher and its game take turns. */
     if (horizon_chain_params( params ))
         return horizon_chain_result( process_handle_ptr, thread_handle_ptr, ps_attr );
     FIXME( "process creation is not supported on Horizon: %s\n", debugstr_us( &params->ImagePathName ));
     return STATUS_NOT_SUPPORTED;
+    }
 #endif
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -838,6 +853,22 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
            debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
 
+#ifdef __horizon__
+    {
+        const char *why = NULL;
+        char *image = malloc( params->ImagePathName.Length * 3 / sizeof(WCHAR) + 1 );
+        int len;
+
+        if (!image) return STATUS_NO_MEMORY;
+        len = ntdll_wcstoumbs( params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR), image,
+                               params->ImagePathName.Length * 3 / sizeof(WCHAR), FALSE );
+        image[max( len, 0 )] = 0;
+        if ((why = horizon_process_refusal( image ))) MESSAGE( "wine: horizon: %s not started: %s\n", image, why );
+        free( image );
+        if (why) return STATUS_NOT_SUPPORTED;
+    }
+#endif
+
     unixdir = get_unix_curdir( params );
 
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
@@ -856,6 +887,16 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     if (!machine)
     {
         machine = pe_info.machine;
+#ifdef __horizon__
+        /* shortcut: 32-bit programs need memory below 2 GiB, which a 64-bit first program doesn't set up */
+        if (machine == IMAGE_FILE_MACHINE_I386 && !(pe_info.image_flags & IMAGE_FLAGS_ComPlusNativeReady) &&
+            main_image_info.Machine != IMAGE_FILE_MACHINE_I386)
+        {
+            ERR( "32-bit program from a 64-bit one is not supported yet: %s\n", debugstr_us( &params->ImagePathName ));
+            status = STATUS_NOT_SUPPORTED;
+            goto done;
+        }
+#endif
         if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
             machine = main_image_info.Machine;
     }
@@ -1056,7 +1097,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
 
 #ifdef __horizon__
     {
-        /* the exit can hang from here on, this dumps every thread if it does */
+        /* the exit can hang from here on */
         extern void horizon_exit_watchdog(void);
         if (!handle || handle == GetCurrentProcess()) horizon_exit_watchdog();
     }

@@ -1,5 +1,4 @@
-/* The wineserver as a thread of the game's process. No master socket: clients arrive through a pipe.
- * Build without -include horizon.h. */
+/* The wineserver as a thread of the game, clients arrive through a pipe. Build without -include horizon.h. */
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -35,7 +34,7 @@ static void *server_main( void *arg )
     return NULL;
 }
 
-/* build.sh renames the server's exit() to this: a real exit would end the game too. Ends only the server thread. */
+/* The server's exit() comes here, a real one would end the game too. */
 void horizon_server_exit( int status ) __attribute__((noreturn));
 void horizon_server_exit( int status )
 {
@@ -46,8 +45,7 @@ void horizon_server_exit( int status )
     pthread_exit( NULL );
 }
 
-/* atexit: stop the server before libnx unmounts sdmc, or it closes files on a device that is gone.
- * Waits at most 2 s. */
+/* stop the server while the SD is still there, waits 2 s at most */
 static void horizon_server_stop(void)
 {
     static const int stop = -1;
@@ -57,9 +55,13 @@ static void horizon_server_stop(void)
     if (!__atomic_load_n( &server_done, __ATOMIC_ACQUIRE ))
     {
         if (hz_write( conn[1], &stop, sizeof(stop) ) != (hz_ssize_t)sizeof(stop)) return;
-        for (i = 0; i < 2000 && !__atomic_load_n( &server_done, __ATOMIC_ACQUIRE ); i++)
+        for (i = 0; i < 15000 && !__atomic_load_n( &server_done, __ATOMIC_ACQUIRE ); i++)
             nanosleep( &tick, NULL );
-        if (!__atomic_load_n( &server_done, __ATOMIC_ACQUIRE )) return;
+        if (!__atomic_load_n( &server_done, __ATOMIC_ACQUIRE ))
+        {
+            fprintf( stderr, "wineserver: horizon: did not stop in 15 s\n" );
+            return;
+        }
     }
     pthread_join( server_thread, NULL );
 }
@@ -82,7 +84,7 @@ static void start(void)
     atexit( horizon_server_stop );
 }
 
-/* Runs once; the first server_connect calls it if the NRO didn't. 0, or -1 with errno. */
+/* runs once. 0, or -1 with errno */
 int horizon_server_start(void)
 {
     pthread_once( &start_once, start );
@@ -111,8 +113,7 @@ int horizon_server_connect(void)
     return sv[0];
 }
 
-/* KUSER_SHARED_DATA: Windows code reads it at this fixed address. Made by whoever asks first,
- * ntdll or the server. NULL if the address is taken. */
+/* Windows code reads this page at a fixed address. NULL if it is taken. */
 #define USD_ADDRESS ((void *)0x7ffe0000)
 #define USD_SIZE    0x10000
 

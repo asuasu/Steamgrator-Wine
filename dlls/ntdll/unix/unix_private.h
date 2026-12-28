@@ -443,6 +443,7 @@ extern const char * wine_debuginfostr_pc(void *pc);
 #define TICKSPERSEC 10000000
 #ifdef __horizon__
 extern LONGLONG horizon_qpc_bias(void);  /* sync.c */
+#define HORIZON_JOINED ((pthread_t)-1)
 extern void horizon_ring_suspend( TEB *teb );              /* signal_arm64.c */
 extern BOOL horizon_suspend_pending( BOOL rung_only );
 extern void horizon_suspend_in_syscall( BOOL rung_only );

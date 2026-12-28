@@ -1,6 +1,5 @@
-/* The console pad as a wired Xbox 360 HID device. Horizon has no HID stack, and Unity's legacy input
- * only finds pads by enumerating HID. nro_main.c writes the registry entries.
- * Only with WINE_HORIZON_HID_PAD=1: SDL would take this device and drop the XInput pad. */
+/* The console pad as a wired Xbox 360 HID device, for games that only look for HID like Unity. Only with
+ * WINE_HORIZON_HID_PAD=1, SDL would drop the XInput pad. */
 
 #if 0
 #pragma makedep unix
@@ -148,7 +147,7 @@ NTSTATUS hidpad_create_file( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUT
     return STATUS_SUCCESS;
 }
 
-/* a thread that ended with a read waiting took its stack with it, and a fault can't be caught here */
+/* the thread that asked may be gone, and its stack too */
 static BOOL hidpad_writable( void *ptr, SIZE_T size )
 {
     MEMORY_BASIC_INFORMATION info;
@@ -159,7 +158,7 @@ static BOOL hidpad_writable( void *ptr, SIZE_T size )
     return virtual_check_buffer_for_write( ptr, size );
 }
 
-/* call without the lock, the event and completion can be server calls */
+/* call without the lock */
 static void hidpad_complete( const struct hidpad_read *read, NTSTATUS status, const BYTE *report )
 {
     ULONG size = status ? 0 : HIDPAD_REPORT_SIZE;
@@ -191,7 +190,7 @@ static unsigned int hidpad_take_reads( struct hidpad_file *file, client_ptr_t io
     return taken;
 }
 
-/* call before the handle goes, ends its reads like the device would */
+/* call before the handle goes */
 void hidpad_close( HANDLE handle )
 {
     struct hidpad_read reads[HIDPAD_MAX_READS];
@@ -210,7 +209,7 @@ void hidpad_close( HANDLE handle )
     for (i = 0; i < count; i++) hidpad_complete( &reads[i], STATUS_CANCELLED, NULL );
 }
 
-/* io NULL = every read of the handle. STATUS_NOT_FOUND if there are none */
+/* io NULL means every read of the handle */
 NTSTATUS hidpad_cancel( HANDLE handle, IO_STATUS_BLOCK *io )
 {
     struct hidpad_read reads[HIDPAD_MAX_READS];
@@ -229,8 +228,7 @@ NTSTATUS hidpad_cancel( HANDLE handle, IO_STATUS_BLOCK *io )
     return count ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
-/* STATUS_NOT_FOUND when the handle isn't the pad's.
- * Overlapped reads wait for hidpad_pump, others wait here. */
+/* STATUS_NOT_FOUND when the handle isn't the pad's */
 NTSTATUS hidpad_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, ULONG_PTR cvalue, IO_STATUS_BLOCK *io,
                       void *buffer, ULONG length )
 {
@@ -325,8 +323,7 @@ void hidpad_pump(void)
     }
 }
 
-/* Layout of hidpad_descriptor: report ID 0, X Y Rx Ry Z (16 bits, Y down), 10 buttons,
- * hat (1 = up, clockwise, 0 = none), 2 bits padding */
+/* Same layout as hidpad_descriptor. The hat is 1 for up, clockwise, 0 for none. */
 static void hidpad_report( BYTE report[HIDPAD_REPORT_SIZE] )
 {
     struct { UINT32 packet; UINT16 buttons; BYTE lt, rt; INT16 lx, ly, rx, ry; } xs;

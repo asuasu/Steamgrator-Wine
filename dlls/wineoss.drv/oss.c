@@ -79,9 +79,8 @@ static const REFERENCE_TIME min_period = 50000;
 static ULONG_PTR zero_bits = 0;
 
 #ifdef __horizon__
-/* A game that writes blocks of its own size waits for a whole free block. With 1024 frames in a 40 ms buffer the next
- * one came too late and the sound broke up 400 times a minute. Exactly three periods, the least mmdevapi gives, is
- * what FAudio asks for: it writes one period at a time and needs no more. */
+/* Games that write big blocks need room for two, or the sound breaks up. FAudio asks for exactly three
+ * periods and needs no more. */
 static REFERENCE_TIME stream_duration(REFERENCE_TIME duration, REFERENCE_TIME period)
 {
     static const REFERENCE_TIME min_duration = 600000;

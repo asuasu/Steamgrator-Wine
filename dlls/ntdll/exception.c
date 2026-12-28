@@ -200,7 +200,7 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     DWORD i;
 
 #ifdef __arm64ec__
-    /* log null accesses with the bytes around RIP, SteamStub games have .text encrypted on disk */
+    /* log the bytes too, some games have .text encrypted on disk */
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
         rec->ExceptionInformation[1] < 0x10000 && context->Rip > 0x10000)
     {

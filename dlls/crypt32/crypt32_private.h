@@ -529,7 +529,7 @@ enum unix_funcs
     unix_funcs_count,
 };
 
-/* Horizon has no crypt32 unix side: fail the call instead of jumping through a null table */
+/* no unix side on Horizon, the table is null */
 #define CRYPT32_CALL( func, params ) \
     (__wine_unixlib_handle ? WINE_UNIX_CALL( unix_ ## func, params ) : (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */)
 

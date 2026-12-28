@@ -1,5 +1,5 @@
-/* The part of OSS 4 that oss.c uses, over horizon_audio.c. The request numbers are our own.
- * Include after <fcntl.h>, <unistd.h> and <sys/ioctl.h>: open/close/read/write/ioctl are redirected from here on. */
+/* The part of OSS 4 that oss.c uses, over horizon_audio.c. Include it after the system headers, it redirects
+ * open and the others. */
 #ifndef HORIZON_SYS_SOUNDCARD_H
 #define HORIZON_SYS_SOUNDCARD_H
 

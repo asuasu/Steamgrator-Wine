@@ -12,11 +12,11 @@ GLIB = 'subprojects/glib-2.86.3'
 LIBAV = 'subprojects/gst-libav/ext/libav'
 
 PATCHES = [
-    # Horizon has no mount table, the QNX branch is the "not implemented" one.
+    # No mount table, the QNX branch does nothing.
     (GLIB + '/gio/gunixmounts.c',
      '#elif defined (HAVE_QNX)\n',
      '#elif defined (HAVE_QNX) || defined (__horizon__)\n'),
-    # FILESYSTEM_USED reads statfs_buffer without the guard FILESYSTEM_SIZE has, neither is detected here.
+    # FILESYSTEM_USED lacks the check FILESYSTEM_SIZE has.
     (GLIB + '/gio/glocalfile.c',
      '#else\n      g_file_info_set_attribute_uint64 (info, G_FILE_ATTRIBUTE_FILESYSTEM_USED, '
      'block_size * (statfs_buffer.f_blocks - statfs_buffer.f_bfree));\n#endif /* G_OS_WIN32 */',
@@ -34,8 +34,7 @@ PATCHES = [
      '  if (time_read_out != NULL)\n    *time_read_out = 0;\n'
      '  if (n_points_out != NULL)\n    *n_points_out = 0;\n  return NULL;\n}\n\n'
      '/* Common code {{{2 */\n#else\n#error No g_get_mount_table() implementation for system\n'),
-    # gst-libav skips FFmpeg's library decoders, but the dav1d plugin is Rust (not built)
-    # and FFmpeg's own av1 decoder needs hardware.
+    # gst-libav skips dav1d, and FFmpeg's own av1 decoder needs hardware.
     (LIBAV + '/gstavviddec.c',
      '    if (!strncmp (in_plugin->name, "lib", 3)) {\n',
      '    if (!strncmp (in_plugin->name, "lib", 3) && strcmp (in_plugin->name, "libdav1d")) {\n'),

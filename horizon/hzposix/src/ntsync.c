@@ -1,5 +1,4 @@
-/* Linux's ntsync driver inside this process, otherwise every SetEvent and wait is a server round trip.
- * Semantics follow the driver (uapi linux/ntsync.h). One lock is enough, the critical sections are tiny. */
+/* Linux's ntsync driver inside this process, to save a trip to the server on every wait. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,9 +22,10 @@ struct nobj {
 };
 
 struct nwait {
+    hzb_mutex m; /* parallel_wake only, taken after G */
     hzb_cond c;
     uint32_t owner, count, index;
-    int all, done, ownerdead, intr;
+    int all, asleep, done, ownerdead, intr;
     uint32_t tid;                  /* hzb_thread_id, low 32 bits */
     struct nwait *prev_w, *next_w; /* in `blocked` while asleep */
     struct nobj *objs[HZ_NTSYNC_MAX_WAIT_COUNT + 1]; /* [count] is the alert event, or NULL */
@@ -33,6 +33,8 @@ struct nwait {
 };
 
 static hzb_mutex G;
+/* Off, the woken ones leave one by one. On, each waits on its own lock. */
+static int parallel_wake;
 static struct nwait *blocked; /* needs G, for hz_ntsync_interrupt */
 /* needs G. Interrupts for threads that weren't asleep, their next wait gets EINTR */
 #define PENDING_MAX 256
@@ -112,12 +114,29 @@ static int grab(struct nobj *o, uint32_t owner)
 }
 
 /* needs G */
+static void unlink_wait(struct nwait *w)
+{
+    if (w->prev_w) w->prev_w->next_w = w->next_w; else blocked = w->next_w;
+    if (w->next_w) w->next_w->prev_w = w->prev_w;
+    for (uint32_t i = 0; i < w->count; i++) list_del(w->all ? &w->objs[i]->all : &w->objs[i]->any, &w->ent[i]);
+    if (w->objs[w->count]) list_del(&w->objs[w->count]->any, &w->ent[w->count]);
+}
+
+/* needs G */
 static void finish(struct nwait *w, uint32_t index, int dead)
 {
+    int asleep = w->asleep;
+    if (asleep) {
+        unlink_wait(w);
+        if (parallel_wake) hzb_mutex_lock(&w->m);
+    }
     w->done = 1;
     w->index = index;
     w->ownerdead |= dead;
+    if (asleep) {
     hzb_cond_broadcast(&w->c);
+        if (parallel_wake) hzb_mutex_unlock(&w->m);
+    }
 }
 
 /* needs G, all or nothing */
@@ -131,15 +150,18 @@ static void try_all(struct nwait *w)
     finish(w, 0, dead);
 }
 
-/* needs G. Oldest first, WAIT_ALL before the rest, like the driver */
+/* needs G. Oldest first, wait-all before the rest, like the driver */
 static void wake(struct nobj *o)
 {
-    for (struct nent *e = o->all.head; e; e = e->next)
-        if (!e->w->done) try_all(e->w);
-    for (struct nent *e = o->any.head; e; e = e->next) {
+    struct nent *e, *next;
+    for (e = o->all.head; e; e = next) {
+        next = e->next;
+        try_all(e->w);
+    }
+    for (e = o->any.head; e; e = next) {
         struct nwait *w = e->w;
-        if (w->done || !signaled(o, w->owner)) continue;
-        finish(w, e->index, grab(o, w->owner));
+        for (next = e->next; next && next->w == w; next = next->next) {} /* finish() takes all of w's entries out */
+        if (signaled(o, w->owner)) finish(w, e->index, grab(o, w->owner));
     }
 }
 
@@ -202,6 +224,11 @@ static int do_wait(struct hz_ntsync_wait_args *a, int all)
             blocked = &w;
             for (i = 0; i < npending; i++) /* interrupted while it was running */
                 if (pending[i] == w.tid) { pending[i] = pending[--npending]; w.intr = 1; break; }
+            w.asleep = 1;
+            if (parallel_wake) {
+                hzb_mutex_lock(&w.m);
+                hzb_mutex_unlock(&G);
+            }
             while (!w.done && !w.intr) {
                 int64_t rel = -1;
                 if (a->timeout != ~(uint64_t)0) {
@@ -209,14 +236,18 @@ static int do_wait(struct hz_ntsync_wait_args *a, int all)
                     if (now >= a->timeout) break;
                     rel = (int64_t)(a->timeout - now);
                 }
-                hzb_cond_wait(&w.c, &G, rel);
+                hzb_cond_wait(&w.c, parallel_wake ? &w.m : &G, rel);
             }
-            if (w.prev_w) w.prev_w->next_w = w.next_w; else blocked = w.next_w;
-            if (w.next_w) w.next_w->prev_w = w.prev_w;
-            for (i = 0; i < w.count; i++) list_del(all ? &w.objs[i]->all : &w.objs[i]->any, &w.ent[i]);
-            if (alert) list_del(&alert->any, &w.ent[w.count]);
+            int done = w.done;
+            if (parallel_wake) {
+                hzb_mutex_unlock(&w.m);
+                if (!done) hzb_mutex_lock(&G);
         }
+            if (!parallel_wake || !done) {
+                if (!w.done) unlink_wait(&w);
         hzb_mutex_unlock(&G);
+            }
+        } else hzb_mutex_unlock(&G);
         if (!w.done) err = w.intr ? EINTR : ETIMEDOUT;
     }
 
@@ -325,17 +356,24 @@ static int obj_op(struct nobj *o, int op, void *arg)
     return ENOTTY;
 }
 
+void hz_ntsync_set_parallel_wake(int on) { parallel_wake = on; }
+
 int hz_ntsync_open(void) { return new_obj(NT_DEV, NULL); }
 
-/* Stands in for the server's SIGUSR1, which makes a thread fetch its system APCs.
- * The thread's wait, or its next one, returns EINTR. */
+/* Stands in for the server's SIGUSR1: the thread's wait, or its next one, returns EINTR. */
 int hz_ntsync_interrupt(uint64_t thread)
 {
     uint32_t tid = (uint32_t)thread;
     int found = 0;
     hzb_mutex_lock(&G);
     for (struct nwait *w = blocked; w; w = w->next_w)
-        if (w->tid == tid && !w->done) { w->intr = 1; hzb_cond_broadcast(&w->c); found = 1; }
+        if (w->tid == tid) {
+            if (parallel_wake) hzb_mutex_lock(&w->m);
+            w->intr = 1;
+            hzb_cond_broadcast(&w->c);
+            if (parallel_wake) hzb_mutex_unlock(&w->m);
+            found = 1;
+        }
     if (!found) {
         unsigned i = 0;
         while (i < npending && pending[i] != tid) i++;

@@ -1,4 +1,4 @@
-/* only the type, so code compiles; the wineserver connection is an hzposix socketpair */
+/* only the type, the server is reached another way */
 #ifndef WINE_HORIZON_SYS_UN_H
 #define WINE_HORIZON_SYS_UN_H
 #include <sys/socket.h>

@@ -1,4 +1,4 @@
-/* like Unreal 5: reserves 48 GB, commits a few pages, may give it all back */
+/* like Unreal 5, reserves 48 GB and uses a few pages */
 #include "test.h"
 #include <time.h>
 

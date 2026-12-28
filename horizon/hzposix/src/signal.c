@@ -1,4 +1,4 @@
-/* Horizon kills the process on a hardware fault, so signals only come from the calling thread itself */
+/* signals only come from the calling thread, Horizon ends the process on a real fault */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,7 +6,8 @@
 #include "hzposix.h"
 
 static hzb_mutex lock;
-static struct hz_sigaction actions[HZ_NSIG];
+static struct hz_sigaction all_actions[HZ_PROCESS_MAX][HZ_NSIG];
+#define actions all_actions[hz_process()]
 static _Thread_local hz_sigset_t mask, pending;
 
 #define BIT(s) ((hz_sigset_t)1 << ((s) - 1))
@@ -57,7 +58,7 @@ static void deliver(int sig)
     memset(&uc, 0, sizeof(uc));
     info.si_signo = sig;
     info.si_code = HZ_SI_TKILL;
-    /* TODO: uc has no registers here, only hz_deliver_fault callers fill them */
+    /* TODO: uc has no registers here */
     if (dispatch(sig, &info, &uc) && sig != HZ_SIGCHLD) abort();
 }
 
@@ -99,6 +100,6 @@ int hz_pthread_kill(uint64_t thread, int sig)
 {
     if (sig < 0 || sig >= HZ_NSIG) return EINVAL;
     if (thread == hzb_thread_id()) return sig ? (hz_raise(sig), 0) : 0;
-    /* Horizon can't make another thread run a handler. Wine suspends with hz_thread_suspend instead */
+    /* Horizon can't do this to another thread, Wine uses hz_thread_suspend */
     return ENOSYS;
 }

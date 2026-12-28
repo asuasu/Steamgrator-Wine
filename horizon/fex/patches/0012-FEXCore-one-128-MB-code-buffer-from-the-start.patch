@@ -1,35 +1,27 @@
-From 9e12268f171f4a11ce2b0a5d39fde8e38535a0b6 Mon Sep 17 00:00:00 2001
+From df606d6387d4e7b23b7e19e2e2308be19642816b Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 20:26:07 -0300
 Subject: [PATCH 12/14] FEXCore: one 128 MB code buffer from the start
 
 Every code buffer generation stays alive while any thread last ran on it, and a thread parked in a native wait for
-the whole session never moves on, not even with 0011 (boot 1219g: no JIT buffer freed). Growing 16 -> 32 -> 64 MB
+the whole session never moves on, not even with 0011 (no JIT buffer freed). Growing 16 -> 32 -> 64 MB
 left the small generations stranded (~480 MB with 128 MB in use). Start at the maximum, 128 MB (256 MB of memory
 with libnx's staging copy): no small generations, and a full buffer is rare. Applies on top of 0010 and 0011.
 ---
- .../Interface/Core/SharedCodeBufferManager.cpp       | 12 ++++++++----
- 1 file changed, 8 insertions(+), 4 deletions(-)
+ FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index b0c00a819..3db6003ee 100644
+index 46510a4ad..77040f699 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-@@ -12,11 +12,15 @@
+@@ -12,9 +12,9 @@
  #endif
  
  namespace FEXCore::CPU {
 -static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
- // We don't want to move above 128MB atm because that means we will have to encode longer jumps
--// Switch 2: libnx jitCreate backs each buffer twice (source + staging), and old generations live on (boot 1218j
--// died growing to 128 MB); a full buffer starts a new one and the code is recompiled.
+ // Each buffer takes twice its size and old ones stay while a thread uses them, so make a single big one.
 -static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 64;
-+// Switch 2: libnx jitCreate backs each buffer twice (source + staging), so a buffer costs twice its size. Every
-+// generation stays alive while any thread last ran on it, and a thread parked in a native wait for the whole session
-+// never moves on (boot 1219g: none freed even with patch 0011): growing 16 -> 32 -> 64 -> 64 -> 64 MB held ~480 MB.
-+// One buffer of the maximum size from the start (256 MB of memory) has no small generations to strand, and is
-+// rarely full (DS3 filled 64 MB twice per run). Boot 1218j died growing to 128 MB when JIT memory came from the
-+// heap; it comes from the lazy region now (hz_jit_lazy).
 +static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
 +static constexpr size_t INITIAL_CODE_SIZE = MAX_CODE_SIZE;
  

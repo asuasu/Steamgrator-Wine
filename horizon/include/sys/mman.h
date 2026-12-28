@@ -1,4 +1,4 @@
-/* newlib has none. PROT_EXEC is refused (EACCES): native code goes through kaiHEN's JIT, x86 code is plain data. */
+/* newlib has none. PROT_EXEC is refused, native code goes through kaiHEN's JIT. */
 #ifndef WINE_HORIZON_SYS_MMAN_H
 #define WINE_HORIZON_SYS_MMAN_H
 #include <stddef.h>

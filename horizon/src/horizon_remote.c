@@ -1,8 +1,5 @@
-/* Plays a game whose files stay on the PC (protocol: proxy/library.cpp in Steamgrator-Switch). Off without
- * SG_REMOTE.
- * The SD wins over the PC and gets all the writes. While the PC is away, reads, waits and GPU work block.
- * TODO: only ASCII names ignore case; renaming a folder that is only on the PC is refused.
- * Build without -include horizon.h. */
+/* Plays a game whose files stay on the PC, see proxy/library.cpp in Steamgrator-Switch. The SD wins over the
+ * PC and gets all the writes. TODO: only ASCII names ignore case. Build without -include horizon.h. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -122,7 +119,7 @@ static uint32_t parent_node( const char *path, size_t len )
     return n;
 }
 
-/* Keeps text. Lines are "D|F size time path", tab separated, a folder's children together after it. */
+/* One "D|F size time path" per line, tab separated, the children of a folder after it. */
 static int load_tree( char *text )
 {
     uint32_t count = 1, last_parent = 0;
@@ -188,7 +185,7 @@ static int node_path( uint32_t n, char *buf, size_t cap )
     return 0;
 }
 
-/* two for reads, one for the monitor thread; one thread at a time each */
+/* two for reads, one for the monitor thread */
 struct conn { int fd; pthread_mutex_t lock; };
 static struct conn conns[2] = { { -1, PTHREAD_MUTEX_INITIALIZER }, { -1, PTHREAD_MUTEX_INITIALIZER } };
 static struct conn mon = { -1, PTHREAD_MUTEX_INITIALIZER };
@@ -252,8 +249,7 @@ static ssize_t net_recv( int fd, void *p, size_t n )
 
 struct piece { char *p; size_t n; };
 
-/* The answer goes to the pieces in order, or to *alloc (malloc'd, terminated).
- * Returns its size, -2 when the PC refused (last_err), -1 when the connection failed (and is closed). */
+/* Returns the size, -2 when the PC refused, -1 when the connection failed. */
 static int64_t request( struct conn *c, const char *line, const struct piece *pieces, int count, char **alloc )
 {
     char head[64];
@@ -356,8 +352,7 @@ void horizon_remote_wait(void)
     pthread_mutex_unlock( &state_lock );
 }
 
-/* Wrap all Vulkan queue/swapchain use: only the monitor thread may use them while the notice is up.
- * Pass the result to horizon_remote_gpu_leave. */
+/* Wrap all Vulkan queue and swapchain use, the monitor thread draws while the PC is away. */
 int horizon_remote_gpu_enter(void)
 {
     if (!active) return 0;
@@ -379,7 +374,7 @@ void horizon_remote_gpu_leave( int entered )
 static int (*notice_draw)( const uint32_t *px, int w, int h );  /* set by win32u; returns 1 when it is shown */
 void horizon_remote_set_notice( int (*draw)( const uint32_t *px, int w, int h ) ) { notice_draw = draw; }
 
-/* reconnects and waits while the PC is away. -2 as request(), -1 at exit. */
+/* waits while the PC is away. -1 at exit */
 static int64_t lasting_request( const char *line, const struct piece *pieces, int count )
 {
     struct conn *c = &conns[0];
@@ -434,7 +429,7 @@ static int discover(void)
     return found;
 }
 
-static int has_game(void)  /* on mon: the PC still offers this game (Steam may be updating it) */
+static int has_game(void)  /* on mon: the PC still has this game */
 {
     char line[32], *acf = NULL;
     int64_t r;
@@ -463,7 +458,7 @@ static void wait_for_pc(void)
     {
         if (!shown && px)
         {
-            /* a thread inside may be waiting for an object, which waits for us: then skip the notice */
+            /* the thread inside may be waiting for us, so skip the notice */
             for (i = 0, idle = 0; i < 50 && !idle && !stopping; i++)
             {
                 pthread_mutex_lock( &state_lock );
@@ -537,7 +532,7 @@ static struct block *take_block(void)
     return b;
 }
 
-/* needs cache_lock (released while it waits). Reads up to ahead - 1 more blocks. 0, or an errno. */
+/* needs cache_lock, released while it waits. 0, or an errno */
 static int load_blocks( uint32_t node, uint32_t index, int ahead )
 {
     struct piece pieces[AHEAD];
@@ -773,15 +768,14 @@ static int copy_up( struct _reent *r, uint32_t n, const char *rel )
     return err ? -1 : 0;
 }
 
-/* keyed by libsysbase's state pointer. Its size is still the SD device's, since files
- * opened before this device was in place have the old one. */
+/* keyed by newlib's state pointer */
 struct rfile
 {
     struct rfile *link;
     const void *fs;
     uint32_t node;
     int flags;
-    _Atomic int moved;          /* now the SD's: kept until the close, another thread may be reading */
+    _Atomic int moved;          /* kept until the close, another thread may be reading */
     uint64_t pos, next;
     char *rel;
 };
@@ -885,7 +879,7 @@ static int r_open( struct _reent *r, void *fs, const char *path, int flags, int 
     return 0;
 }
 
-/* first change to a PC file: from here on this open is the SD's. 0, or -1 */
+/* first change to a PC file, from here on it is the SD's */
 static int to_sd( struct _reent *r, struct rfile *f )
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1147,7 +1141,7 @@ static int r_dirclose( struct _reent *r, DIR_ITER *it )
     return ret;
 }
 
-/* no global lock, so one slow read doesn't hold the others. -2 when fd isn't a PC file. */
+/* no global lock, so a slow read doesn't hold the others. -2 when fd isn't a PC file */
 ssize_t horizon_remote_pread( int fd, void *buf, size_t len, off_t off )
 {
     __handle *h;
@@ -1166,7 +1160,7 @@ static Thread monitor_thread;
 static void monitor_main( void *arg ) { (void)arg; monitor(); }
 static int start_monitor(void)
 {
-    /* above the game's threads (0x2c and below), or a busy game looks like a lost connection */
+    /* above the game's threads, or a busy game looks like a lost connection */
     Result rc = threadCreate( &monitor_thread, monitor_main, NULL, NULL, 0x20000, 0x2b, -2 );
     if (R_SUCCEEDED( rc ) && R_FAILED( rc = threadStart( &monitor_thread ) )) threadClose( &monitor_thread );
     if (R_FAILED( rc )) fprintf( stderr, "horizon remote: thread rc=0x%x\n", rc );
@@ -1175,7 +1169,7 @@ static int start_monitor(void)
 static void join_monitor(void) { threadWaitForExit( &monitor_thread ); threadClose( &monitor_thread ); }
 #endif
 
-/* call before socketExit: these threads must not outlive the sockets */
+/* call before socketExit */
 void horizon_remote_shutdown(void)
 {
     if (!active || stopping) return;
@@ -1189,8 +1183,7 @@ void horizon_remote_shutdown(void)
     fprintf( stderr, "horizon remote: closed\n" );
 }
 
-/* Needs the sockets and horizon_ident.c's device ready.
- * 0: not a game of the PC, 1: ready, -1: the PC did not answer. */
+/* 0: not a game of the PC, 1: ready, -1: the PC did not answer */
 int horizon_remote_start(void)
 {
     const char *addr = getenv( "SG_REMOTE" ), *id = getenv( "SG_REMOTE_APPID" ), *dir = getenv( "SG_REMOTE_DIR" );

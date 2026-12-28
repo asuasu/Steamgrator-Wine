@@ -1,7 +1,5 @@
-/* The GPU driver's allocation calls, renamed by build.sh. Blocks of 1 MB and up come from the lazy region, since they
- * ran out of or fragmented the malloc heap, which stays as fallback.
- * The other way around too: a small block malloc refuses comes from the lazy region. The driver's Rust code ends the
- * process on a NULL, and mimalloc needs 512 KB in a row for a 51 KB block, so it refuses with 160 MB free in pieces. */
+/* Big GPU blocks filled the malloc heap, so they come from the lazy region. So do small ones that malloc
+ * refuses, the driver ends the game on a NULL. */
 #include <malloc.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -31,7 +29,7 @@ static void *gpu_lazy( size_t align, size_t size )
     return p;
 }
 
-/* Largest block malloc still gives, in KB. Above 512 KB mimalloc takes just the 64 KB units it needs. */
+/* Largest block malloc still gives, in KB. */
 static size_t heap_largest_kb(void)
 {
     size_t kb;
@@ -85,7 +83,7 @@ void *hz_gpu_memalign_r( struct _reent *r, size_t align, size_t size )
     return hz_gpu_memalign( align, size );
 }
 
-/* 1 MB and up go to the lazy region too: the driver may take segments this way */
+/* the driver may take big blocks this way too */
 void *hz_gpu_malloc( size_t size )
 {
     void *p = gpu_lazy( 0, size );

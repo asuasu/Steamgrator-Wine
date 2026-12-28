@@ -458,8 +458,7 @@ bool media_converter_init(void)
             "protonmediaconverter", GST_DEBUG_FG_YELLOW, "Proton media converter");
 
 #ifdef __horizon__
-    /* Proton's converters need Steam's transcoded copies and play a blank stream without them.
-     * GStreamer decodes the originals here, so leave them unregistered. */
+    /* Proton's converters need Steam's transcoded copies. GStreamer plays the originals here. */
     return true;
 #endif
 

@@ -1073,7 +1073,7 @@ HRESULT mpeg_layer3_decoder_create(IUnknown *outer, IUnknown **out)
     return hr;
 }
 
-/* quartz's CLSID_Colour through videoconvert: wrapping colorcnv's DMO gives a filter without pins. */
+/* CLSID_Colour through videoconvert, colorcnv's DMO has no pins. */
 static HRESULT color_converter_sink_query_accept(struct transform *filter, const AM_MEDIA_TYPE *mt)
 {
     struct wg_format format;

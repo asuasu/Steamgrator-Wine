@@ -1116,6 +1116,9 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
 /***********************************************************************
  *           pthread_exit_wrapper
  */
+#ifdef __horizon__
+extern void horizon_main_thread_done(void);  /* nro_main.c */
+#endif
 static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
     close( ntdll_get_thread_data()->alert_fd );
@@ -1124,6 +1127,7 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
     close( ntdll_get_thread_data()->reply_fd );
     close( ntdll_get_thread_data()->request_fd );
 #ifdef __horizon__
+    horizon_main_thread_done();
     hz_thread_detach();
 #endif
     pthread_exit( UIntToPtr(status) );
@@ -1135,6 +1139,9 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
  *
  * Startup routine for a newly created thread.
  */
+#ifdef __horizon__
+extern void horizon_use_kernel_stack( struct ntdll_thread_data *thread_data );  /* signal_arm64.c */
+#endif
 static void start_thread( TEB *teb )
 {
     struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
@@ -1145,10 +1152,13 @@ static void start_thread( TEB *teb )
     thread_data->pthread_id = pthread_self();
     pthread_setspecific( teb_key, teb );
 #ifdef __horizon__
-    /* lets nro_main pause this thread at exit, before the memory goes away */
+    /* so nro_main can pause it at exit */
     hz_thread_attach();
 #endif
     server_init_thread( thread_data->start, &suspend );
+#ifdef __horizon__
+    horizon_use_kernel_stack( thread_data );
+#endif
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
 }
 
@@ -1465,8 +1475,7 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     pthread_attr_init( &pthread_attr );
 #ifdef __horizon__
-    /* threadCreate can't map a stack from the arena, so the pthread gets a small one of its own.
-     * It is only used until signal_start_thread moves to the kernel stack. */
+    /* Only used until signal_start_thread moves to the kernel stack. */
     pthread_attr_setstacksize( &pthread_attr, 0x10000 );
 #else
     pthread_attr_setstack( &pthread_attr, thread_data->kernel_stack, kernel_stack_size );
@@ -1512,8 +1521,7 @@ void abort_thread( int status )
 void abort_process( int status )
 {
 #ifdef __horizon__
-    /* _exit skips the atexit handlers: other threads would still run without the SD, and the next program would
-     * never start. */
+    /* _exit would skip the atexit handlers and the next program would never start */
     process_exit_wrapper( get_unix_exit_code( status ));
 #endif
     _exit( get_unix_exit_code( status ));
@@ -1538,7 +1546,13 @@ static DECLSPEC_NORETURN void exit_thread( int status )
 
         if (thread_data->pthread_id)
         {
+#ifdef __horizon__
+            pthread_t id = thread_data->pthread_id;
+            thread_data->pthread_id = HORIZON_JOINED;  /* horizon_running_threads must not look at it any more */
+            pthread_join( id, NULL );
+#else
             pthread_join( thread_data->pthread_id, NULL );
+#endif
             virtual_free_teb( teb );
         }
     }
@@ -1718,8 +1732,7 @@ NTSTATUS WINAPI NtSuspendThread( HANDLE handle, ULONG *ret_count )
     if (ret == STATUS_PENDING && wait_handle)
     {
 #ifdef __horizon__
-        /* A thread blocked in a unix call never completes its suspend (no signals). Wait a while, then report it
-         * suspended: it stops at its next suspend point. */
+        /* A thread in a unix call can't stop. Wait a while, it stops later. */
         LARGE_INTEGER timeout = { .QuadPart = -500 * 10000 };
         THREAD_BASIC_INFORMATION info;
 
@@ -1936,7 +1949,7 @@ NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, USHORT ma
 
 #ifdef __horizon__
         {
-            /* the thread gives its context when it stops: log it when that takes long */
+            /* log when that takes long */
             LARGE_INTEGER timeout = { .QuadPart = -2000 * 10000 };
             unsigned int waited = 0;
             while (NtWaitForSingleObject( context_handle, FALSE, &timeout ) == STATUS_TIMEOUT)

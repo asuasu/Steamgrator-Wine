@@ -1,6 +1,5 @@
-/* Reads fex-preset.txt, or the game's own file from SG_GAME_SETTINGS. env.txt wins over both.
- * FEX reads its config once per process, so changes apply at the next launch.
- * GuestNullChecks, CooperativeSuspend and SMCChecks=mtrack are left out on purpose: faults can't be caught here. */
+/* Reads the app's settings for the game. env.txt wins over them. Options that need memory faults are left out
+ * on purpose. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,10 +10,10 @@ void horizon_audio_load_chime(void);
 
 #define PRESET_FILE "sdmc:/steamgrator/wine/fex-preset.txt"
 
-enum { ACCEL_SAFE, ACCEL_FAST, ACCEL_FASTEST, ACCEL_COUNT };
-static const char *const preset_names[ACCEL_COUNT] = { "safe", "fast", "fastest" };
+enum { ACCEL_SAFE, ACCEL_FAST, ACCEL_FASTEST, ACCEL_UNSAFE, ACCEL_COUNT };
+static const char *const preset_names[ACCEL_COUNT] = { "safe", "fast", "fastest", "unsafe" };
 /* only for files without a "lender=" line (the app always writes one) */
-static const int preset_lender[ACCEL_COUNT] = { 0, 1, 1 };
+static const int preset_lender[ACCEL_COUNT] = { 0, 1, 1, 1 };
 
 static const struct
 {
@@ -23,23 +22,26 @@ static const struct
     const char *allowed;              /* '|' separated; NULL: a number */
 } options[] =
 {
-    { "TSOEnabled",            { "1", "1", "0" },                "0|1" },
-    { "VectorTSOEnabled",      { "1", "0", "0" },                "0|1" },
-    { "MemcpySetTSOEnabled",   { "1", "0", "0" },                "0|1" },
-    { "HalfBarrierTSOEnabled", { "1", "1", "1" },                "0|1" },
-    { "TSOBackpatchPadding",   { "1", "0", "0" },                "0|1" },
-    { "VolatileMetadata",      { "1", "1", "1" },                "0|1" },
-    { "X87ReducedPrecision",   { "0", "0", "1" },                "0|1" },
-    { "Multiblock",            { "1", "1", "1" },                "0|1" },
-    { "MaxInst",               { "5000", "5000", "5000" },       NULL },
-    { "SMCChecks",             { "wxfull", "wximage", "wximage" }, "wximage|wxfull|full|none" },
-    { "DisableL2Cache",        { "1", "1", "1" },                "0|1" },
-    { "DynamicL1Cache",        { "1", "1", "1" },                "0|1" },
-    { "ABILocalFlags",         { "0", "1", "1" },                "0|1" },
-    { "CallRetStackKB",        { "4096", "2048", "2048" },       "256|512|1024|2048|4096" },
-    { "CallRetRing",           { "1", "1", "1" },                "0|1" },
-    { "RetMissDispatch",       { "1", "1", "1" },                "0|1" },
-    { "BlockHeaderLookup",     { "1", "1", "1" },                "0|1" },
+    { "TSOEnabled",            { "1", "1", "1", "0" },                         "0|1" },
+    { "VectorTSOEnabled",      { "1", "0", "0", "0" },                         "0|1" },
+    { "MemcpySetTSOEnabled",   { "1", "0", "0", "0" },                         "0|1" },
+    /* not in the app, only for older files */
+    { "HalfBarrierTSOEnabled", { "1", "1", "1", "1" },                         "0|1" },
+    { "TSOBackpatchPadding",   { "0", "0", "0", "0" },                         "0|1" },
+    { "VolatileMetadata",      { "1", "1", "1", "1" },                         "0|1" },
+    { "X87ReducedPrecision",   { "0", "0", "1", "1" },                         "0|1" },
+    { "Multiblock",            { "1", "1", "1", "1" },                         "0|1" },
+    { "MaxInst",               { "5000", "5000", "5000", "5000" },             NULL },
+    { "SMCChecks",             { "wxfull", "wximage", "wximage", "wximage" },  "wximage|wxfull|full|none" },
+    /* 0: a null access ends the game */
+    { "GuestNullChecks",       { "1", "1", "1", "0" },                         "0|1" },
+    { "DisableL2Cache",        { "1", "1", "1", "1" },                         "0|1" },
+    { "DynamicL1Cache",        { "1", "1", "1", "1" },                         "0|1" },
+    { "ABILocalFlags",         { "0", "1", "1", "1" },                         "0|1" },
+    { "CallRetStackKB",        { "4096", "2048", "2048", "2048" },             "256|512|1024|2048|4096" },
+    { "CallRetRing",           { "1", "1", "1", "1" },                         "0|1" },
+    { "RetMissDispatch",       { "1", "1", "1", "1" },                         "0|1" },
+    { "BlockHeaderLookup",     { "1", "1", "1", "1" },                         "0|1" },
 };
 #define NUM_OPTIONS (sizeof(options) / sizeof(options[0]))
 
@@ -81,7 +83,7 @@ void horizon_accel_startup(void)
     char values[NUM_OPTIONS][16];
     char hud[8] = "off", gpu_memory[8] = "2048", corner[4] = "br";
     int preset = ACCEL_FAST, custom = 0, lender = -1, from_file = 0, lender_pos = HZ_LEND_POS_END, compilers = 2;
-    int lazy_reserve = 1, extended_reserve = 0, video_pool = 1, video_sysmem = -1, lender_max_mb = 3072, kernel_stack_kb = 0, old_stacks = 1, old_lender_pos = 1;
+    int lazy_reserve = 1, extended_reserve = 0, video_pool = 1, video_sysmem = -1, parallel_wake = -1, lender_max_mb = 3072, kernel_stack_kb = 0, old_stacks = 1, old_lender_pos = 1;
     size_t i, len;
     const char *path = getenv( "SG_GAME_SETTINGS" );
     FILE *f = path && *path ? fopen( path, "r" ) : NULL;
@@ -136,8 +138,10 @@ void horizon_accel_startup(void)
             }
             else if (!strncmp( line, "mem.lazy_reserve=", 17 )) lazy_reserve = strcmp( line + 17, "0" ) != 0;
             else if (!strncmp( line, "mem.extended_reserve=", 21 )) extended_reserve = !strcmp( line + 21, "1" );
+            else if (!strcmp( line, "launch.parallel_programs=1" )) setenv( "SG_PROCESSES", "1", 0 );  /* env.txt wins */
             else if (!strncmp( line, "mem.video_pool=", 15 )) video_pool = strcmp( line + 15, "0" ) != 0;
             else if (!strncmp( line, "video.system_memory=", 20 )) video_sysmem = !strcmp( line + 20, "1" );
+            else if (!strncmp( line, "sync.parallel_wake=", 19 )) parallel_wake = !strcmp( line + 19, "1" );
             else if (!strncmp( line, "input.hid_pad=", 14 ))
             {
                 /* auto: nro_main.c decides (on for Unity games) */
@@ -184,7 +188,7 @@ void horizon_accel_startup(void)
         }
         fclose( f );
     }
-    /* Older files hold every value, chosen or not: there the old defaults mean "default". Same in the app. */
+    /* Older files hold every value, so the old defaults mean "default". Same in the app. */
     if (old_stacks)
     {
         for (i = 0; i < NUM_OPTIONS; i++)
@@ -195,6 +199,7 @@ void horizon_accel_startup(void)
     if (!kernel_stack_kb) kernel_stack_kb = preset == ACCEL_SAFE ? 1024 : 512;
     if (lender < 0) lender = preset_lender[preset];
     if (video_sysmem < 0) video_sysmem = preset == ACCEL_SAFE;
+    if (parallel_wake < 0) parallel_wake = preset >= ACCEL_FASTEST;
 
     summary[0] = 0;
     for (i = 0; i < NUM_OPTIONS; i++)
@@ -212,7 +217,7 @@ void horizon_accel_startup(void)
     }
     /* no overwrite: env.txt wins */
     if (strcmp( hud, "off" )) setenv( "DXVK_HUD", strcmp( hud, "fps" ) ? "fps,frametimes,gpuload,compiler,memory" : "fps", 0 );
-    /* OpenGL goes through Zink, which has its own HUD. No cpu graph: it needs /proc/stat. */
+    /* OpenGL goes through Zink, which has its own HUD */
     if (strcmp( hud, "off" )) setenv( "GALLIUM_HUD", strcmp( hud, "fps" ) ? "fps,frametime" : "fps", 0 );
     if (!strcmp( gpu_memory, "auto" ))
         snprintf( dxvk_config, sizeof(dxvk_config), "dxvk.numCompilerThreads = %d", compilers );
@@ -226,6 +231,10 @@ void horizon_accel_startup(void)
     setenv( "HZ_MEDIA_LAZY", video_pool ? "1" : "0", 0 );  /* env.txt wins */
     setenv( "WINE_HORIZON_VIDEO_SYSMEM", video_sysmem ? "1" : "0", 0 );  /* env.txt wins */
     if (video_sysmem) fprintf( stderr, "nro: compatible video mode on (video.system_memory=1)\n" );
+    setenv( "WINE_HORIZON_PARALLEL_WAKE", parallel_wake ? "1" : "0", 0 );  /* env.txt wins */
+    parallel_wake = !strcmp( getenv( "WINE_HORIZON_PARALLEL_WAKE" ), "1" );
+    hz_ntsync_set_parallel_wake( parallel_wake );
+    fprintf( stderr, "nro: parallel thread wake %s\n", parallel_wake ? "on" : "off" );
     if (extended_reserve) setenv( "HZ_LAZY_VA_GB", "96", 0 );  /* before the first mmap; env.txt wins */
     {
         char kb[16];

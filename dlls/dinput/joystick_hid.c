@@ -1790,7 +1790,7 @@ static HRESULT hid_joystick_device_try_open( WCHAR *path, HANDLE *device, PHIDP_
     BOOL override;
     USHORT count;
 
-    /* Horizon: skip the console pad's HID device, DirectInput already has it through XInput */
+    /* the console pad already comes through XInput */
     if (!wcsnicmp( path, L"\\\\?\\HID#VID_045E&PID_028E&IG_00#", 32 )) return E_FAIL;
 
     device_file = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,

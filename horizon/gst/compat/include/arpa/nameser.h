@@ -1,4 +1,4 @@
-/* newlib and libounce have none and GIO wants the DNS constants. There is no resolver, res_query fails. */
+/* GIO wants the DNS constants. There is no resolver, res_query fails. */
 #ifndef HZ_COMPAT_ARPA_NAMESER_H
 #define HZ_COMPAT_ARPA_NAMESER_H
 

@@ -1,4 +1,4 @@
-From 4da58c461c56760650dea14654ac89d4fced2589 Mon Sep 17 00:00:00 2001
+From d5ed04c212241086ece2ae7601f6aa0e8835a917 Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 03:07:08 -0300
 Subject: [PATCH 02/14] FEXCore/Windows: SMCChecks=wxfull, fault-free
@@ -31,10 +31,10 @@ in RWX memory (inline SMC within one block) runs the stale translation
 once, until its next entry.
 ---
  .../Source/Interface/Config/Config.json.in    |  3 +-
- FEXCore/Source/Interface/Core/Core.cpp        | 45 +++++++++++++++++++
- FEXCore/include/FEXCore/Config/Config.h       |  6 +++
- Source/Windows/Common/InvalidationTracker.cpp |  4 +-
- 4 files changed, 56 insertions(+), 2 deletions(-)
+ FEXCore/Source/Interface/Core/Core.cpp        | 43 +++++++++++++++++++
+ FEXCore/include/FEXCore/Config/Config.h       |  4 ++
+ Source/Windows/Common/InvalidationTracker.cpp |  3 +-
+ 4 files changed, 51 insertions(+), 2 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 index 6bd89a1e5..04c2d8970 100644
@@ -51,15 +51,14 @@ index 6bd89a1e5..04c2d8970 100644
        },
        "TSOEnabled": {
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 9340b627b..f5ca53278 100644
+index 9340b627b..4d85d2682 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -591,6 +591,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -591,6 +591,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
          }
        }
  
-+      // With SMCChecks=wxfull, blocks whose guest code lives in writable+executable memory are hash-validated
-+      // as a whole on entry; other code relies only on explicit invalidation by the frontend.
++      // With SMCChecks=wxfull, only code in writable memory is checked on entry.
 +      bool ValidateWholeBlock = false;
 +      if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL && !Block.ForceFullSMCDetection && Block.Size) {
 +        ValidateWholeBlock = SyscallHandler->QueryGuestExecutableRange(Thread, Block.Entry).Writable ||
@@ -69,7 +68,7 @@ index 9340b627b..f5ca53278 100644
        // Set the block entry point
        Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
  
-@@ -671,6 +679,43 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -671,6 +678,42 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
  
            auto NextOpBlock = Thread->OpDispatcher->CreateNewCodeBlockAfter(CurrentBlock);
  
@@ -77,8 +76,7 @@ index 9340b627b..f5ca53278 100644
 +          Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
 +          Thread->OpDispatcher->StartNewBlock();
 +        } else if (ValidateWholeBlock && i == 0) {
-+          // One check covering every byte of this decoded block, before its first instruction executes.
-+          // ValidateCode handles at most 255 bytes, so chain chunked checks and OR the results.
++          // One check for the whole block. ValidateCode takes 255 bytes at most, so split it.
 +          constexpr uint64_t MaxChunk = 248;
 +          IR::Ref CodeChanged {};
 +          for (uint64_t ChunkOffset = 0; ChunkOffset < Block.Size; ChunkOffset += MaxChunk) {
@@ -103,7 +101,7 @@ index 9340b627b..f5ca53278 100644
 +          Thread->OpDispatcher->SetCurrentCodeBlock(CodeWasChangedBlock);
 +          Thread->OpDispatcher->StartNewBlock();
 +
-+          // Nothing of this block has executed yet: drop the whole compiled unit and restart at the block entry.
++          // Nothing has run yet, so drop the block and start again.
 +          auto EntryToInvalidate = Thread->OpDispatcher->_EntrypointOffset(GPRSize, 0);
 +          auto NewRIP = Thread->OpDispatcher->_EntrypointOffset(GPRSize, Block.Entry - GuestRIP);
 +          Thread->OpDispatcher->_ThreadRemoveCodeEntry(EntryToInvalidate, NewRIP);
@@ -114,7 +112,7 @@ index 9340b627b..f5ca53278 100644
            Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
            Thread->OpDispatcher->StartNewBlock();
 diff --git a/FEXCore/include/FEXCore/Config/Config.h b/FEXCore/include/FEXCore/Config/Config.h
-index 76428de07..22339e63b 100644
+index 76428de07..deae505a1 100644
 --- a/FEXCore/include/FEXCore/Config/Config.h
 +++ b/FEXCore/include/FEXCore/Config/Config.h
 @@ -25,6 +25,8 @@ namespace Handler {
@@ -126,28 +124,25 @@ index 76428de07..22339e63b 100644
      }
      return "0";
    }
-@@ -46,6 +48,10 @@ enum ConfigSMCChecks {
+@@ -46,6 +48,8 @@ enum ConfigSMCChecks {
    CONFIG_SMC_NONE,
    CONFIG_SMC_MTRACK,
    CONFIG_SMC_FULL,
-+  // Hash-validate blocks only when their guest code lives in writable+executable memory. Everything else relies on
-+  // explicit invalidation (NtProtectVirtualMemory, NtFreeVirtualMemory, NtFlushInstructionCache, ...). Never write-protects
-+  // guest pages, so it works on hosts that can't deliver memory faults to the process.
++  // Checks only writable code and never protects pages, for hosts that can't catch faults.
 +  CONFIG_SMC_WXFULL,
  };
  
  enum class LayerType {
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 155403d35..8d8b5f72f 100644
+index 155403d35..4d746a335 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
-@@ -15,7 +15,9 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+@@ -15,7 +15,8 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
    : CTX {CTX}
    , Threads {Threads} {
    FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
 -  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
-+  // wxfull: writable+executable code is hash-validated by the JIT, so guest pages are never write-protected
-+  // (hosts like Horizon can't deliver the resulting write faults). Explicit invalidation stays active.
++  // wxfull: the JIT checks writable code, so pages are never write-protected.
 +  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE || SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL);
  
    MEMORY_BASIC_INFORMATION Info;

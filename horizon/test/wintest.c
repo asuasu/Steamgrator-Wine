@@ -1,7 +1,6 @@
-/* Win32 test battery. Each test is logged before it runs, so a crash names it; risky ones go last.
- * Only kernel32 at link time, so a missing DLL is a FAIL line. No CRT: no stack arrays over 4 KiB.
- *   x86_64-w64-mingw32-clang -O2 -nostdlib -e entry -o wintest.exe wintest.c -lkernel32
- * The exit code is the number of failures. */
+/* Win32 tests. Each one is logged before it runs, so a crash names it. No CRT and only kernel32 at link time,
+ * so a missing DLL is a FAIL.
+ * x86_64-w64-mingw32-clang -O2 -nostdlib -e entry -o wintest.exe wintest.c -lkernel32 */
 #include <winsock2.h>  /* types only, the functions come from GetProcAddress */
 #include <windows.h>
 #include <intrin.h>
@@ -174,8 +173,7 @@ static void test_cpu(void)
     put_i( t1 - t0 ); put( " us" ); flush();
 }
 
-/* Measures FEX's null checks: run with FEX_GUESTNULLCHECKS=1 and =0 and compare.
- * The volatile sink keeps the loops from being optimized away. */
+/* Measures FEX's null checks: run with FEX_GUESTNULLCHECKS=1 and =0. */
 struct node { struct node *next; unsigned pad[14]; };
 struct item { int x, y, z, w; };
 static volatile unsigned long long bench_sink;
@@ -677,7 +675,7 @@ static LRESULT CALLBACK test_wndproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp 
     if (!p_def) p_def = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), "DefWindowProcA" );
     if (msg == WM_GETMINMAXINFO)
     {
-        /* check what the 64-bit side sent, ptMinTrackSize once came back as garbage */
+        /* ptMinTrackSize once came back as garbage */
         const MINMAXINFO *mm = (const MINMAXINFO *)lp;
         LRESULT r;
         put( "INFO WM_GETMINMAXINFO in: max " ); put_i( mm->ptMaxSize.x ); put( "x" ); put_i( mm->ptMaxSize.y );
@@ -881,7 +879,7 @@ static void test_null_read(void)
     LONG before = veh_hits;
     unsigned v = 0;
 
-    /* Last: without FEX's guest null check the process dies here */
+    /* last, without the null check it ends here */
     /* FEX_GUESTNULLCHECKS=0: the read would really fault */
     {
         char val[8];

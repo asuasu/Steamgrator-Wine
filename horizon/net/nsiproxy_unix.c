@@ -1,22 +1,6 @@
 /*
- * nsiproxy.sys unixlib for Horizon (Nintendo Switch 2)
- *
- * Replaces Wine's dlls/nsiproxy.sys/{nsi,ndis,ip,tcp,udp,icmp_echo}.c, which read /proc, sysctl,
- * netlink and getifaddrs: Horizon has none of them. The console has one network interface (Wi-Fi, or
- * the dock's LAN), which nifm describes (horizon/src/horizon_unixlibs_net.c), plus loopback:
- *
- *   index 1  loopback   127.0.0.1/8
- *   index 2  the console's Wi-Fi/LAN: nifm's address, mask, gateway, MTU, link state; set:cal's MAC
- *
- * Tables: NDIS interface info and index -> LUID; IPv4 unicast, interface, forward (loopback routes,
- * the subnet, the default route), compartment; IP/ICMP statistics as zeros. No IPv6 on the console:
- * the IPv6 tables are empty. TCP/UDP connection tables are empty (the sockets live in libnx, not in a
- * kernel Wine can list), their statistics zeros. ICMP echo and change notifications are not supported.
- *
- * The dispatch and the table semantics (sizes, count, STATUS_BUFFER_OVERFLOW) are those of Wine's
- * nsi.c, so iphlpapi sees what it sees on Linux. Called by nsi.dll directly (patch 0041: no
- * winedevice.exe in one process), 32-bit nsi.dll through the wow64 table below. Horizon cannot catch
- * a memory fault: every pointer and size from the caller is checked before use.
+ * nsiproxy.sys for Horizon, which has no /proc or netlink. One network interface plus loopback. The IPv6, TCP
+ * and UDP tables are always empty.
  *
  * Copyright 2021 Huw Davies (the table layouts and fill rules follow Wine's nsiproxy.sys)
  *
@@ -65,7 +49,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
 
-/* local copies: all unixlibs link into one NRO, so these can't be global */
+/* local copies, everything links into one NRO */
 #define HZ_NPI_MS_MODULEID(n) \
     { sizeof(NPI_MODULEID), MIT_GUID, { { 0xeb004a00 + (n), 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } } } }
 static const NPI_MODULEID hz_ipv4_moduleid = HZ_NPI_MS_MODULEID( 0x00 );
@@ -139,8 +123,7 @@ static void init_iface( struct iface *e, UINT index, UINT type, const char *alia
     e->descr = descr;
 }
 
-/* The console's interface is listed even when down, as Windows does.
- * Always Ethernet: the LUID stays the same between Wi-Fi and dock, and some games want an Ethernet adapter. */
+/* Listed even when down, like Windows. Always Ethernet, some games want it. */
 static void get_snapshot( struct snapshot *snap )
 {
     struct horizon_net_info info;
@@ -176,7 +159,7 @@ static void get_snapshot( struct snapshot *snap )
     {
         e->oper_status = IfOperStatusUp;
         e->media_state = MediaConnectStateConnected;
-        /* some applications check for link speed >= 1000000 (Wine's ndis.c) */
+        /* some applications check for link speed >= 1000000 */
         e->speed = info.wireless ? 300000000 : 1000000000;
     }
     else
@@ -420,7 +403,7 @@ static NTSTATUS ipv6_cmpt_get_all_parameters( const void *key, UINT key_size, vo
     return ip_cmpt_get_all_parameters( FALSE, key, rw_data, dynamic_data );
 }
 
-/* The stack exposes no statistics. Zeros, because failing would break GetIpStatistics/GetIcmpStatistics. */
+/* No statistics, but failing would break GetIpStatistics. */
 static NTSTATUS ip_icmpstats_get_all_parameters( const void *key, UINT key_size, void *rw_data, UINT rw_size,
                                                  void *dynamic_data, UINT dynamic_size, void *static_data, UINT static_size )
 {
@@ -594,7 +577,7 @@ static NTSTATUS ipv4_unicast_get_all_parameters( const void *key, UINT key_size,
     return STATUS_SUCCESS;
 }
 
-/* same rows as Wine on Linux: two loopback routes, the subnet, the default route */
+/* same rows as Wine on Linux */
 struct ipv4_route
 {
     const struct iface *e;
@@ -705,7 +688,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
     return enum_done( &ctx, count );
 }
 
-/* always empty: no IPv6, no readable ARP cache, and sockets live in the BSD service */
+/* always empty */
 static NTSTATUS empty_enumerate_all( void *key_data, UINT key_size, void *rw_data, UINT rw_size,
                                      void *dynamic_data, UINT dynamic_size,
                                      void *static_data, UINT static_size, UINT_PTR *count )
@@ -934,7 +917,7 @@ static const struct module_table *get_module_table( const NPI_MODULEID *id, UINT
     return NULL;
 }
 
-/* Wine's nsi.c plus pointer checks, since faults can't be caught here */
+/* Wine's nsi.c plus pointer checks */
 
 static NTSTATUS nsi_enumerate_all_ex( struct nsi_enumerate_all_ex *params )
 {
@@ -1065,8 +1048,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     unix_nsi_get_notification,
 };
 
-/* a 32-bit nsi.dll calls this unixlib directly here, with 32-bit pointers in the params.
- * Table rows have the same layout in both. */
+/* 32-bit nsi.dll calls this directly. Table rows are the same in both. */
 
 typedef ULONG PTR32;
 

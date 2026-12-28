@@ -9,7 +9,7 @@
 
 int main(void)
 {
-    /* dev_t is a signed short and wineserver does dev % DEVICE_HASH_SIZE, so keep it positive */
+    /* dev_t is signed and the server uses %, so keep it positive */
     assert( (short)identity_dev( 0xffff0000u ) > 0 && (short)identity_dev( 0x80000000u ) > 0 );
     assert( identity_dev( 0 ) == 1 && identity_dev( 0x80000000u ) == 1 );
     assert( ID( "/steamgrator/wine", NULL ) == ID( "sdmc:/steamgrator/wine/", NULL ) );

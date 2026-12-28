@@ -1,6 +1,5 @@
-/* libnx leaves st_dev/st_ino at 0, but Wine identifies files by them, so hash the canonical path.
- * A renamed file gets a new identity, and two paths may collide.
- * Also lets a file be open twice while written, which Horizon's FS refuses. Build without -include horizon.h. */
+/* libnx gives no file ids and Wine needs them, so hash the path. Also lets a file be open twice while
+ * written. Build without -include horizon.h. */
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -64,7 +63,7 @@ uint32_t horizon_path_identity( const char *path, const char *cwd )
     return canonical_hash( buf, canonical_path( path, cwd, buf ) );
 }
 
-/* dev_t is a signed 16-bit and the wineserver uses it with %, so keep it positive and never 0 */
+/* dev_t is signed 16-bit and the server uses %, so keep it positive */
 static unsigned int identity_dev( uint32_t id )
 {
     unsigned int dev = (id >> 16) & 0x7fff;
@@ -90,9 +89,8 @@ static uint32_t identity( const char *path )
     return horizon_path_identity( path, getcwd( cwd, sizeof(cwd) ) );
 }
 
-/* Opens of a file being written share one FsFile session, each with its own position and flags.
- * The real open is always read+write so later ones can use it.
- * TODO: a file open for reading, then opened for writing, is still refused. */
+/* Everyone who opens a file being written shares one session. TODO: open for reading, then for writing, is
+ * still refused. */
 #define FSDEV_SIZE   0x40   /* the layout checked below */
 #define FSDEV_FLAGS  0x10
 #define FSDEV_OFFSET 0x18
@@ -247,7 +245,7 @@ static int ident_lstat( struct _reent *r, const char *path, struct stat *st )
     return stat_path( r, sdmc_orig->lstat_r ? sdmc_orig->lstat_r : sdmc_orig->stat_r, path, st );
 }
 
-/* 0, or -1. Call before anything copies the sdmc devoptab (horizon_dosdevices_init). */
+/* 0, or -1. Call before horizon_dosdevices_init */
 int horizon_identity_init(void)
 {
     if (!(sdmc_orig = GetDeviceOpTab( "sdmc" ))) return -1;

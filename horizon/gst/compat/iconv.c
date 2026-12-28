@@ -1,6 +1,4 @@
-/* newlib ships <iconv.h> without an implementation and GLib needs one.
- * Handles Unicode and the single-byte sets media tags use. //IGNORE skips what doesn't fit, else EILSEQ like
- * glibc. */
+/* newlib has <iconv.h> but no iconv, and GLib needs one. Only Unicode and the sets media tags use. */
 #include <errno.h>
 #include <iconv.h>
 #include <stdint.h>

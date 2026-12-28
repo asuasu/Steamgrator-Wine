@@ -62,9 +62,43 @@ static void *waiter_main(void *p)
     return NULL;
 }
 
-int main(void)
+/* like a game's jobs: wake every worker, then spin until all are idle */
+enum { WORKERS = 5 };
+static int pool_sem;
+static volatile LONG pool_idle, pool_quit;
+static void *pool_main(void *p)
+{
+    uint32_t idx, owner = (uint32_t)(uintptr_t)p;
+    for (;;) {
+        InterlockedIncrement(&pool_idle);
+        assert(wait_objs(0, &pool_sem, 1, 0, owner, -1, &idx) == 0);
+        if (pool_quit) return NULL;
+    }
+}
+
+/* all the ways out of a wait at once */
+static int st_sem, st_ev;
+static volatile LONG st_taken, st_stop;
+static void *stress_main(void *p)
+{
+    uint32_t idx, prev, owner = (uint32_t)(uintptr_t)p;
+    int twice[3] = { st_sem, st_ev, st_sem }, both[2] = { st_sem, st_ev };
+    for (unsigned i = owner; !st_stop; i++) {
+        int all = i % 4 == 0;
+        int r = all ? wait_objs(1, both, 2, 0, owner, (int)(i % 3), &idx) : wait_objs(0, twice, 3, 0, owner, (int)(i % 3), &idx);
+        if (r) assert(errno == ETIMEDOUT || errno == EINTR);
+        else if (all || idx != 1) InterlockedIncrement(&st_taken);
+        if (!r && all) assert(hz_ntsync_ioctl(st_ev, HZ_NTSYNC_EVENT_SET, &prev) == 0);
+    }
+    return NULL;
+}
+
+static void run(int parallel)
 {
     uint32_t idx, prev;
+    printf("parallel wake %s\n", parallel ? "on" : "off");
+    hz_ntsync_set_parallel_wake(parallel);
+    pool_idle = pool_quit = st_stop = st_taken = 0;
     hz_ntsync_set_clocks(now_ns, now_ns);
     dev = hz_ntsync_open();
     assert(dev >= 0 && hz_is_ntsync_fd(dev));
@@ -285,7 +319,63 @@ int main(void)
         PASS("interrupt: a blocked wait gets EINTR, a running thread's next wait too");
     }
 
+    {
+        enum { ROUNDS = 20000 };
+        HANDLE t[WORKERS];
+        pool_sem = mk_sem(0, WORKERS);
+        for (int i = 0; i < WORKERS; i++) t[i] = test_start(pool_main, (void *)(uintptr_t)(i + 1));
+        uint64_t t0 = 0;
+        for (int i = 0; i <= ROUNDS; i++) {
+            while (pool_idle != WORKERS) YieldProcessor();
+            if (!i) t0 = now_ns();
+            if (i == ROUNDS) break;
+            pool_idle = 0;
+            uint32_t n = WORKERS;
+            /* the last round's tokens may still be there */
+            while (hz_ntsync_ioctl(pool_sem, HZ_NTSYNC_SEM_RELEASE, &n)) { assert(errno == EOVERFLOW); n = WORKERS; }
+        }
+        double us = (double)(now_ns() - t0) / 1000 / ROUNDS;
+        pool_quit = 1;
+        uint32_t n = WORKERS;
+        assert(hz_ntsync_ioctl(pool_sem, HZ_NTSYNC_SEM_RELEASE, &n) == 0);
+        for (int i = 0; i < WORKERS; i++) test_join(t[i]);
+        hz_close(pool_sem);
+        printf("job pool: %.1f us per round\n", us);
+        PASS("job pool: no wake lost");
+    }
+
+    {
+        enum { THREADS = 8 };
+        HANDLE t[THREADS];
+        LONG given = 0;
+        st_sem = mk_sem(0, 1000000);
+        st_ev = mk_event(0, 0);
+        for (int i = 0; i < THREADS; i++) t[i] = test_start(stress_main, (void *)(uintptr_t)(i + 1));
+        for (uint64_t end = now_ns() + 3000000000u, i = 0; now_ns() < end; i++) {
+            uint32_t n = 1 + (uint32_t)(i % 3);
+            given += (LONG)n;
+            assert(hz_ntsync_ioctl(st_sem, HZ_NTSYNC_SEM_RELEASE, &n) == 0);
+            if (i % 5 == 0) assert(hz_ntsync_ioctl(st_ev, i % 2 ? HZ_NTSYNC_EVENT_PULSE : HZ_NTSYNC_EVENT_SET, &prev) == 0);
+            if (i % 7 == 0) assert(hz_ntsync_interrupt((uint64_t)GetThreadId(t[i % THREADS])) == 0);
+            while (given - st_taken > 64) YieldProcessor();
+        }
+        st_stop = 1;
+        for (int i = 0; i < THREADS; i++) test_join(t[i]);
+        struct hz_ntsync_sem_args s;
+        assert(hz_ntsync_ioctl(st_sem, HZ_NTSYNC_SEM_READ, &s) == 0);
+        assert((LONG)s.count + st_taken == given && given > 1000);
+        hz_close(st_sem); hz_close(st_ev);
+        printf("stress: %ld tokens\n", given);
+        PASS("stress: no token lost or taken twice");
+    }
+
     hz_close(dev);
+}
+
+int main(void)
+{
+    run(0);
+    run(1);
     printf("ntsync: all passed\n");
     return 0;
 }

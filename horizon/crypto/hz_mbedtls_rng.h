@@ -1,5 +1,4 @@
-/* Random source for the mbedTLS unix sides. No weaker fallback: if csrng fails, the operation fails.
- * mbedTLS is built without MBEDTLS_THREADING_C, so the DRBG has its own mutex. */
+/* No weaker fallback: if csrng fails, the operation fails. */
 #ifndef HZ_MBEDTLS_RNG_H
 #define HZ_MBEDTLS_RNG_H
 

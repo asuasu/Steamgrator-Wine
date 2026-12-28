@@ -1,4 +1,4 @@
-/* a reservation with a commit budget stands in for the Horizon pool (HZ_LAZY=1, HZ_LAZY_MB=8) */
+/* HZ_LAZY=1 with 8 MB stands in for the console's memory */
 #include "test.h"
 
 #define PG HZ_PAGE_SIZE
@@ -191,7 +191,7 @@ int main(void)
     assert(hz_munmap(big, 6 * MB) == 0 && hz_munmap(other, 3 * MB) == 0 && hz_lent_bytes() == 0);
     PASS("a page written after the scan is not lent");
 
-    /* a lend that finds nothing stops lending until HZ_LEND_RESUME_MB are freed */
+    /* stops lending until enough memory is freed */
     {
         char *small1 = r + 800 * MB, *small2 = r + 810 * MB;
         size_t blen = base_free - 2 * MB; /* the pool is empty after these */

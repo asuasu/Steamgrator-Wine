@@ -1,6 +1,5 @@
-/* bcrypt unix side for Horizon, on mbedTLS 2.28 instead of GnuTLS. Same call tables and blob formats as gnutls.c.
- * No CCM, RC4 or DSA. mbedTLS has no MBEDTLS_THREADING_C, so one lock serializes the public-key operations.
- * Horizon can't catch memory faults: check every blob length here, even if the PE side already did. */
+/* bcrypt's unix side on mbedTLS 2.28, same formats as gnutls.c. No CCM, RC4 or DSA. Check every length here,
+ * a memory fault ends the game. */
 
 #if 0
 #pragma makedep unix
@@ -59,7 +58,7 @@ struct sym_state
     mbedtls_aes_context aes_enc, aes_dec;
     mbedtls_des3_context des3_enc, des3_dec;
     mbedtls_gcm_context gcm;
-    /* mbedTLS 2.28 wants the AAD and direction at gcm_starts, so keep the AAD until the first encrypt/decrypt */
+    /* mbedTLS wants the AAD at the start, so keep it until the first call */
     unsigned char *aad;
     size_t aad_len;
     int gcm_started, gcm_done, gcm_tail;
@@ -221,7 +220,7 @@ static NTSTATUS sym_crypt( struct key *key, const UCHAR *input, unsigned int len
     switch (st->kind)
     {
     case SYM_AES_GCM:
-        /* mbedTLS 2.28: every update but the last must be a multiple of 16 bytes */
+        /* every update but the last must be a multiple of 16 bytes */
         if (st->gcm_done || st->gcm_tail) return STATUS_INTERNAL_ERROR;
         if ((status = gcm_start( key, st, encrypt ? MBEDTLS_GCM_ENCRYPT : MBEDTLS_GCM_DECRYPT ))) return status;
         err = mbedtls_gcm_update( &st->gcm, len, input, output );
@@ -494,7 +493,7 @@ static NTSTATUS dh_make_params( struct key *key, UCHAR *p_out, UCHAR *g_out )
         return STATUS_NOT_SUPPORTED;
     }
 
-    /* slow, but only used below 2048 bits. g = 4 is a square, so it generates the subgroup of prime order q. */
+    /* slow, but only used below 2048 bits */
     WARN( "generating a %u-bit safe prime\n", (unsigned)key->u.a.bitlen );
     mbedtls_mpi_init( &P );
     mbedtls_mpi_init( &G );
@@ -836,7 +835,6 @@ static NTSTATUS import_rsa( struct key *key, BOOL public, const UCHAR *buf, ULON
         err = mbedtls_rsa_import_raw( &st->rsa, m, blob->cbModulus, p, blob->cbPrime1, q, blob->cbPrime2, NULL, 0,
                                       e, blob->cbPublicExp ) ||
               mbedtls_rsa_complete( &st->rsa ) || mbedtls_rsa_check_privkey( &st->rsa );
-    /* the exports write the modulus in len_from_bitlen( bitlen ) bytes */
     if (!err && mbedtls_rsa_get_len( &st->rsa ) > len_from_bitlen( key->u.a.bitlen )) err = 1;
     if (err)
     {
@@ -1208,7 +1206,7 @@ static NTSTATUS verify_rsa( struct key *key, struct asym_state *st, const struct
     else return STATUS_INVALID_PARAMETER;
 
     if (!st || st->kind != ASYM_RSA) return STATUS_INVALID_HANDLE;
-    /* mbedTLS reads exactly the modulus length of signature and md_size( md ) bytes of hash */
+    /* mbedTLS doesn't check these sizes */
     if (!params->signature || params->signature_len != mbedtls_rsa_get_len( &st->rsa )) return STATUS_INVALID_SIGNATURE;
     if (md != MBEDTLS_MD_NONE && params->hash_len != md_size( md )) return STATUS_INVALID_SIGNATURE;
     if (!params->hash && params->hash_len) return STATUS_INVALID_SIGNATURE;

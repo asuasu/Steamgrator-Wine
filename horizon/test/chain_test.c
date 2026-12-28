@@ -31,6 +31,10 @@ int main(void)
         t = -1000000; assert( !chain_wait_ms( &t ) );                      /* 100 ms: looks again by itself */
         t = -CHAIN_WAIT_MS * 10000ll; assert( !chain_wait_ms( &t ) );
     }
+    assert( !chain_refusal( G "Launcher.exe", G "Launcher.exe" ) );  /* a game may restart itself */
+    horizon_chain_main_failed();
+    assert( chain_refusal( G "Launcher.exe", G "LAUNCHER.exe" ) );
+    assert( !chain_refusal( G "Launcher.exe", G "AkibaHD.exe" ) );
     puts( "chain ok" );
     return 0;
 }

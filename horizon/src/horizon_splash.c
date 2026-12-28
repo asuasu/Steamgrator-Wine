@@ -1,6 +1,5 @@
-/* Shown while a game starts, Wine loads for long enough to look like a hang.
- * Keep the numbers equal to #start-* in app/romfs/theme/shell.rcss. Anything missing is left out.
- * Plain C and FreeType only, splash_test.c runs it on the PC. Build without -include horizon.h. */
+/* Shown while a game starts. Keep in sync with #start-* in app/romfs/theme/shell.rcss. No libnx here,
+ * splash_test.c runs on the PC. Build without -include horizon.h. */
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>

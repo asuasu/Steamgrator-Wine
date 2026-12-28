@@ -1,4 +1,4 @@
-/* devkitA64 ships none. No ttys here: tcgetattr always fails with ENOTTY. Linux values. */
+/* no ttys here, tcgetattr always fails */
 #ifndef WINE_HORIZON_SYS_TERMIOS_H
 #define WINE_HORIZON_SYS_TERMIOS_H
 #include <errno.h>

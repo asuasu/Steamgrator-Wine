@@ -1,4 +1,4 @@
-/* Follows pefile 2024.8.26, quirks included, so the imports, skip ranges and TLS callbacks match relocgen.py. */
+/* Follows pefile 2024.8.26, so the results match relocgen.py. */
 #include "pe.h"
 
 #include <stdlib.h>
@@ -359,7 +359,7 @@ void rg_pe_open(R *r, const char *path, int full)
     nrva = g32(b + 92);
     if (pe->magic == 0x20b) return; /* PE32+: never an i386 image */
 
-    /* always right after the 96-byte PE32 optional header, whatever SizeOfOptionalHeader says */
+    /* always after the 96-byte header, whatever SizeOfOptionalHeader says */
     off = (i64)opt_off + 96;
     for (i = 0; i < (nrva & 0x7fffffff) && i < 16; i++) {
         u8 e[8] = {0};
@@ -422,7 +422,7 @@ void rg_pe_open(R *r, const char *path, int full)
     }
     pe->hdrlen = (!have_lowest || !lowest || lowest < after) ? after : lowest;
     if (pe->hdrlen > pe->flen) pe->hdrlen = pe->flen;
-    sec_by_rva(pe, pe->entry); /* pefile looks the entry point up once, which primes its section cache */
+    sec_by_rva(pe, pe->entry);
 
     /* pefile order: import first, TLS only with at least 10 directories */
     if (ndirs > 1 && pe->dva[1]) parse_import_directory(r);

@@ -62,6 +62,10 @@
 #include "locale_private.h"
 #include "error.h"
 
+#ifdef __horizon__
+extern void horizon_chain_main_failed(void);  /* horizon_chain.c */
+#endif
+
 WINE_DEFAULT_DEBUG_CHANNEL(environ);
 WINE_DECLARE_DEBUG_CHANNEL(nls);
 
@@ -1460,7 +1464,7 @@ static WCHAR *get_initial_directory(void)
 
     pwd = getenv( "PWD" );
 #ifdef __horizon__
-    /* the unix cwd stays in the prefix, nro_main.c puts the game's folder in PWD */
+    /* the game's folder comes in PWD */
     if (pwd && *pwd == '/') cwd = NULL;
 #endif
     if (cwd)
@@ -1608,7 +1612,7 @@ static void horizon_set_qword( HANDLE key, const char *name, ULONG64 value )
     NtSetValueKey( key, &str, 0, REG_QWORD, &value, sizeof(value) );
 }
 
-/* volatile, like wineboot's HARDWARE keys. root 0 means an absolute path */
+/* volatile, root 0 means an absolute path */
 static NTSTATUS horizon_key( HANDLE *key, HANDLE root, const char *path, BOOL create )
 {
     WCHAR pathW[128];
@@ -1625,9 +1629,8 @@ static NTSTATUS horizon_key( HANDLE *key, HANDLE root, const char *path, BOOL cr
     return status;
 }
 
-/* FEX reads the CPU ID registers from these keys and dies without them. wineboot would write them.
- * EL0 can't read the registers on Horizon, so use what every Cortex-A78C has.
- * Never claim more, the JIT would emit undefined instructions. */
+/* wineboot would write these and FEX dies without them. The registers can't be read here, so use the
+ * Cortex-A78C values. */
 static void horizon_create_cpu_keys(void)
 {
     /* NtCreateKey makes only the last component */
@@ -1691,8 +1694,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     int count = 1;
 
 #ifdef __horizon__
-    /* No second process, so wineboot never sets up the prefix.
-     * nro_main sets WINEBOOTSTRAPMODE so the loader takes builtins from lib/wine. */
+    /* No second process here, so wineboot never sets up the prefix. */
     virtual_init_user_shared_data();
     horizon_create_cpu_keys();
     return;
@@ -2083,6 +2085,9 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params( void **module )
         static const char *args[] = { "start.exe", "/exec" };
         free( nt_name.Buffer );
         if (*module) NtUnmapViewOfSection( GetCurrentProcess(), *module );
+#ifdef __horizon__
+        horizon_chain_main_failed();
+#endif
         load_start_exe( &nt_name, module );
         prepend_argv( args, 2 );
     }

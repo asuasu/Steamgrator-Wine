@@ -1,6 +1,5 @@
-/* newlib doesn't implement the *at calls and libnx can't open a directory, so directory fds are ours:
- * each stands for an absolute path, fixed at open time (a rename keeps the old one).
- * Build without -include horizon.h. */
+/* Directory fds, which newlib and libnx don't have. Each one is just an absolute path. Build without -include
+ * horizon.h. */
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -47,7 +46,7 @@ static char *dirfd_path( int fd )
     return ret;  /* NULL: EBADF, or ENOMEM from strdup */
 }
 
-/* malloc'd, or NULL + errno. Lets NtQueryDirectoryFile avoid fchdir, which would race the wineserver thread. */
+/* malloc'd, or NULL. Avoids fchdir, the server shares the cwd */
 char *horizon_dirfd_path( int fd ) { return dirfd_path( fd ); }
 
 /* no "sdmc:" prefix: libsysbase routes a path by its first ':' */
@@ -60,8 +59,8 @@ char *horizon_getcwd( char *buf, size_t size )
 
 static char *resolve( int dirfd, const char *name );
 
-/* newlib's returns NULL. exFAT has no symlinks, so this is lexical (also for ".." after a drive).
- * Only ENOENT/ENOTDIR mean missing: libnx's stat gives EIO for a file open for writing. */
+/* newlib's returns NULL. No symlinks here, so only the text matters. A stat error other than ENOENT may be an
+ * open file. */
 char *horizon_realpath( const char *path, char *resolved )
 {
     char *abs, *out, *src, *dst;
@@ -182,10 +181,10 @@ int horizon_open( const char *path, int flags, ... )
         mode = va_arg( ap, int );
         va_end( ap );
     }
-    /* emulated in hzposix; PROTON_NO_NTSYNC=1 keeps the objects in the server */
+    /* PROTON_NO_NTSYNC=1 keeps the objects in the server */
     if (!strcmp( path, "/dev/ntsync" )) return hz_ntsync_open();
     horizon_audio_file_opened( path );
-    /* newlib can't open a directory, and only read-only opens can name one */
+    /* newlib can't open a directory */
     if ((flags & O_DIRECTORY) || !(flags & (O_CREAT | O_WRONLY | O_RDWR | O_TRUNC)))
     {
         if (!stat( path, &st ) && S_ISDIR( st.st_mode ))
@@ -201,7 +200,7 @@ int horizon_open( const char *path, int flags, ... )
     }
     {
         int fd = open( path, flags & ~O_DIRECTORY, mode );
-        /* ENOSYS from libsysbase: no such device (a ':' in the path) or it lacks the call */
+        /* no such device, or it lacks the call */
         if (fd == -1 && errno == ENOSYS)
         {
             fprintf( stderr, "horizon_open: %s (flags %#x): ENOSYS\n", path, flags );

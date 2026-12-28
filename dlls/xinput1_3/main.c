@@ -123,7 +123,7 @@ static HMODULE xinput_instance;
 static HANDLE start_event;
 static HANDLE update_event;
 static HANDLE steam_overlay_event;
-/* Horizon has no HID stack: the unix side gives the console pad as player 1. Elsewhere there is no unix side. */
+/* on Horizon the unix side gives the console pad as player 1 */
 static BOOL unix_pad;
 
 static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)

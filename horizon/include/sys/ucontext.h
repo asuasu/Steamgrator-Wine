@@ -1,4 +1,4 @@
-/* Linux arm64 signal frame types from hzposix. Only cooperative signals produce one. */
+/* Linux arm64 signal frame types from hzposix */
 #ifndef WINE_HORIZON_SYS_UCONTEXT_H
 #define WINE_HORIZON_SYS_UCONTEXT_H
 #include <stdint.h>

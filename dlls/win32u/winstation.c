@@ -901,7 +901,7 @@ HWND get_desktop_window(void)
             NtClose( process );
         }
         else ERR_(win)( "failed to start explorer %x\n", status );
-#endif  /* Horizon: no explorer, the server makes the desktop window below and the driver is linked in */
+#endif  /* Horizon has no explorer, the server makes the desktop window */
 
         SERVER_START_REQ( get_desktop_window )
         {

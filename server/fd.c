@@ -983,7 +983,7 @@ static int get_next_timeout( struct timespec *ts )
 }
 
 #ifdef __horizon__
-/* Set when the process is exiting: the server thread must leave before libnx unmounts the filesystems. */
+/* set when the process is exiting */
 volatile int horizon_server_stopping;
 #endif
 
@@ -1121,7 +1121,7 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     /* make sure it is still the same file */
     struct stat st;
 #ifdef __horizon__
-    /* No name (realpath failed): stat(NULL) returns EFAULT on Linux, here it kills the process. The file stays. */
+    /* no name when realpath failed, and stat(NULL) crashes here */
     if (!fd->unix_name)
     {
         fprintf( stderr, "wineserver: horizon: delete on close of a file without a name: not deleted\n" );
@@ -2057,7 +2057,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         {
             fd->unix_name = realpath( path, NULL );
 #ifdef __horizon__
-            /* the file is open so it exists: say why there is no name, keep the client's if absolute */
+            /* the file is open so it exists, log why there is no name */
             if (!fd->unix_name)
             {
                 fprintf( stderr, "wineserver: horizon: realpath(%s) after open: %s\n", path, strerror( errno ) );
@@ -2884,8 +2884,7 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
 
 /* set new name for the fd */
 #ifdef __horizon__
-/* Horizon can't rename an open file (EIO), and MoveFileEx always has it open: close, rename, reopen
- * at the same offset. 0, or -1 with errno. */
+/* Horizon can't rename an open file, so close it, rename and reopen. 0, or -1 with errno. */
 static int horizon_rename_open( struct fd *fd, const char *name )
 {
     int flags, unix_fd, err;
@@ -3049,7 +3048,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = realpath( name, NULL );
 #ifdef __horizon__
-    /* realpath can fail on the new name: say why and keep the client's if absolute */
+    /* realpath can fail on the new name, keep the client's if absolute */
     if (!fd->unix_name)
     {
         fprintf( stderr, "wineserver: horizon: realpath(%s) after rename: %s\n", name, strerror( errno ) );

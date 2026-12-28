@@ -1,4 +1,4 @@
-/* wineserver is a thread here, so passing an fd is just passing a reference */
+/* the server is a thread here, so passing an fd is passing a reference */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,11 +25,10 @@ struct ring {
     hzb_mutex m;
     hzb_cond cond;
 };
-/* ext >= 0: in-flight external fd, never in the table
- * refs is atomic: one for the table, one per call using it */
+/* ext >= 0: an outside fd being sent. refs is atomic */
 struct ofd { int refs; int nonblock; struct ring *rx, *tx; int ext; void *mem; int64_t memsize;
              void *obj; void (*obj_release)(void *); };
-/* obj: ntsync object fd, no rings or memory. obj_release also works as the type tag */
+/* obj: ntsync object. obj_release also tells the type */
 /* memfd: mem is NULL until hz_ftruncate */
 static int is_memfd(const struct ofd *f) { return f && !f->rx && !f->tx && f->ext < 0 && !f->obj; }
 
@@ -41,11 +40,10 @@ void hz_set_external_fd_ops(int (*dup_fn)(int), int (*close_fn)(int))
     ext_close = close_fn;
 }
 
-/* lock: fd table, fdflags, memfd fields. pin() doesn't need it
- * ring->m: one ring, poller->m: one poll call
- * order: lock, ring->m, poller->m. fd before mman */
+/* lock covers the fd table and memfds, pin() doesn't need it. Order: lock, ring->m, poller->m. fd before mman */
 static hzb_mutex lock;
 static struct ofd *table[HZ_FD_MAX];
+static uint8_t owner[HZ_FD_MAX];
 static uint8_t fdflags[HZ_FD_MAX]; /* only for F_GETFD, nothing ever execs */
 
 /* needs r->m */
@@ -66,8 +64,7 @@ static int in_range(int fd) { return fd >= HZ_FD_BASE && fd < HZ_FD_BASE + HZ_FD
 /* needs lock */
 static struct ofd *get(int fd) { return in_range(fd) ? table[fd - HZ_FD_BASE] : NULL; }
 
-/* no lock: descriptions are never freed, so a racing close just leaves refs at 0
- * TODO: free list if the ~56 bytes per closed fd ever matter */
+/* No lock: these are never freed, a racing close leaves refs at 0. */
 static struct ofd *pin(int fd)
 {
     if (!in_range(fd)) return NULL;
@@ -85,11 +82,12 @@ static struct ofd *pin(int fd)
 static void install(int i, struct ofd *f, int cloexec)
 {
     fdflags[i] = cloexec ? HZ_FD_CLOEXEC : 0;
+    owner[i] = (uint8_t)hz_process();
     __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&table[i], f, __ATOMIC_RELEASE);
 }
 
-/* needs lock. No free fd below this; scanning from 0 is slow with thousands of ntsync fds */
+/* needs lock. Nothing free below this, there can be thousands */
 static int free_hint;
 
 /* needs lock, -1 if full */
@@ -176,8 +174,7 @@ void *hz_fd_obj_get(int fd, void (*release)(void *), void (*ref)(void *))
     return obj;
 }
 
-/* pipe: 0 reads a, 1 writes a
- * socket: 0 reads a/writes b, 1 reads b/writes a */
+/* pipe: 0 reads, 1 writes. socket: each end reads one ring and writes the other */
 static int make_pair(int out[2], int flags, int socket)
 {
     int nb = (flags & HZ_O_NONBLOCK) != 0; /* O_CLOEXEC is ignored, there is no exec */
@@ -234,6 +231,16 @@ int hz_close(int fd)
     if (!f) { errno = EBADF; return -1; }
     unref(f);
     return 0;
+}
+
+void hz_close_process(int process)
+{
+    for (int i = 0; i < HZ_FD_MAX; i++) {
+        hzb_mutex_lock(&lock);
+        int mine = table[i] && owner[i] == process;
+        hzb_mutex_unlock(&lock);
+        if (mine) hz_close(HZ_FD_BASE + i);
+    }
 }
 
 static size_t iov_total(const struct hz_iovec *iov, size_t n)
@@ -512,7 +519,7 @@ static void shim_end(struct shim_set *s)
     free(s->nodes);
 }
 
-/* clears fired first, so a change after the scan still wakes the wait */
+/* clear fired first, so a later change still wakes the wait */
 static int shim_scan(struct shim_set *s, struct hz_pollfd *fds)
 {
     int n = 0;
@@ -574,8 +581,7 @@ int hz_poll(struct hz_pollfd *fds, size_t nfds, int timeout_ms)
     if (!nshim) {
         n = hzb_os_poll(os, nos, timeout_ms);
     } else {
-        /* nothing wakes a BSD poll from our condvar, so wait in slices
-         * TODO: a loopback wakeup socket would remove the lag */
+        /* nothing wakes a BSD poll from our condvar, so wait in slices */
         uint64_t deadline = hzb_now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000;
         int64_t slice = 1000000;
         struct shim_set s;
@@ -749,13 +755,12 @@ int hz_memfd_create(const char *name, unsigned int flags)
     return fd;
 }
 
-/* memfds only, newlib handles its own files
- * TODO: size can only be set once, all Wine needs */
+/* memfds only. TODO: size can only be set once, Wine needs no more */
 int hz_ftruncate(int fd, int64_t length)
 {
     if (length <= 0) { errno = EINVAL; return -1; }
     int err = 0;
-    hzb_mutex_lock(&lock); /* held across hz_shared_alloc: fd comes before mman in the lock order */
+    hzb_mutex_lock(&lock); /* fd comes before mman in the lock order */
     struct ofd *f = get(fd);
     if (!is_memfd(f)) err = f ? EINVAL : EBADF;
     else if (f->memsize == length) err = 0;
@@ -780,7 +785,7 @@ int hz_memfd_backing(int fd, void **base, int64_t *size)
     return ok;
 }
 
-/* memfds only, other shim fds are pipes. Wineserver seeds shared mappings with this */
+/* memfds only */
 static hz_ssize_t memfd_io(int fd, void *buf, size_t n, int64_t off, int write)
 {
     hzb_mutex_lock(&lock);

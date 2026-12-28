@@ -1,5 +1,4 @@
-/* libkaihen mallocs on every publish, and a failed publish is fatal to FEX when the heap runs out.
- * build.sh renames its malloc/free to these fixed slots and wraps the function to retry and log. */
+/* libkaihen mallocs on every publish and a failed one is fatal to FEX, so give it fixed slots and retry. */
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>

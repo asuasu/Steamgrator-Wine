@@ -1,4 +1,4 @@
-From 4cc25bb847790792568695cb302ee15728de8ffe Mon Sep 17 00:00:00 2001
+From 01fbe87735ba714b5d8f70aa5cc508a48732f55d Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 03:19:47 -0300
 Subject: [PATCH 03/14] FEXCore/ARM64EC: Fault-free host traps and explicit
@@ -29,16 +29,16 @@ Without GuestNullChecks code generation is unchanged.
 ---
  .../Source/Interface/Config/Config.json.in    | 10 +++
  FEXCore/Source/Interface/Context/Context.h    |  1 +
- .../Interface/Core/Dispatcher/Dispatcher.cpp  | 74 ++++++++++++++++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 71 +++++++++++++++
  .../Interface/Core/Dispatcher/Dispatcher.h    |  1 +
  .../Source/Interface/Core/JIT/AtomicOps.cpp   | 10 +++
  FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 88 +++++++++++++++++++
- FEXCore/Source/Interface/Core/JIT/JITClass.h  | 19 ++++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 17 ++++
  .../Source/Interface/Core/JIT/MemoryOps.cpp   | 12 +++
  FEXCore/include/FEXCore/Core/CoreState.h      |  4 +
- FEXCore/include/FEXCore/Core/HostTrap.h       | 60 +++++++++++++
- Source/Windows/ARM64EC/Module.cpp             | 42 +++++++++
- 11 files changed, 321 insertions(+)
+ FEXCore/include/FEXCore/Core/HostTrap.h       | 46 ++++++++++
+ Source/Windows/ARM64EC/Module.cpp             | 41 +++++++++
+ 11 files changed, 301 insertions(+)
  create mode 100644 FEXCore/include/FEXCore/Core/HostTrap.h
 
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
@@ -75,7 +75,7 @@ index cce4d5113..b99f6877e 100644
    } Config;
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 76f77d362..69759fb1a 100644
+index 94c2ca028..b94a620e5 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -14,6 +14,7 @@
@@ -94,15 +94,12 @@ index 76f77d362..69759fb1a 100644
           &F64SinHandlerAddress,
           &F64CosHandlerAddress,
           &F64TanHandlerAddress,
-@@ -671,6 +673,77 @@ void Dispatcher::EmitDispatcher() {
+@@ -671,6 +673,74 @@ void Dispatcher::EmitDispatcher() {
      br(TMP1);
    }
  
 +  {
-+    // Fault-free host trap (see FEXCore/Core/HostTrap.h).
-+    // Entered with `blr` from a JIT trap site: x30 = return address into the trap site, [sp] = guest LR,
-+    // TMP1 = fault address, TMP2 = trap-site PC, TMP4 = reason. Captures every host register as it was at the trap
-+    // site, calls the frontend handler and, if it returns, restores the (possibly modified) registers.
++    // See HostTrap.h.
 +    using Core::HostTrapContext;
 +    constexpr uint64_t TrapContextSize = sizeof(HostTrapContext);
 +    static_assert(TrapContextSize % 16 == 0);
@@ -121,7 +118,7 @@ index 76f77d362..69759fb1a 100644
 +                                         offsetof(HostTrapContext, V) + i * 16);
 +    }
 +
-+    // x0..x29 are saved, x0 is free from here on.
++    // x0 is free from here on.
 +    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, TrapContextSize); // Guest LR pushed by the trap site.
 +    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(30));
 +    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::rsp, TrapContextSize + 16);
@@ -148,7 +145,7 @@ index 76f77d362..69759fb1a 100644
 +      blr(ARMEmitter::Reg::r2);
 +    }
 +
-+    // The handler returned: resume at the trap site with the (possibly updated) context.
++    // The handler returned, go on with the updated context.
 +    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(30));
 +    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, TrapContextSize); // Popped back into LR by the trap site.
 +    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Fpcr));
@@ -172,7 +169,7 @@ index 76f77d362..69759fb1a 100644
    {
      // All dynamic and static registers are spilled coming in to this handler.
      // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
-@@ -2770,6 +2843,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+@@ -2770,6 +2840,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
      Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
      Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
      Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
@@ -181,7 +178,7 @@ index 76f77d362..69759fb1a 100644
      Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
      Ptrs.F64SinHandler = F64SinHandlerAddress;
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
-index 378532534..4dc4e42d2 100644
+index 60a4bfcfb..c12d8506b 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 @@ -87,6 +87,7 @@ private:
@@ -277,7 +274,7 @@ index 014a8c690..7ff9a8249 100644
    if (CTX->HostFeatures.SupportsAtomics) {
      // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 7e0f44d8d..2e0eacff7 100644
+index 0fbd0921a..0b3f6be2d 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -22,6 +22,7 @@ $end_info$
@@ -288,12 +285,12 @@ index 7e0f44d8d..2e0eacff7 100644
  #include <FEXCore/Core/X86Enums.h>
  #include <FEXCore/Debug/InternalThreadState.h>
  #include <FEXCore/Utils/Allocator.h>
-@@ -871,6 +872,90 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+@@ -869,6 +870,90 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
    return AllocatedInfo;
  }
  
 +void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite) {
-+  // EA < 64KiB <=> (EA >> 16) == 0. Doesn't touch NZCV, which may hold guest flags.
++  // EA < 64KiB. Doesn't touch NZCV, which may hold guest flags.
 +  static_assert(Core::GUEST_NULL_PAGE_LIMIT == (1ULL << 16));
 +  auto& Trap = AddHostTrap(Core::HOST_TRAP_GUEST_NULL_ACCESS | (IsWrite ? Core::HOST_TRAP_FLAG_WRITE : 0), EA);
 +  lsr(ARMEmitter::Size::i64Bit, TMP2, EA, 16);
@@ -308,7 +305,7 @@ index 7e0f44d8d..2e0eacff7 100644
 +    return;
 +  }
 +
-+  // Compute the full effective address: a small base with a large displacement (e.g. [index + table]) is valid.
++  // A small base with a large displacement is valid, so use the full address.
 +  auto EA = Base;
 +  uint64_t Const {};
 +  const auto Shift = FEXCore::ilog2(OffsetScale);
@@ -363,7 +360,7 @@ index 7e0f44d8d..2e0eacff7 100644
 +    } else if (Trap.Address->Idx() != TMP1.Idx()) {
 +      mov(ARMEmitter::Size::i64Bit, TMP1, *Trap.Address);
 +    }
-+    // Report the check itself as the trap PC so the frontend reconstructs the guest RIP of the faulting instruction.
++    // The frontend finds the guest RIP from this address.
 +    adr_OrRestart(TMP2, &Trap.Site);
 +    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Trap.Reason);
 +    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
@@ -379,7 +376,7 @@ index 7e0f44d8d..2e0eacff7 100644
  CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                     FEXCore::Core::DebugData* DebugData, bool CheckTF) {
    FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
-@@ -902,6 +987,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -900,6 +985,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
    JumpTargets.clear();
    CallReturnTargets.clear();
    PendingJumpThunks.clear();
@@ -387,7 +384,7 @@ index 7e0f44d8d..2e0eacff7 100644
    JumpTargets.resize(IR->GetHeader()->BlockCount, {});
    Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
  
-@@ -1034,6 +1120,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -1032,6 +1118,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
    }
    PendingTargetLabel = nullptr;
  
@@ -397,21 +394,19 @@ index 7e0f44d8d..2e0eacff7 100644
    for (auto& PendingJumpThunk : PendingJumpThunks) {
      // Align as 64-bit atomics are used on the HostCode field.
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 7bb682eba..a0d8ef280 100644
+index 7bb682eba..824708c84 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -115,6 +115,25 @@ private:
+@@ -115,6 +115,23 @@ private:
    };
    fextl::vector<PendingJumpThunk> PendingJumpThunks;
  
-+  // Fault-free host traps (see HostTrap.h), e.g. explicit guest null-pointer checks (GuestNullChecks). Each trap site
-+  // branches to a cold stub emitted after the block's code, which calls the dispatcher's HostTrapStub with the
-+  // trap-site PC. If the frontend handler returns, execution continues after the trap-site branch.
++  // Rarely used, so they go after the block's code.
 +  struct PendingHostTrap {
 +    ARMEmitter::BackwardLabel Site;
 +    ARMEmitter::BackwardLabel Resume;
 +    ARMEmitter::ForwardLabel Trap;
-+    // Register holding HostTrapContext::FaultAddress, if any (otherwise 0 is reported).
++    // Register with the fault address, 0 if none.
 +    std::optional<ARMEmitter::Register> Address;
 +    uint64_t Reason {};
 +  };
@@ -527,14 +522,14 @@ index d7b716cab..566af7cbc 100644
    if (Is256Bit) {
      const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index 65778c9a9..aaf9e7f25 100644
+index 65778c9a9..7fa851c96 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
 @@ -396,6 +396,8 @@ struct JITPointers {
    uint64_t ExitFunctionEC {};
    // Handles a synchronous exception without faulting to jump in to the handler. Frontend specific.
    uint64_t SynchronousExceptionHandler {};
-+  // Receives fault-free traps from JIT code (FEXCore::Core::HostTrapHandlerFn, see HostTrap.h). Frontend specific.
++  // Set by the frontend, see HostTrap.h.
 +  uint64_t HostTrapHandler {};
    /**  @} */
  
@@ -550,10 +545,10 @@ index 65778c9a9..aaf9e7f25 100644
    uint64_t L2Pointer {};
 diff --git a/FEXCore/include/FEXCore/Core/HostTrap.h b/FEXCore/include/FEXCore/Core/HostTrap.h
 new file mode 100644
-index 000000000..a7eb437f1
+index 000000000..024445c30
 --- /dev/null
 +++ b/FEXCore/include/FEXCore/Core/HostTrap.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,46 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include <cstddef>
@@ -562,27 +557,13 @@ index 000000000..a7eb437f1
 +namespace FEXCore::Core {
 +struct CpuStateFrame;
 +
-+/**
-+ * @brief Fault-free traps out of JIT code.
-+ *
-+ * On hosts that can't deliver memory faults or BRK exceptions to the process (Horizon: every fault is fatal),
-+ * JIT code can't rely on a fault to hand control to the frontend with a full host register context. Instead, it
-+ * calls the dispatcher's HostTrapStub, which captures the host registers as they were at the trap site into a
-+ * HostTrapContext and calls the frontend's HostTrapHandler (CpuStateFrame::Pointers.HostTrapHandler).
-+ *
-+ * The context has the same information a fault handler would get, with Pc pointing inside the JIT block at the
-+ * trap site, so frontends can reuse their fault-based state reconstruction (RestoreRIPFromHostPC, SRA mapping).
-+ *
-+ * If the handler returns, the registers in the context are restored (except Pc and Sp, which are ignored) and
-+ * execution continues right after the trap-site branch.
-+ *
-+ * JIT trap-site ABI: TMP1 = fault address, TMP2 = trap-site PC, TMP4 = HostTrapReason | (flags << 8),
-+ * TMP3 = HostTrapStub address; the guest LR is pushed on the host stack before `blr TMP3` and popped after.
-+ */
++// Leaves JIT code on hosts where every fault is fatal, with the same context a fault handler gets.
++// TMP1 = fault address, TMP2 = trap-site PC, TMP3 = HostTrapStub, TMP4 = HostTrapReason | (flags << 8), guest LR on
++// the stack.
 +enum HostTrapReason : uint64_t {
-+  // Guest memory access below GUEST_NULL_PAGE_LIMIT. FaultAddress = effective address.
++  // Guest access below GUEST_NULL_PAGE_LIMIT.
 +  HOST_TRAP_GUEST_NULL_ACCESS = 1,
-+  // The frontend asked the thread to stop at the next block boundary (cooperative suspend/SetThreadContext).
++  // The frontend asked the thread to stop.
 +  HOST_TRAP_SUSPEND_DOORBELL = 2,
 +};
 +
@@ -591,7 +572,7 @@ index 000000000..a7eb437f1
 +  HOST_TRAP_FLAG_WRITE = 1ULL << 8,
 +};
 +
-+// Windows never maps the first 64KiB of the address space; any guest access there is an access violation.
++// Windows never maps the first 64KiB.
 +constexpr uint64_t GUEST_NULL_PAGE_LIMIT = 0x10000;
 +
 +struct alignas(16) HostTrapContext {
@@ -615,7 +596,7 @@ index 000000000..a7eb437f1
 +using HostTrapHandlerFn = void (*)(CpuStateFrame* Frame, HostTrapContext* Context);
 +} // namespace FEXCore::Core
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index d9fe14eea..9ac9cde0c 100644
+index d9fe14eea..c6bfb2356 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -12,6 +12,7 @@ $end_info$
@@ -626,7 +607,7 @@ index d9fe14eea..9ac9cde0c 100644
  #include <FEXCore/Debug/InternalThreadState.h>
  #include <FEXCore/HLE/SyscallHandler.h>
  #include <FEXCore/Config/Config.h>
-@@ -671,6 +672,46 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+@@ -671,6 +672,45 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
    ERROR_AND_DIE_FMT("This should always noreturn");
  }
  
@@ -645,15 +626,14 @@ index d9fe14eea..9ac9cde0c 100644
 +  return Native;
 +}
 +
-+// Fault-free traps from JIT code (see FEXCore/Core/HostTrap.h). The context is equivalent to the one a host fault
-+// at the trap site would have produced, so the regular fault-based reconstruction applies.
++// See HostTrap.h. The context is the same a fault would give.
 +static void HostTrapHandler(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Core::HostTrapContext* Trap) {
 +  auto Thread = Frame->Thread;
 +  auto Native = NativeContextFromHostTrap(*Trap);
 +
 +  switch (Trap->Reason & 0xFF) {
 +  case FEXCore::Core::HOST_TRAP_GUEST_NULL_ACCESS: {
-+    // Same record the kernel would give for a guest access to the never-mapped first 64KiB.
++    // Same record Windows gives for a null access.
 +    EXCEPTION_RECORD Rec {};
 +    Rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
 +    Rec.ExceptionAddress = reinterpret_cast<void*>(Trap->Pc);
@@ -673,7 +653,7 @@ index d9fe14eea..9ac9cde0c 100644
  class ECSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
  public:
    ECSyscallHandler() = default;
-@@ -1268,6 +1309,7 @@ NTSTATUS ThreadInit() {
+@@ -1268,6 +1308,7 @@ NTSTATUS ThreadInit() {
    FEX::Windows::CallRetStack::InitializeThread(Thread);
    Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
    Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);

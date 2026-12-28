@@ -1835,10 +1835,46 @@ static HRESULT source_reader_get_source_type_handler(struct source_reader *reade
     return hr;
 }
 
+static void media_stream_destroy_transforms(struct media_stream *stream)
+{
+    struct transform_entry *entry, *next;
+
+    if (stream->transform_service)
+    {
+        IMFTransform_Release(stream->transform_service);
+        stream->transform_service = NULL;
+    }
+    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &stream->transforms, struct transform_entry, entry)
+    {
+        list_remove(&entry->entry);
+        transform_entry_destroy(entry);
+    }
+}
+
+/* Our media source decodes by itself, its frames are in system memory. On Windows they come from a decoder
+ * that uses the DXGI device, and applications expect textures (Kingdom Hearts shows no picture without them). */
+static BOOL source_reader_needs_texture_output(struct source_reader *reader, DWORD index, IMFMediaType *type)
+{
+    struct media_stream *stream = &reader->streams[index];
+    const char *sysmem = getenv("WINE_HORIZON_VIDEO_SYSMEM");
+    GUID major, subtype;
+    DWORD flags;
+
+    if (!(reader->flags & SOURCE_READER_DXGI_DEVICE_MANAGER) || (sysmem && !strcmp(sysmem, "1")))
+        return FALSE;
+    if (FAILED(IMFMediaType_GetMajorType(type, &major)) || !IsEqualGUID(&major, &MFMediaType_Video)
+            || FAILED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype))
+            || MFMapDX9FormatToDXGIFormat(subtype.Data1) == DXGI_FORMAT_UNKNOWN)
+        return FALSE;
+
+    /* already set */
+    return list_empty(&stream->transforms) || FAILED(IMFMediaType_IsEqual(type, stream->current, &flags))
+            || !(flags & MF_MEDIATYPE_EQUAL_FORMAT_DATA);
+}
+
 static HRESULT source_reader_set_compatible_media_type(struct source_reader *reader, DWORD index, IMFMediaType *type)
 {
     struct media_stream *stream = &reader->streams[index];
-    struct transform_entry *entry, *next;
     IMFMediaTypeHandler *type_handler;
     IMFMediaType *native_type;
     BOOL type_set = FALSE;
@@ -1856,16 +1892,7 @@ static HRESULT source_reader_set_compatible_media_type(struct source_reader *rea
     if (flags & MF_MEDIATYPE_EQUAL_FORMAT_DATA)
         return S_OK;
 
-    if (stream->transform_service)
-    {
-        IMFTransform_Release(stream->transform_service);
-        stream->transform_service = NULL;
-    }
-    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &stream->transforms, struct transform_entry, entry)
-    {
-        list_remove(&entry->entry);
-        transform_entry_destroy(entry);
-    }
+    media_stream_destroy_transforms(stream);
 
     if (FAILED(hr = source_reader_get_source_type_handler(reader, index, &type_handler)))
         return hr;
@@ -2215,8 +2242,13 @@ static HRESULT WINAPI src_reader_SetCurrentMediaType(IMFSourceReaderEx *iface, D
 
     EnterCriticalSection(&reader->cs);
 
-    hr = source_reader_set_compatible_media_type(reader, index, output_type);
-    if (hr == S_FALSE)
+    hr = E_FAIL;
+    if (source_reader_needs_texture_output(reader, index, output_type))
+    {
+        media_stream_destroy_transforms(&reader->streams[index]);
+        hr = source_reader_create_decoder_for_stream(reader, index, output_type);
+    }
+    if (FAILED(hr) && (hr = source_reader_set_compatible_media_type(reader, index, output_type)) == S_FALSE)
         hr = source_reader_create_decoder_for_stream(reader, index, output_type);
 
     LeaveCriticalSection(&reader->cs);

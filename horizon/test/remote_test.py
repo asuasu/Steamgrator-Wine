@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host test of horizon_remote.c (Linux, gcc): python3 horizon/test/remote_test.py
-Plays the PC, including going away in the middle of a read.
+Plays the PC with the protocol of proxy/library.cpp.
 """
 import os, socket, subprocess, sys, tempfile, threading, time
 

@@ -1,27 +1,27 @@
-From ec9b2d77d6e212e8357b9deb444c675a919e05a4 Mon Sep 17 00:00:00 2001
+From 2a14537e4bfd562c7d8fcc4161d500536516d897 Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 20:26:06 -0300
 Subject: [PATCH 11/14] FEXCore: free old code buffers (threads move on in the
  dispatcher)
 
 A thread moved to a new code buffer only when it compiled, so a thread that only ran code it already had kept the
-old buffer alive (boot 1219f: no JIT buffer freed in a whole run, ~480 MB of JIT memory with 128 MB in use). Each
+old buffer alive (no JIT buffer freed in a whole run, ~480 MB of JIT memory with 128 MB in use). Each
 buffer gets a generation; the dispatcher compares the thread's with the newest on every pass and on every entry
 from native code and, when they differ, goes through CompileBlock, which moves the thread over (UpdateCodeBuffer,
 what AllocateCodeBufferInSharedCache did before compiling). Logs each buffer's allocation and freeing.
 
 Taken against the tree with 0001-0010 applied (line numbers are against upstream).
 ---
- FEXCore/Source/Interface/Core/CPUBackend.cpp  | 10 ++++++++-
- FEXCore/Source/Interface/Core/CPUBackend.h    |  8 +++++++
- FEXCore/Source/Interface/Core/Core.cpp        |  4 ++++
- .../Interface/Core/Dispatcher/Dispatcher.cpp  | 21 +++++++++++++++++++
- FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 16 +++++++++-----
- FEXCore/Source/Interface/Core/JIT/JITClass.h  |  1 +
- .../Core/SharedCodeBufferManager.cpp          |  7 +++++++
- .../Interface/Core/SharedCodeBufferManager.h  |  9 ++++++++
- FEXCore/include/FEXCore/Core/CoreState.h      | 11 ++++++++++
- 9 files changed, 81 insertions(+), 6 deletions(-)
+ FEXCore/Source/Interface/Core/CPUBackend.cpp   | 10 +++++++++-
+ FEXCore/Source/Interface/Core/CPUBackend.h     |  5 +++++
+ FEXCore/Source/Interface/Core/Core.cpp         |  3 +++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp   | 18 ++++++++++++++++++
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp      | 16 +++++++++++-----
+ FEXCore/Source/Interface/Core/JIT/JITClass.h   |  1 +
+ .../Interface/Core/SharedCodeBufferManager.cpp |  6 ++++++
+ .../Interface/Core/SharedCodeBufferManager.h   |  9 +++++++++
+ FEXCore/include/FEXCore/Core/CoreState.h       |  5 +++++
+ 9 files changed, 67 insertions(+), 6 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
 index ac39051ed..ddeb2b837 100644
@@ -57,56 +57,51 @@ index ac39051ed..ddeb2b837 100644
      return nullptr;
    }
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
-index 1d19bc123..c6e506c34 100644
+index 1d19bc123..baebbd4d7 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.h
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.h
-@@ -138,6 +138,11 @@ namespace CPU {
+@@ -138,6 +138,9 @@ namespace CPU {
      [[nodiscard]]
      fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
  
-+    // steamgrator-switch2: move this thread to the newest code buffer if it is on an older one (dropping its
-+    // reference to the old one). Called by CompileBlock, which the dispatcher sends a thread to when the two
-+    // generations differ (CpuStateFrame::CodeBufferGeneration).
++    // Drops the thread's old code buffer.
 +    virtual void UpdateCodeBuffer() {}
 +
    protected:
      // Max spill slot size in bytes. We need at most 32 bytes
      // to be able to handle a 256-bit vector store to a slot.
-@@ -149,6 +154,9 @@ namespace CPU {
+@@ -149,6 +152,8 @@ namespace CPU {
      [[nodiscard]]
      CodeBuffer* AcquireNewSharedCodeBuffer();
  
-+    // steamgrator-switch2: copy CurrentCodeBuffer's generation into the thread's frame for the dispatcher
 +    void PublishCodeBufferGeneration();
 +
      // This is the code buffer containing the main code under execution by this thread.
      // CheckCodeBufferUpdate must be used before compiling new code.
      fextl::shared_ptr<CodeBuffer> CurrentCodeBuffer;
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 506311507..2d8c735c1 100644
+index ecd0e41e9..ef5ea459e 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -937,6 +937,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -929,6 +929,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
    auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
  
-+  // steamgrator-switch2: a thread on an old code buffer moves to the newest here, even with nothing to compile (the
-+  // dispatcher sends it here when the generations differ), so the old buffer can be freed
++  // a thread with an old code buffer moves to the newest one here, so the old one can be freed
 +  Thread->CPUBackend->UpdateCodeBuffer();
 +
    // Is the code in the cache?
    // The backends only check L1 and L2, not L3
    if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 544ab56db..fd5ae5363 100644
+index 7d4a06e6d..84b1d61ae 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -151,6 +151,18 @@ void Dispatcher::EmitDispatcher() {
+@@ -151,6 +151,17 @@ void Dispatcher::EmitDispatcher() {
  
    ARMEmitter::BiDirectionalLabel LoopTop {};
  
-+  // steamgrator-switch2: TMP1 = this thread's code buffer generation minus the newest one's (0 also while the frame has
-+  // no generation pointer yet). Clobbers TMP1/TMP2. See CpuStateFrame::CodeBufferGeneration.
++  // TMP1 = difference between this thread's buffer and the newest. Clobbers TMP1/TMP2.
 +  auto EmitCodeBufferGenerationDiff = [&]() {
 +    ARMEmitter::ForwardLabel l_Done;
 +    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, LatestCodeBufferGeneration));
@@ -120,23 +115,21 @@ index 544ab56db..fd5ae5363 100644
  #ifdef ARCHITECTURE_arm64ec
    (void)b(&LoopTop);
  
-@@ -182,6 +194,10 @@ void Dispatcher::EmitDispatcher() {
+@@ -182,6 +193,9 @@ void Dispatcher::EmitDispatcher() {
    // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
    // using the call-ret stack to avoid unbalancing it.
    EmitCallRetTopReset();
-+  // steamgrator-switch2: a thread on an old code buffer must not return into it through the call-ret stack: through
-+  // the loop top it reaches CompileBlock, which moves it to the newest buffer
++  // a thread with an old code buffer must not return into it, CompileBlock moves it to the newest
 +  EmitCodeBufferGenerationDiff();
 +  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
    // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
    sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
-@@ -231,6 +247,11 @@ void Dispatcher::EmitDispatcher() {
+@@ -231,6 +245,10 @@ void Dispatcher::EmitDispatcher() {
  
    ARMEmitter::ForwardLabel NoBlock;
  
-+  // steamgrator-switch2: a thread on an old code buffer goes to CompileBlock instead of its L2 cache (which points
-+  // into the old buffer); CompileBlock moves it to the newest buffer so the old one can be freed
++  // a thread with an old code buffer goes to CompileBlock instead of its L2 cache
 +  EmitCodeBufferGenerationDiff();
 +  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
 +
@@ -144,10 +137,10 @@ index 544ab56db..fd5ae5363 100644
      (void)b(&NoBlock);
    } else {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index a3d3abd24..41e019ad4 100644
+index 33b8d4bdb..7d66455fa 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -703,9 +703,19 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+@@ -701,9 +701,19 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
    }
  
    CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
@@ -156,7 +149,7 @@ index a3d3abd24..41e019ad4 100644
  }
  
 +void Arm64JITCore::UpdateCodeBuffer() {
-+  // What AllocateCodeBufferInSharedCache does before compiling, for a thread that has nothing to compile
++  // For a thread that has nothing to compile.
 +  if (auto Prev = CheckCodeBufferUpdate()) {
 +    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
 +    auto lk = ThreadState->LookupCache->AcquireWriteLock();
@@ -167,7 +160,7 @@ index a3d3abd24..41e019ad4 100644
  void Arm64JITCore::ClearCache() {
    // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
    auto PrevCodeBuffer = CurrentCodeBuffer;
-@@ -870,11 +880,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+@@ -867,11 +877,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
    LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
                                                                                                 "doesn't match up!\n");
    // Bring CodeBuffer up to date
@@ -181,7 +174,7 @@ index a3d3abd24..41e019ad4 100644
    // Attempt to allocate a buffer from the SharedCodeBuffers.
    while (AllocatedInfo.BufferAllocationOffset == nullptr) {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 87b1ee6d3..442ad8dba 100644
+index 3fea0c373..578b49e37 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -58,6 +58,7 @@ public:
@@ -193,51 +186,50 @@ index 87b1ee6d3..442ad8dba 100644
    void ClearRelocations() override {
      Relocations.clear();
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index 7ed856f3b..b0c00a819 100644
+index b68f2e737..46510a4ad 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-@@ -48,6 +48,9 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+@@ -46,6 +46,8 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
  }
  
  CodeBuffer::~CodeBuffer() {
-+  // steamgrator-switch2: proof old generations go (boot 1219f freed none)
 +  LogMan::Msg::EFmt("JIT code buffer generation {} freed ({} MB, {} MB used)", Generation, AllocatedSize >> 20,
 +                    AllocatedSpaceUsed() >> 20);
    FEXCore::JITMemory::Free(Ptr);
  }
  
-@@ -86,8 +89,12 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+@@ -84,8 +86,12 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
  #endif
  
    auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
 +  Buffer->Generation = LatestGeneration + 1;
  
    Latest = Buffer;
-+  // after Latest: a thread that sees the new generation finds the new buffer in GetLatest
++  // after Latest, so whoever sees the new generation finds the new buffer
 +  __atomic_store_n(&LatestGeneration, Buffer->Generation, __ATOMIC_RELEASE);
 +  LogMan::Msg::EFmt("JIT code buffer generation {} allocated ({} MB)", Buffer->Generation, Size >> 20);
  
    OnCodeBufferAllocated(Buffer);
  
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
-index 708dd2668..77dd4746f 100644
+index 0bdc91404..72a21f8df 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 @@ -32,6 +32,9 @@ struct CodeBuffer {
  
    ~CodeBuffer();
  
-+  // steamgrator-switch2: which allocation this is (1, 2, ...), see CpuStateFrame::CodeBufferGeneration
++  // which allocation this is
 +  uint64_t Generation {};
 +
    // Atomically allocate a fixed size buffer out of the current allocated codebuffer.
    // Lockless because it's just a linear allocator.
    struct CodeBufferAllocation {
-@@ -142,8 +145,14 @@ public:
+@@ -141,8 +144,14 @@ public:
  
    virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
  
-+  // steamgrator-switch2: the newest buffer's generation, read by the dispatcher (CpuStateFrame::LatestCodeBufferGeneration)
++  // the newest buffer's generation, read by the dispatcher
 +  const uint64_t* LatestGenerationPtr() const {
 +    return &LatestGeneration;
 +  }
@@ -249,21 +241,15 @@ index 708dd2668..77dd4746f 100644
    fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
  
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index 13dfe9cc9..47be3902e 100644
+index 56e7bbb0a..4563f518c 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -469,6 +469,17 @@ struct CpuStateFrame {
-    */
+@@ -463,6 +463,11 @@ struct CpuStateFrame {
+   // End of the call-ret stack, or 0. Horizon has no fault handler to reset it.
    uint64_t CallRetStackTop {};
  
-+  /**
-+   * @brief Generation of the code buffer this thread runs (CodeBuffer::Generation), and where the newest one's is
-+   *
-+   * steamgrator-switch2: a thread moves to a new code buffer only when it compiles, so a thread that only runs
-+   * code it already has holds the old buffer alive forever (boot 1219f: no buffer freed in a whole run, ~480 MB
-+   * of JIT memory for 128 MB in use). The dispatcher compares the two on every pass and on every entry from
-+   * native code; when they differ it goes through CompileBlock, which moves the thread over (UpdateCodeBuffer).
-+   */
++  // Generation of this thread's code buffer, and where the newest one's is. A thread that never compiles again
++  // would keep its old buffer forever.
 +  uint64_t CodeBufferGeneration {};
 +  const uint64_t* LatestCodeBufferGeneration {};
 +

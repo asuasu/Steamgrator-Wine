@@ -8,23 +8,21 @@
 typedef struct { uintptr_t v; } hzb_mutex;
 typedef struct { uintptr_t v; } hzb_cond;
 
-/* Only call these on runs of uniform state, the kernel refuses a change over mixed permissions. */
+/* the kernel refuses a change over mixed permissions, so one kind at a time */
 /* *size is the wish in (0 = default), the actual size out. Starts inaccessible, NULL on failure, never freed. */
 void *hzb_arena(size_t *size);
 size_t hzb_arena_default(void);
-/* Inaccessible on return, like the arena. hzb_fixed_unmap needs *cookie.
- * -1: ENOSYS (no fixed maps), EEXIST (taken), EINVAL (address refused), ENOMEM. */
+/* not accessible on return. hzb_fixed_unmap needs *cookie */
 int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie);
 /* Every page must be RW first. 0 or -1. */
 int hzb_fixed_unmap(uintptr_t addr, size_t size, void *cookie);
-/* Every page must be RW first, contents are kept. On failure the map is RW again if possible. 0 or -1 (EIO). */
+/* every page must be RW first, contents are kept */
 int hzb_fixed_seal(uintptr_t addr, size_t size, void *cookie, const struct hz_exec_range *exec, size_t n);
-/* Address space only, called once after the arena. NULL if there is none or HZ_LAZY says no.
- * hzb_commit takes memory here (ENOMEM when out) and hzb_decommit gives it back. */
+/* Only address space, memory comes with hzb_commit. NULL if there is none. */
 void *hzb_lazy_region(size_t *size);
 size_t hzb_lazy_free(void);
 void hzb_lazy_stats(size_t *mapped, size_t *pool_total, size_t *pool_used, size_t *heap);
-/* Process exit: also gives back what the region took from the heap. 0 or -1 */
+/* at exit only */
 int hzb_lazy_shutdown(void *base, size_t size);
 /* 1 if there will be a lazy region, the arena can be small then. */
 int hzb_lazy_wanted(void);
@@ -33,7 +31,7 @@ int hzb_commit(void *p, size_t n);   /* make RW, contents unspecified (mman.c ze
 int hzb_decommit(void *p, size_t n); /* make inaccessible, may or may not drop the backing */
 /* *until: end of the kernel block holding p, the answer holds up to there. */
 int hzb_readable(const void *p, uintptr_t *until);
-/* Uncached. q = { block address, block size, type | attr << 32, perm }. Returns whether p can be read. */
+/* q is block address, block size, type | attr << 32 and perm */
 int hzb_query(const void *p, uint64_t q[4]);
 int hzb_protect(void *p, size_t n, int prot); /* committed pages: HZ_PROT_NONE, READ or READ|WRITE */
 /* For mmap of files. Returns bytes read or -1. */
@@ -42,7 +40,7 @@ intptr_t hzb_file_read(int fd, void *buf, size_t n, int64_t off);
 void *hz_shared_alloc(size_t len);        /* RW and zeroed, pinned. NULL + errno. */
 void hz_shared_free(void *base);
 
-/* release(obj) runs when the last fd goes. hz_fd_obj_get returns NULL if fd was made with another release. */
+/* release(obj) runs when the last fd goes, and also tells the type */
 int hz_fd_obj_new(void *obj, void (*release)(void *), int cloexec);
 void *hz_fd_obj_get(int fd, void (*release)(void *), void (*ref)(void *));
 void hz_logf(const char *fmt, ...)

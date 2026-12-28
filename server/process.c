@@ -632,7 +632,11 @@ static void process_sigkill( void *private )
     if (process->sigkill_delay >= TICKS_PER_SEC / 2)
         signal = SIGKILL;
 
+#ifdef __horizon__
+    if (horizon_process_alive( process->unix_pid ) && !signal)
+#else
     if (!kill( process->unix_pid, signal ) && !signal)
+#endif
         process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
     else
     {

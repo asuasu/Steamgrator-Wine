@@ -1,5 +1,4 @@
-/* C port of relocgen.py; the reasons behind the heuristics are there. Where Python would raise, this longjmps out.
- * The file is never loaded whole, to save memory. */
+/* C port of relocgen.py, the reasons are there. The file is never loaded whole, to save memory. */
 #include "relocgen.h"
 #include "pe.h"
 
@@ -1160,7 +1159,6 @@ done:
     return K_UNK;
 }
 
-/* sibling_pointer() is not needed: based_accesses gives 'ptr' either way. */
 
 static int cmp_seq_f(const void *a, const void *b)
 {
@@ -1323,7 +1321,7 @@ static void build(R *r)
     i64 lo = 0, hi = 0;
     int k;
 
-    /* plus 16 bytes: an instruction or table starting in code may run past it */
+    /* a table that starts in code may run past it */
     r->code = rg_xcalloc(r, (size_t)(r->pe.nsec + 1) * sizeof(range_t));
     for (k = 0; k < r->pe.nsec; k++) {
         const sect_t *s = &r->pe.sec[k];

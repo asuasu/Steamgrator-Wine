@@ -1,5 +1,5 @@
-/* Build without -include horizon.h: read/close/poll here are the real ones.
- * fds >= HZ_FD_BASE are hzposix's, directory fds (horizon_fs.c) sit above those, the rest are newlib / libounce. */
+/* The real read, close and poll are used here, so build without -include horizon.h. Sends each fd to hzposix,
+ * horizon_fs.c or newlib. */
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -45,7 +45,7 @@ extern int horizon_is_log_fd( int fd );
 extern ssize_t horizon_remote_pread( int fd, void *buf, size_t len, off_t off );
 extern void horizon_remote_wait(void);
 
-/* newlib has no pread/pwrite. TODO: per-fd lock, or fsFileRead with an offset. */
+/* newlib has no pread or pwrite. TODO: lock per fd */
 static pthread_mutex_t pio_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static ssize_t positioned_io( int fd, void *buf, size_t count, off_t offset, int is_write )
@@ -102,7 +102,7 @@ int horizon_ftruncate( int fd, off_t length )
 #define NT_EVENT_READ   _IOR ('N', 0x8d, struct hz_ntsync_event_args)
 _Static_assert( sizeof(struct hz_ntsync_wait_args) == 40, "struct ntsync_wait_args layout" );
 
-/* int on purpose: libounce's _IOC casts to int, so these are negative */
+/* int on purpose, libounce's are negative */
 static int ntsync_op( int request )
 {
     switch (request)
@@ -230,7 +230,7 @@ int horizon_fstat( int fd, struct stat *st )
     if (!IS_SHIM(fd))
     {
         if (!fstat( fd, st )) return 0;
-        /* stdin and its dups have no fstat (ENOSYS): report a character device, like /dev/null */
+        /* stdin has no fstat, say it is /dev/null */
         if (errno != ENOSYS) return -1;
         memset( st, 0, sizeof(*st) );
         st->st_mode = S_IFCHR | 0666;
@@ -333,7 +333,7 @@ static int poll_fds( struct pollfd *fds, nfds_t nfds, int timeout )
 
     for (i = 0; i < nfds; i++) if (IS_SHIM(fds[i].fd)) shim++;
     if (!shim) return poll( fds, nfds, timeout );
-    /* same layout and bit values in BSD and Linux; hz_poll takes shim and BSD fds together */
+    /* same layout in BSD and Linux */
     return hz_poll( (struct hz_pollfd *)fds, nfds, timeout );
 }
 
@@ -359,7 +359,7 @@ int horizon_shutdown( int fd, int how )
 int horizon_pthread_kill( pthread_t thread, int sig )
 {
     if (pthread_equal( thread, pthread_self() )) return hz_raise( sig ) ? errno : 0;
-    /* another thread: suspend is cooperative (horizon/README.md) */
+    /* another thread: it has to stop by itself */
     (void)sig;
     return ENOSYS;
 }
@@ -471,7 +471,7 @@ long horizon_sysconf( int name )
     case _SC_CLK_TCK:          return 100;
     case _SC_PHYS_PAGES:
     {
-        /* HZ_RAM_MB (env.txt) reports less, for games that size their heaps by RAM */
+        /* HZ_RAM_MB reports less, for games that size their heaps by RAM */
         const char *mb = getenv( "HZ_RAM_MB" );
         unsigned long long ram = (mb && atoll( mb ) > 0 ? atoll( mb ) : 8879ull) * 1024 * 1024;
         return (long)(ram / 4096);
@@ -480,20 +480,35 @@ long horizon_sysconf( int name )
     }
 }
 
-/* build.sh renames the GPU driver's allocation calls to these. Its blocks of 1 MB and up come from
- * the lazy region, since they ran out of or fragmented the malloc heap, which stays as fallback. */
+/* build.sh points the GPU driver's allocations here, see horizon_gpumem.c. */
 #include <malloc.h>
 #include <stdio.h>
 
 extern void hz_lazy_release_logged( const char *who, void *p );  /* horizon_gpumem.c */
 
-/* jitCreate needs twice the code buffer, too much for malloc's heap when FEX grows it.
- * While this is set on the calling thread, big blocks come from the lazy region. */
+/* A JIT buffer needs twice its size, too much for malloc's heap. While this is set big blocks come from the
+ * lazy region. */
 static __thread int jit_lazy;
 void hz_jit_lazy( int on ) { jit_lazy = on; }
 
+/* Aligned to 2 MB the kernel uses big pages, a game's code is slow without them. */
+#define JIT_BLOCK ((size_t)2 << 20)
+
+extern void *__real_virtmemFindCodeMemory( size_t size, size_t guard );
+void *__wrap_virtmemFindCodeMemory( size_t size, size_t guard )
+{
+    char *p;
+
+    if (size < JIT_BLOCK || !(p = __real_virtmemFindCodeMemory( size + JIT_BLOCK, guard )))
+        return __real_virtmemFindCodeMemory( size, guard );
+    p = (char *)(((uintptr_t)p + JIT_BLOCK - 1) & ~(uintptr_t)(JIT_BLOCK - 1));
+    fprintf( stderr, "nro: JIT code at %p (%zu KB)\n", p, size >> 10 );
+    return p;
+}
+
 void *__libnx_aligned_alloc( size_t alignment, size_t size )
 {
+    if (jit_lazy && size >= JIT_BLOCK && alignment < JIT_BLOCK) alignment = JIT_BLOCK;
     if (jit_lazy && size >= ((size_t)1 << 20))
     {
         void *p = hz_lazy_alloc( size, alignment );

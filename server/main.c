@@ -245,7 +245,7 @@ static void init_limits(void)
 }
 
 #ifdef __horizon__
-/* started as a thread by horizon_server_start, with "-f" (no fork) */
+/* started as a thread by horizon_server_start */
 int horizon_wineserver_main( int argc, char *argv[] )
 #else
 int main( int argc, char *argv[] )

@@ -1,4 +1,4 @@
-From 75489a2b48c7a3de947d9699d25ae9c50df97f2f Mon Sep 17 00:00:00 2001
+From f245d7671b8c54ad060c9f7c84c6e1ed868a6b0d Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 20:00:00 -0300
 Subject: [PATCH 07/14] FEXCore: Skip guest null checks that compile-time facts
@@ -14,10 +14,10 @@ memory-throughput-bound loops. No check is emitted for:
    and a code block runs straight through, so the earlier check dominates.
 ---
  .../Source/Interface/Core/JIT/AtomicOps.cpp   | 20 ++--
- FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 95 ++++++++++++++++++-
- FEXCore/Source/Interface/Core/JIT/JITClass.h  | 23 ++++-
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 91 ++++++++++++++++++-
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 21 ++++-
  .../Source/Interface/Core/JIT/MemoryOps.cpp   | 24 ++---
- 4 files changed, 132 insertions(+), 30 deletions(-)
+ 4 files changed, 126 insertions(+), 30 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
 index 7ff9a8249..c4fbf3342 100644
@@ -114,16 +114,16 @@ index 7ff9a8249..c4fbf3342 100644
    if (CTX->HostFeatures.SupportsAtomics) {
      // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 3df752b7d..a3d3abd24 100644
+index 20e5a3014..33b8d4bdb 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -901,16 +901,96 @@ void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite
+@@ -898,16 +898,92 @@ void Arm64JITCore::EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite
    BindOrRestart(&Trap.Resume);
  }
  
 -void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
 -                                      uint8_t OffsetScale, bool IsWrite) {
-+// A compile-time constant guest address: a constant or a RIP-relative address.
++// Known at compile time.
 +bool Arm64JITCore::GuestConstantAddress(IR::OrderedNodeWrapper Node, uint64_t* Value) const {
 +  if (Node.IsInvalid() || Node.IsImmediate()) {
 +    return false;
@@ -144,7 +144,7 @@ index 3df752b7d..a3d3abd24 100644
 +  return false;
 +}
 +
-+// The guest RSP as read at block level: a thread's stack is never in the null page.
++// A thread's stack is never in the null page.
 +bool Arm64JITCore::IsGuestStackPointer(IR::OrderedNodeWrapper Node) const {
 +  if (Node.IsInvalid() || Node.IsImmediate()) {
 +    return false;
@@ -157,11 +157,7 @@ index 3df752b7d..a3d3abd24 100644
 +  return Op->Class == IR::RegClass::GPR && Op->Reg == X86State::REG_RSP;
 +}
 +
-+// Whether an access at AddrNode + (RegOffset extended and shifted) + Imm needs a runtime check, recording what the
-+// check will prove. Skipped: constant addresses at or above the null page (below it the check stays and always
-+// traps), RSP plus a displacement, and accesses an earlier check in this code block already covers (same base and
-+// register offset, displacement at least as large: addresses grow with it, and nothing in a 47-bit user address
-+// space wraps around).
++// Skips constant addresses, the stack, and what an earlier check covers.
 +bool Arm64JITCore::GuestNullCheckNeeded(IR::OrderedNodeWrapper AddrNode, IR::OrderedNodeWrapper RegOffset,
 +                                        IR::MemOffsetType OffsetType, uint8_t Shift, int64_t Imm) {
 +  const bool HasReg = !RegOffset.IsInvalid();
@@ -200,7 +196,7 @@ index 3df752b7d..a3d3abd24 100644
      return;
    }
  
--  // Compute the full effective address: a small base with a large displacement (e.g. [index + table]) is valid.
+-  // A small base with a large displacement is valid, so use the full address.
 -  auto EA = Base;
    uint64_t Const {};
    const auto Shift = FEXCore::ilog2(OffsetScale);
@@ -213,12 +209,12 @@ index 3df752b7d..a3d3abd24 100644
 +    }
 +  }
 +
-+  // Compute the full effective address: a small base with a large displacement (e.g. [index + table]) is valid.
++  // A small base with a large displacement is valid, so use the full address.
 +  auto EA = Base;
    if (Offset.IsInvalid()) {
      // Base only.
    } else if (IsInlineConstant(Offset, &Const)) {
-@@ -933,10 +1013,13 @@ void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNode
+@@ -930,10 +1006,13 @@ void Arm64JITCore::EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNode
    EmitGuestNullTrapBranch(EA, IsWrite);
  }
  
@@ -233,27 +229,27 @@ index 3df752b7d..a3d3abd24 100644
  
    auto EA = Base;
    if (ImmOffset) {
-@@ -1065,6 +1148,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -1062,6 +1141,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
  
    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-+    // A code block can be entered from several places: checks from another block prove nothing here.
++    // A block has many ways in, so checks from another one prove nothing.
 +    ProvenNullChecks.clear();
  #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
      LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
  #endif
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index a0d8ef280..87b1ee6d3 100644
+index 824708c84..3fea0c373 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -128,9 +128,26 @@ private:
+@@ -126,9 +126,24 @@ private:
    };
    fextl::vector<PendingHostTrap> PendingHostTraps;
    PendingHostTrap& AddHostTrap(uint64_t Reason, std::optional<ARMEmitter::Register> Address);
 -  void EmitGuestNullCheck(ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale,
 -                          bool IsWrite);
 -  void EmitGuestNullCheck(ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
-+  // AddrNode is the IR node of Base: what is known about it at compile time decides whether a check is emitted.
++  // AddrNode tells what is known about Base, to skip the check.
 +  void EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
 +                          IR::MemOffsetType OffsetType, uint8_t OffsetScale, bool IsWrite);
 +  void EmitGuestNullCheck(IR::OrderedNodeWrapper AddrNode, ARMEmitter::Register Base, int64_t ImmOffset, bool IsWrite);
@@ -261,9 +257,7 @@ index a0d8ef280..87b1ee6d3 100644
 +                            uint8_t Shift, int64_t Imm);
 +  bool GuestConstantAddress(IR::OrderedNodeWrapper Node, uint64_t* Value) const;
 +  bool IsGuestStackPointer(IR::OrderedNodeWrapper Node) const;
-+  // What the checks already emitted in the current code block prove (reset at each block): Base + Imm (+ the
-+  // register offset, when there is one) is at or above the null page. The IR is SSA, so a node's value never
-+  // changes, and a code block runs straight through: a later access the earlier check covers needs no check.
++  // Reset at each block.
 +  struct ProvenNullCheck {
 +    uint32_t Base;
 +    uint32_t RegOffset;

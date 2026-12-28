@@ -1,5 +1,4 @@
-/* Registers the crypto unixlibs, whose tables stage nro renames (one NRO, one global name).
- * Build without -include horizon.h. */
+/* Registers the crypto unixlibs. Build without -include horizon.h. */
 #include <stddef.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -35,7 +34,7 @@ int horizon_register_crypto_unixlibs( void )
     return 0;
 }
 
-/* Seeds every mbedTLS DRBG. No weaker fallback: when csrng is unavailable the caller fails. */
+/* no weaker fallback, the caller fails without csrng */
 static pthread_mutex_t csrng_lock = PTHREAD_MUTEX_INITIALIZER;
 static int csrng_state;  /* 0 not tried, 1 up, -1 failed */
 

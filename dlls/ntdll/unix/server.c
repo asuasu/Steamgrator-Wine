@@ -1087,6 +1087,22 @@ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
 }
 
 
+#ifdef __horizon__
+void horizon_close_cached_fds(void)
+{
+    unsigned int i, j;
+
+    for (i = 0; i < FD_CACHE_ENTRIES; i++)
+    {
+        if (!fd_cache[i]) continue;
+        for (j = 0; j < FD_CACHE_BLOCK_SIZE; j++)
+            if (fd_cache[i][j].s.fd > 0) close( fd_cache[i][j].s.fd - 1 );
+        if (i) munmap( fd_cache[i], FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry) );
+    }
+}
+#endif
+
+
 /***********************************************************************
  *           add_fd_to_cache
  *
@@ -1423,15 +1439,15 @@ static void server_connect_error( const char *serverdir )
  * Attempt to connect to an existing server socket.
  */
 #ifdef __horizon__
-/* The wineserver is a thread here, so no master socket: we get one end of a socketpair it already accepted. */
+/* The server is a thread here, so there is no master socket. */
 extern int horizon_server_connect(void);
 
 static int server_connect(void)
 {
     int s;
 
-    /* The prefix must exist before the server thread starts, it loads the registry at once.
-     * Don't restore the cwd: it is process-wide and would race the server's fchdir to the prefix. */
+    /* The server loads the registry at once, so the prefix must exist. Don't restore the cwd, the server
+     * shares it. */
     initial_cwd = setup_config_dir();
     s = horizon_server_connect();
     if (s == -1) fatal_perror( "horizon_server_connect" );
@@ -1621,14 +1637,17 @@ static int init_thread_pipe(void)
  * Close server socket and exit process normally.
  */
 #ifdef __horizon__
-/* nro_main.c: exits on a stack outside the memory given back to hbloader */
+/* nro_main.c */
 extern void horizon_exit( int status ) __attribute__((noreturn));
+extern void horizon_process_exit( int status );  /* horizon_process.c: returns for the first program only */
+extern int horizon_process_socket(void);
 #endif
 
 void process_exit_wrapper( int status )
 {
     close( fd_socket );
 #ifdef __horizon__
+    horizon_process_exit( status );
     horizon_exit( status );
 #endif
     exit( status );
@@ -1654,6 +1673,10 @@ size_t server_init_process(void)
     DWORD pid, tid;
 
     server_pid = -1;
+#ifdef __horizon__
+    if (horizon_process_socket() >= 0) fd_socket = horizon_process_socket();
+    else
+#endif
     if (env_socket)
     {
         fd_socket = atoi( env_socket );
@@ -2016,7 +2039,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
     fd = remove_fd_from_cache( handle );
     close_inproc_sync( handle );
 #ifdef __horizon__
-    /* close before the request: the server may delete this file, and Horizon won't delete an open one */
+    /* close first, Horizon won't delete an open file */
     if (fd != -1) close( fd );
     fd = -1;
 #endif

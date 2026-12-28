@@ -1,6 +1,4 @@
-/* Force-included first in every unix-side object, so the system headers are read before the renames below.
- * The renames are object-like on purpose: a struct member called "read" or "poll" gets renamed everywhere alike.
- * sigaction() for SIGSEGV/SIGBUS/SIGILL succeeds, but no fault ever reaches the handler. */
+/* Included first in every unix-side object. Reads the system headers before the renames below. */
 #ifndef WINE_HORIZON_H
 #define WINE_HORIZON_H
 
@@ -219,7 +217,14 @@ static inline int horizon_sigaltstack( const hz_stack_t *ss, hz_stack_t *old )
 }
 #define sigaltstack horizon_sigaltstack
 
-/* on another thread SIGUSR1 is a cooperative suspend request (horizon/README.md) */
+/* every Windows program is in one Horizon process: a number for each (horizon_process.c) */
+int horizon_getpid(void);
+#define getpid horizon_getpid
+int horizon_processes_enabled(void);
+void horizon_process_killed( int pid );
+int horizon_process_alive( int pid );
+
+/* on another thread SIGUSR1 is a suspend request */
 int horizon_pthread_kill( pthread_t thread, int sig );
 #define pthread_kill horizon_pthread_kill
 
@@ -248,7 +253,7 @@ int horizon_execv( const char *path, char *const argv[] );
 pid_t horizon_gettid(void);
 #define gettid horizon_gettid
 
-/* Stand-ins for what newlib / libounce lack: meaningless here, or make the Linux feature turn itself off. */
+/* What newlib and libounce lack. These do nothing, or turn the feature off. */
 
 /* always ENOSYS; only futex/membarrier/gettid users call it */
 long horizon_syscall( long nr, ... );
@@ -325,13 +330,12 @@ long horizon_sysconf( int name );
 /* exFAT has no modes */
 static inline mode_t horizon_umask( mode_t mask ) { (void)mask; return 022; }
 #define umask horizon_umask
-/* uid 0 matches newlib's st_uid, so "not owned by you" checks pass.
- * No passwd entry: HOME/USER come from the env. */
+/* 0 matches newlib's st_uid. No passwd, HOME and USER come from the env. */
 struct passwd;
 static inline uid_t horizon_getuid( void ) { return 0; }
 static inline struct passwd *horizon_getpwuid( uid_t uid ) { (void)uid; return NULL; }
 #define getuid   horizon_getuid
-/* without libnx's "sdmc:" prefix, so joined paths keep one ':' at most */
+/* without "sdmc:", so a joined path has one ':' at most */
 char *horizon_getcwd( char *buf, size_t size );
 #define getcwd   horizon_getcwd
 /* newlib's returns NULL */
@@ -368,7 +372,7 @@ int horizon_uname( struct utsname *buf );
 #define ENOTSUP EOPNOTSUPP
 #endif
 
-/* TODO: build it from nifm. Until then no interfaces, and binds stay unrestricted. */
+/* TODO: build it from nifm */
 #ifndef HAVE_IFADDRS_H
 struct ifaddrs
 {
@@ -386,8 +390,7 @@ static inline void horizon_freeifaddrs( struct ifaddrs *list ) { (void)list; }
 static inline unsigned int horizon_if_nametoindex( const char *name ) { (void)name; errno = ENXIO; return 0; }
 #define if_nametoindex horizon_if_nametoindex
 
-/* MapJitImage's number on the console's current kaiHEN (65016 is ReleaseNros there).
- * Change it here when kaiHEN is updated. */
+/* Number of MapJitImage, change it when kaiHEN changes. 65016 unloads every NRO! */
 #ifndef HORIZON_RO_CMD_MAP_JIT_IMAGE
 #define HORIZON_RO_CMD_MAP_JIT_IMAGE 65017
 #endif

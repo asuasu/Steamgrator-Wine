@@ -5606,7 +5606,7 @@ static void get_text_metr_size( HDC hdc, LOGFONTW *lf, TEXTMETRICW *metric, UINT
         if (hfont) NtGdiDeleteObjectApp( hfont );
         return;
     }
-    /* keeps the metrics initialised if GetTextMetrics fails (no font engine) */
+    /* in case GetTextMetrics fails */
     metric->tmHeight = -1;
     metric->tmExternalLeading = 0;
     ret = get_char_dimensions( hdc, metric, NULL );

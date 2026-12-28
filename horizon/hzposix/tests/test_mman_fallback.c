@@ -1,4 +1,4 @@
-/* something else holds the base. An explicit base isn't moved, so fall back to the heap */
+/* the base is taken and can't move, so use the heap */
 #include "test.h"
 
 #define PG HZ_PAGE_SIZE

@@ -991,8 +991,8 @@ void stop_thread( struct thread *thread )
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
 #ifdef __horizon__
-    /* No signals between threads, so the context would stay pending and NtSuspendThread would wait forever.
-     * A thread in a server wait is already stopped: complete it now, without registers. */
+    /* No signals here, so NtSuspendThread would wait forever. A thread in a server wait is already stopped:
+     * finish it now, without registers. */
     if (thread != current && thread->wait)
     {
         thread->context->status  = STATUS_SUCCESS;
@@ -1000,8 +1000,7 @@ void stop_thread( struct thread *thread )
         signal_sync( thread->context->sync );
         return;
     }
-    /* Elsewhere: EINTR the ntsync wait so the thread asks for its pending suspend (linux_wait_objs).
-     * NtSuspendThread rings the FEX doorbell for x86 code. */
+    /* Interrupt the wait so the thread sees the suspend. */
     if (thread != current && thread->unix_tid != -1 && is_process_init_done( thread->process ))
     {
         hz_ntsync_interrupt( (unsigned int)thread->unix_tid );
@@ -1033,7 +1032,7 @@ int resume_thread( struct thread *thread )
     {
         if (!(--thread->suspend)) resume_delayed_debug_events( thread );
 #ifdef __horizon__
-        /* stop_thread completed this context for a waiting thread, nothing to hand back */
+        /* made by stop_thread, nothing to hand back */
         if (!is_thread_suspended( thread ) && thread->context && thread->context->in_wait)
         {
             release_object( thread->context );
@@ -1531,8 +1530,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
         {
 #ifdef __horizon__
-            /* No signals between threads, so system APCs outside a server wait would be dropped.
-             * Interrupt the ntsync wait instead; ntdll then fetches the APC (linux_wait_objs). */
+            /* No signals here, so interrupt the wait and ntdll fetches the APC. */
             if (thread->unix_tid == -1) return 0;
             hz_ntsync_interrupt( (unsigned int)thread->unix_tid );
 #else
@@ -1697,7 +1695,16 @@ void kill_thread( struct thread *thread, int violent_death )
     kill_console_processes( thread, 0 );
     abandon_mutexes( thread );
     signal_sync( thread->sync );
+#ifdef __horizon__
+    /* No SIGQUIT here, it leaves at its next server call. See horizon_process.c. */
+    if (violent_death && thread->unix_tid != -1 && horizon_processes_enabled())
+    {
+        hz_ntsync_interrupt( (unsigned int)thread->unix_tid );
+        horizon_process_killed( thread->unix_pid );
+    }
+#else
     if (violent_death) send_thread_signal( thread, SIGQUIT );
+#endif
     cleanup_thread( thread );
     remove_process_thread( thread->process, thread );
     release_object( thread );

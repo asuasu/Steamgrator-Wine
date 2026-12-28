@@ -473,8 +473,7 @@ WND *get_win_ptr( HWND hwnd )
         if (is_desktop_window( hwnd )) win = WND_DESKTOP;
     }
 #ifdef __horizon__
-    /* No explorer: the server makes the desktop windows in this process but they have no client WND.
-     * Treat them as WND_DESKTOP, like any non-explorer process does. */
+    /* No explorer: the desktop windows have no client WND, so treat them as WND_DESKTOP. */
     else if (!win && is_desktop_window( hwnd )) win = WND_DESKTOP;
 #endif
     return win;

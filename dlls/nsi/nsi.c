@@ -33,8 +33,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
 static HANDLE nsi_device = INVALID_HANDLE_VALUE;
 static HANDLE nsi_device_async = INVALID_HANDLE_VALUE;
 
-/* Horizon has no winedevice.exe to load nsiproxy.sys, so call its unixlib from here
- * and emulate the driver's table ioctls. */
+/* No winedevice.exe on Horizon to load nsiproxy.sys, so call its unixlib from here. */
 #define NSI_STATUS_SUCCESS           ((NTSTATUS)0x00000000)
 #define NSI_STATUS_BUFFER_OVERFLOW   ((NTSTATUS)0x80000005)
 #define NSI_STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
@@ -150,7 +149,6 @@ static NTSTATUS nsiproxy_direct( DWORD code, void *in_buf, DWORD in_len, void *o
     return NSI_STATUS_NOT_SUPPORTED;
 }
 
-/* device is INVALID_HANDLE_VALUE only after load_nsiproxy_unixlib succeeded */
 static BOOL nsi_ioctl( HANDLE device, DWORD code, void *in_buf, DWORD in_len, void *out_buf, DWORD out_len,
                        DWORD *received )
 {

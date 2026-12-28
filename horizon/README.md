@@ -17,6 +17,7 @@ GStreamer and the Vulkan and OpenGL drivers.
 | `drv/`, `net/`, `crypto/` | The display driver, and the unix sides of dnsapi, nsiproxy, crypt32, bcrypt and secur32 (mbedTLS) |
 | `hzposix/` | The part of POSIX that Wine and FEX need, over libounce: mmap, pipes, signals, threads |
 | `relocgen/` | Rebuilds the relocations of 32-bit programs that have none |
+| `instance/` | The link script and globals that give each Windows program its own copy of the unix side |
 | `gst/` | GStreamer for the console |
 | `fex/` | The patches for [FEX](https://github.com/FEX-Emu/FEX), which translates x86 code |
 | `test/` | Test programs for the PC and the console |
@@ -78,6 +79,18 @@ fatal. x18, where Windows code keeps the TEB, is preserved by the kernel.
 There is no fork, exec or second process. The wineserver is a thread, connected by in-process pipes, and passes file
 descriptors by reference. The current directory is one for both, so files are opened by absolute path. When a launcher starts
 its game, `horizon_chain.c` closes the launcher and starts `wine.nro` again with the game.
+
+### Several programs at once (off by default)
+
+With `launch.parallel_programs=1` in the game's settings, `horizon_process.c` keeps the launcher open and runs the new
+program next to it, up to three. Each has its own copy of the unix side's globals: `build.sh nro` links those objects three
+times into one relocatable object each (`instance/`). The programs share one address space, so nothing protects one from
+the other's stray writes. The wineserver is one for all.
+
+### Modules
+
+`horizon_modules.c` puts optional components (Wine Mono) over the prefix for one launch: their files are found before the
+prefix's own and what the modules add to the registry is not saved into it.
 
 ### Suspend
 

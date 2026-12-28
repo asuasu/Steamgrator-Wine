@@ -1,5 +1,4 @@
-/* secur32's unix side over mbedTLS 2.28. Same call table as schannel_gnutls.c; no TLS 1.3 or DTLS.
- * The peer chain isn't checked here: schannel.c's callers do that, as with GnuTLS. */
+/* secur32's unix side on mbedTLS 2.28, like schannel_gnutls.c. No TLS 1.3 or DTLS. */
 
 #if 0
 #pragma makedep unix
@@ -247,10 +246,9 @@ static NTSTATUS schan_create_session( void *args )
     mbedtls_ssl_conf_rng( &s->conf, hz_drbg_random, &drbg );
     mbedtls_ssl_conf_min_version( &s->conf, MBEDTLS_SSL_MAJOR_VERSION_3, min );
     mbedtls_ssl_conf_max_version( &s->conf, MBEDTLS_SSL_MAJOR_VERSION_3, max );
-    /* schannel's callers check the peer chain; clients don't ask for a client certificate */
+    /* schannel's callers check the certificates */
     mbedtls_ssl_conf_authmode( &s->conf, MBEDTLS_SSL_VERIFY_NONE );
 #ifdef MBEDTLS_SSL_CBC_RECORD_SPLITTING
-    /* schannel.c sizes header/data/trailer for one record per EncryptMessage */
     mbedtls_ssl_conf_cbc_record_splitting( &s->conf, MBEDTLS_SSL_CBC_RECORD_SPLITTING_DISABLED );
 #endif
 #ifdef MBEDTLS_SSL_RENEGOTIATION
@@ -602,7 +600,6 @@ static NTSTATUS schan_get_cipher_info( void *args )
 
     snprintf( bits, sizeof(bits), "%u", (unsigned int)info->dwCipherLen );
 
-    /* TLS_<kx>_<cert>_WITH_<cipher>_<bits>_<mode>_<hash>; AEAD suites end with their PRF hash */
     info->szCipherSuite[0] = 0;
     append_str( info->szCipherSuite, "TLS_" );
     append_str( info->szCipherSuite, get_exchange_str( suite, TRUE ));
@@ -619,7 +616,7 @@ static NTSTATUS schan_get_cipher_info( void *args )
     return SEC_E_OK;
 }
 
-/* tls-unique (RFC 5929) is the first Finished. Sessions are never resumed, so it's always the client's. */
+/* the first Finished is always the client's, sessions are never resumed */
 static NTSTATUS schan_get_unique_channel_binding( void *args )
 {
     const struct get_unique_channel_binding_params *params = args;
@@ -933,7 +930,7 @@ static BOOL import_capi_rsa_key( mbedtls_pk_context *pk, ULONG key_size, const B
     for (i = 0; i < len16; i++) p[i] = src[len16 - 1 - i];
     src += len16;
     for (i = 0; i < len16; i++) q[i] = src[len16 - 1 - i];
-    src += 4 * len16;  /* skip q, e1, e2, u: mbedtls_rsa_complete recomputes the CRT values */
+    src += 4 * len16;  /* mbedtls_rsa_complete works these out again */
     for (i = 0; i < len8; i++) d[i] = src[len8 - 1 - i];
     e[0] = rsakey->pubexp >> 24;
     e[1] = rsakey->pubexp >> 16;
@@ -1038,7 +1035,7 @@ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
 
 #ifdef _WIN64
 
-/* as schannel_gnutls.c, but too many buffers is refused, not asserted */
+/* like schannel_gnutls.c, but refuse too many buffers */
 
 typedef ULONG PTR32;
 

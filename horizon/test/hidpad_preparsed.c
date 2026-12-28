@@ -1,7 +1,6 @@
 /* Prints the preparsed data of the virtual Xbox 360 pad for dlls/ntdll/unix/hidpad.c, using Wine's own parser.
  * Regenerate when include/wine/hid.h or the descriptor changes (64-bit Linux gcc):
- *   podman run --rm --network none -v "<repo>:/work" -w /work steamgrator-switch bash -c 'gcc -w -D__WINESRC__ -I
- * include -o /tmp/g horizon/test/hidpad_preparsed.c && /tmp/g' */
+ *   podman run --rm --network none -v "<repo>:/work" -w /work steamgrator-switch bash -c 'gcc -w -D__WINESRC__ -I include -o /tmp/g horizon/test/hidpad_preparsed.c && /tmp/g' */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>

@@ -1891,7 +1891,7 @@ end:
 
 #elif defined(__horizon__)
 
-/* Horizon has no topology query, so this is the fixed Switch 2 one (8x Cortex-A78C, no SMT). */
+/* Horizon can't tell, so this is the Switch 2: 8 cores, no SMT. */
 static NTSTATUS create_logical_proc_info(void)
 {
     CACHE_DESCRIPTOR l1i = { .Level = 1, .Associativity = 4,  .LineSize = 0x40, .Type = CacheInstruction, .Size = 64 * 1024 };
@@ -2047,7 +2047,7 @@ extern void randomGet( void *buf, size_t len );  /* libnx, seeded by the kernel 
 static void get_random( void *buf, ULONG len )
 {
 #ifdef __horizon__
-    /* Horizon has no /dev/urandom or getrandom, the buffer would keep stack leftovers. */
+    /* no /dev/urandom on Horizon */
     randomGet( buf, len );
     return;
 #endif
@@ -3068,7 +3068,7 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
 
 #ifdef __horizon__
     {
-        /* Free is what the lazy region can still commit, capped at the reported RAM (HZ_RAM_MB). */
+        /* what can still be committed, up to HZ_RAM_MB */
         extern size_t hz_mmap_lazy_free(void);
         totalram = (unsigned long long)sysconf( _SC_PHYS_PAGES ) * page_size;
         freeram = min( totalram, hz_mmap_lazy_free() );

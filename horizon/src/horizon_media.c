@@ -1,6 +1,5 @@
-/* malloc's heap is too small for video, so build.sh points the video libraries' malloc here.
- * Big blocks come from the lazy region, small ones from a shared arena in it; malloc is the fallback.
- * HZ_MEDIA_LAZY=0 keeps everything in malloc's heap. */
+/* malloc's heap is too small for video, so the video libraries use the lazy region. HZ_MEDIA_LAZY=0 turns it
+ * off. */
 #include <errno.h>
 #include <malloc.h>
 #include <stdatomic.h>
@@ -27,10 +26,10 @@ static SRWLOCK arena_lock = SRWLOCK_INIT;
 
 #define MEDIA_LAZY_MIN ((size_t)256 << 10)  /* from here on, a block of its own in the lazy region */
 
-/* for the log. The heap figure drifts: blocks from newlib (strdup) are only seen when freed. */
+/* only for the log, not exact */
 static atomic_long heap_bytes, lazy_bytes;
 static atomic_int lazy_blocks;
-static atomic_int borrow_mode;  /* 0: not known yet (a constructor may allocate before env.txt is read), 1 on, 2 off */
+static atomic_int borrow_mode;  /* 0: not known yet, 1 on, 2 off */
 
 void hz_media_stats( long *heap, long *lazy, int *blocks )
 {
@@ -39,7 +38,7 @@ void hz_media_stats( long *heap, long *lazy, int *blocks )
     *blocks = atomic_load( &lazy_blocks );
 }
 
-/* log it here: GLib's own failure report allocates and recurses until the stack ends */
+/* log it here, GLib's own report allocates and recurses */
 static void *heap_block( void *p, size_t size )
 {
     static atomic_int logged;
@@ -372,7 +371,7 @@ void *hz_media_realloc( void *p, size_t size )
         if (size <= old && size >= old / 2) return p;
         q = hz_media_malloc( size );
     }
-    else if (!(q = borrow( 0, size ))) /* malloc's block (a fallback, or newlib's) stays there if nothing is lent */
+    else if (!(q = borrow( 0, size ))) /* malloc's blocks stay there if nothing is lent */
     {
         if ((q = heap_block( realloc( p, size ), size ))) atomic_fetch_sub( &heap_bytes, (long)old );
         return q;
@@ -385,7 +384,7 @@ void *hz_media_realloc( void *p, size_t size )
     return q;
 }
 
-/* For horizon_gpumem.c, when malloc refused: works with HZ_MEDIA_LAZY=0 too. Not zeroed. */
+/* For horizon_gpumem.c, when malloc refused. Not zeroed. */
 void *hz_rescue_alloc( size_t align, size_t size )
 {
     if (align < 16) align = 16;

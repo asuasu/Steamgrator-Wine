@@ -1,23 +1,6 @@
 /*
- * dnsapi unixlib for Horizon (Nintendo Switch 2)
- *
- * Replaces Wine's dlls/dnsapi/libresolv.c: Horizon has no libresolv. Same unix calls, same results:
- *
- * - get_serverlist: the DNS servers nifm reports for the current connection (horizon_net.h), or the
- *   ones a DnsQuery caller passed (set_serverlist, kept as libresolv keeps them in _res).
- * - get_searchlist: empty (a console has no search domains).
- * - query: a DNS query of our own over UDP (TCP when the answer is truncated or the caller asks for
- *   it), answering with the raw response message as res_query does; dnsapi.dll parses it. The
- *   sockets go through the port's connect/sendmsg/recvmsg/poll (horizon.h), so a server outside the
- *   LAN is reached through the PC's SOCKS5 relay like every other socket (horizon_socks.c). When no
- *   server gives an answer or a name error (none configured, timeouts, SERVFAIL/REFUSED), A and AAAA
- *   fall back to getaddrinfo (resolved by the PC, as Winsock's names are) and get an answer message
- *   built from its addresses.
- *
- * Only the record types dnsapi.dll parses safely are queried (A, NS, CNAME, SOA, PTR, MX, TXT, AAAA,
- * SRV); others fail with DNS_ERROR_RCODE_NOT_IMPLEMENTED. Every answer is checked end to end (each
- * name, label and record inside the message, compression pointers only backwards) before dnsapi.dll
- * sees it: Horizon cannot catch the memory fault a malformed packet could cause in a parser.
+ * dnsapi's unix side for Horizon, in place of libresolv.c. Without an answer from a DNS server it asks
+ * getaddrinfo, which the PC resolves. Every answer is checked, a memory fault would end the game.
  *
  * Copyright 2021 Hans Leidekker for CodeWeavers (interface and error mapping as libresolv.c)
  *
@@ -80,7 +63,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(dnsapi);
 #define FALLBACK_TTL    60       /* answers built from getaddrinfo carry no TTL */
 #define MAX_FALLBACK_ADDRS 16
 
-/* set by DnsQuery's pServers; kept for the rest of the process, as libresolv does */
+/* set by DnsQuery's pServers, kept like libresolv does */
 static pthread_mutex_t override_lock = PTHREAD_MUTEX_INITIALIZER;
 static UINT override_servers[MAX_SERVERS]; /* needs override_lock, network byte order */
 static UINT override_count;                /* needs override_lock */
@@ -243,7 +226,7 @@ static BOOL encode_name( const char *name, BYTE *out, UINT *out_len )
     return TRUE;
 }
 
-/* compression pointers may only go to earlier offsets, so no loops */
+/* pointers may only go back, so no loops */
 static BOOL check_name( const BYTE *msg, UINT len, UINT *pos )
 {
     UINT p = *pos, total = 0, jumps = 0;
@@ -336,7 +319,7 @@ static BOOL check_rdata( const BYTE *msg, UINT len, WORD type, UINT start, UINT 
         }
         return TRUE;
     case DNS_TYPE_SIG:
-        /* record.c copies the signature without checking that the signer's name ended inside the record */
+        /* record.c copies the signature without checking this */
         return FALSE;
     default:
         /* dnsapi.dll doesn't parse it, or only copies rdlen bytes */
@@ -695,7 +678,7 @@ static NTSTATUS resolv_query( void *args )
             }
             if (!ans) continue;
 
-            /* errors map as in libresolv.c; SERVFAIL/NOTIMP/REFUSED/FORMERR try the next server, as res_send does */
+            /* same errors as libresolv.c */
             rcode = ans[3] & 0x0f;
             switch (rcode)
             {

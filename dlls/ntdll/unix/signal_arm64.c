@@ -361,8 +361,7 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 
 
 #ifdef __horizon__
-/* No SIGUSR1 on Horizon, so NtSuspendThread only stopped threads waiting in the server and Unity's GC froze.
- * The thread now stops itself at the FEX suspend doorbell or in an ntsync wait. See horizon/README.md. */
+/* No SIGUSR1 on Horizon, so the thread has to stop itself. See horizon/README.md. */
 void horizon_ring_suspend( TEB *teb )
 {
     struct arm64_thread_data *data = (struct arm64_thread_data *)((struct ntdll_thread_data *)&teb->GdiTebBatch)->cpu_data;
@@ -382,7 +381,7 @@ BOOL horizon_suspend_pending( BOOL rung_only )
            == STATUS_THREAD_WAS_SUSPENDED;
 }
 
-/* stop here with the syscall frame's context, as usr1_handler does on Linux */
+/* stop here, like usr1_handler on Linux */
 void horizon_suspend_in_syscall( BOOL rung_only )
 {
     static LONG logged;
@@ -410,7 +409,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
     NTSTATUS status;
 
 #ifdef __horizon__
-    /* FEX's doorbell trap lands here with the x64 context. No usr1_handler to mark the suspend, so ask the server */
+    /* no usr1_handler to mark the suspend, so ask the server */
     if (!arm64_data->suspend_pending && cpu_area && !cpu_area->InSyscallCallback && !cpu_area->InSimulation &&
         horizon_suspend_pending( TRUE ))
         arm64_data->suspend_pending = TRUE;
@@ -1575,6 +1574,15 @@ NTSTATUS signal_alloc_thread( TEB *teb )
 }
 
 
+#ifdef __horizon__
+/* signal_start_thread would keep the pthread's stack, which isn't the kernel stack here */
+void horizon_use_kernel_stack( struct ntdll_thread_data *thread_data )
+{
+    thread_data->syscall_frame = (struct syscall_frame *)((char *)thread_data->kernel_stack + kernel_stack_size) - 1;
+}
+#endif
+
+
 /**********************************************************************
  *             signal_free_thread
  */
@@ -1633,12 +1641,10 @@ void signal_init_process(void)
 void syscall_dispatcher_return_slowpath(void)
 {
 #ifdef __horizon__
-    /* raise() gives usr2_handler no registers here, so do its work on the syscall frame.
-     * x16/x17 become pc/sp, unlike Linux. Only matters to native code resuming with live x16/x17. */
+    /* raise() gives no registers here, so do usr2_handler's work on the syscall frame. */
     struct syscall_frame *frame = get_syscall_frame();
 
-    /* the flag can be stale when the frame was pointed at EC code since, so decide from frame->pc like
-     * usr2_handler */
+    /* the flag can be old, so decide from frame->pc like usr2_handler */
     frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     if (is_emulated_code( frame->pc ))
     {
@@ -1943,8 +1949,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
  */
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "hint 34\n\t" /* bti c */
-                   /* Horizon: a DLL without its unix side has a NULL handle and some call it anyway.
-                    * The read below would kill the process, so fail the call. */
+                   /* Some DLLs without a unix side get called anyway, and the read below would crash. */
                    "cbz x0, 9f\n\t"
                    "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
                    "stp x18, x19, [x10, #0x90]\n\t"

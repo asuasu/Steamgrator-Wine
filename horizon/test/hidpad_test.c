@@ -1,6 +1,5 @@
 /* gcc -g -fsanitize=undefined -fshort-wchar -DWINE_UNIX_LIB -D__WINESRC__ -Ibuild/wine-tools/include
- * -Iwine/src/include
- *     -Iwine/src/dlls/ntdll horizon/test/hidpad_test.c -lpthread
+ *     -Iwine/src/include -Iwine/src/dlls/ntdll horizon/test/hidpad_test.c -lpthread
  * Reads like Unity 2018 does: an overlapped read that waits, a button, one report, then the next read. */
 #include "../../src/dlls/ntdll/unix/hidpad.c"
 #include <assert.h>
@@ -77,12 +76,12 @@ int main( void )
     assert( !io.Status && io.Information == 13 && events_set == 1 && a[11] == 1 && !(a[12] & 0x3c) );
     pump(); assert( events_set == 1 && !hidpad_waiting );
 
-    /* released before the next read: that one gets it at once, the one after waits */
+    /* released before the next read, which gets it at once */
     pad.buttons = 0;
     assert( !hidpad_read( h, ev, NULL, 7, &io, a, 13 ) && !a[11] && events_set == 2 && completions == 1 );
     assert( hidpad_read( h, ev, NULL, 7, &io, a, 13 ) == STATUS_PENDING );
 
-    /* a second read on the handle gets the second change, two handles both get one */
+    /* a second read on the handle gets the second change */
     io.Status = io2.Status = io3.Status = STATUS_PENDING;
     assert( hidpad_read( h, ev, NULL, 0, &io2, b, 13 ) == STATUS_PENDING );
     h2 = open_pad( 0 );

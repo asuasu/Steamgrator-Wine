@@ -35,8 +35,7 @@ stage_hosttools() {
 
 stage_autoconf() {
     log "autoconf"
-    # autogen.sh minus aclocal, since Wine's aclocal.m4 is hand-written.
-    # The Proton tree does not commit generated files.
+    # autogen.sh minus aclocal, Wine's aclocal.m4 is hand-written.
     (cd "$WSRC" && tools/make_requests && tools/make_specfiles &&
         dlls/winevulkan/make_vulkan -x vk.xml -X video.xml &&
         autoconf -f && autoheader -f && rm -rf autom4te.cache) >"$LOGS/autoconf.log" 2>&1 \
@@ -54,14 +53,14 @@ stage_tools() {
 
 # --prefix is the SD tree, LIBDIR/DATADIR must point at it
 stage_configure() { log "configure (aarch64-none-elf, __horizon__)"; configure_into obj configure --without-mingw --prefix=/steamgrator/wine; }
-# Own build dir so the unix objects stay untouched. Needs the steamgrator-switch-pe image.
-# PEOBJ=pe-wow PEARCHS=i386,arm64ec,aarch64 adds the 32-bit (WoW64) DLLs in a separate tree.
+# Own build dir. Needs the steamgrator-switch-pe image. PEOBJ=pe-wow PEARCHS=i386,arm64ec,aarch64 adds the
+# 32-bit DLLs.
 PEOBJ=${PEOBJ:-pe-obj}
 PEARCHS=${PEARCHS:-arm64ec,aarch64}
 stage_peconfigure() {
     log "configure PE ($PEARCHS via llvm-mingw) in $PEOBJ"
     command -v arm64ec-w64-mingw32-clang >/dev/null || { echo "no llvm-mingw: use the steamgrator-switch-pe image (horizon/Containerfile.pe)"; return 1; }
-    # configure can't find OSS (we emulate /dev/dsp) or our GStreamer build, so force both
+    # configure can't find OSS or our GStreamer, so force both
     configure_into "$PEOBJ" "peconfigure-$PEOBJ" --with-mingw --enable-archs="$PEARCHS" --enable-wineoss.drv --enable-winegstreamer
 }
 
@@ -69,8 +68,7 @@ configure_into() {  # build dir under $OUT, log name, configure args
     local dir=$OUT/$1 logname=$2; shift 2
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     mkdir -p "$dir"
-    # Same flags as switch2vars.sh, but initial-exec TLS (the unix libs may become shared objects later)
-    # and switch.specs so configure's link tests produce an executable.
+    # Same flags as switch2vars.sh plus initial-exec TLS. switch.specs is for configure's link tests.
     local cpu="-mcpu=cortex-a78c+crypto -mtp=soft"
     local cppflags="-D__horizon__ -D__SWITCH__ -D__SWITCH2__ -I$ROOT/include -include horizon.h"
     cppflags="$cppflags -I$ROOT/hzposix/include -I$DEVKITPRO/portlibs/switch2/include -isystem $DEVKITPRO/libounce/include"
@@ -114,8 +112,7 @@ compile_module() {  # name, Makefile target regex
 }
 
 stage_server()   { log "wineserver"; compile_module server 'server/[a-z0-9_]+\.o'; }
-# Switch 2 portlibs have no FreeType, the Switch 1 portlib links fine.
-# It's static so configure can't find its SONAME, set it here.
+# From the Switch 1 portlib. It's static, so configure can't find its SONAME.
 freetype_setup() {
     local cfg="$OUT/obj/include/config.h" mk="$OUT/obj/Makefile"
     sed -i 's|^/\* #undef HAVE_FT2BUILD_H \*/|#define HAVE_FT2BUILD_H 1|;
@@ -124,14 +121,14 @@ freetype_setup() {
     grep -q "freetype.c -isystem" "$mk" ||
         sed -i "/^dlls\/win32u\/freetype.o: .*freetype\.c\$/{n;s|freetype\.c |freetype.c -isystem $DEVKITPRO/portlibs/switch/include/freetype2 |}" "$mk"
 }
-# configure ran --without-opengl and finds no libEGL.so, so set the SONAME here.
+# No libEGL.so to find, so set the SONAME here.
 egl_setup() {
     sed -i 's|^/\* #undef SONAME_LIBEGL \*/|#define SONAME_LIBEGL "libEGL.so.1"|' "$OUT/obj/include/config.h"
 }
 stage_win32u()   { log "win32u unix side"; freetype_setup; egl_setup; compile_module win32u 'dlls/win32u/(dibdrv/)?[a-z0-9_]+\.o' | sed 's/^/(main.o is the PE side, not built here) /'; }
 stage_vulkan()   { log "winevulkan unix side"; compile_module winevulkan 'dlls/winevulkan/vulkan(_thunks)?\.o'; }
 stage_ws2_32()   { log "ws2_32 unix side"; compile_module ws2_32 'dlls/ws2_32/unixlib\.o'; }
-# No libresolv, /proc, netlink or getifaddrs on Horizon, so horizon/net replaces these unix sides.
+# horizon/net replaces these, there is no libresolv, /proc or netlink. Name, source, extra include dir:
 compile_net_unixlib() {  # name, source, extra include dir
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     mkdir -p "$OUT/net"
@@ -148,7 +145,7 @@ compile_net_unixlib() {  # name, source, extra include dir
 stage_dnsapi()   { log "dnsapi unix side (horizon/net)"; compile_net_unixlib dnsapi dnsapi_unix.c "$WSRC/dlls/dnsapi"; }
 stage_nsiproxy() { log "nsiproxy.sys unix side (horizon/net)"; compile_net_unixlib nsiproxy nsiproxy_unix.c "$WSRC/dlls/nsiproxy.sys"; }
 stage_opengl32() { log "opengl32 unix side"; compile_module opengl32 'dlls/opengl32/unix_[a-z]+\.o'; }
-# mbedTLS instead of GnuTLS. It is the Switch 1 portlib, Switch 2 has none.
+# mbedTLS instead of GnuTLS, from the Switch 1 portlib. Name, source, Wine dll dir, extra defines:
 compile_crypto_unixlib() {  # name, source, Wine dll dir, extra defines
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     mkdir -p "$OUT/crypto"
@@ -178,10 +175,14 @@ stage_horizon() {
             -isystem "$DEVKITPRO/portlibs/switch2/include" -isystem "$DEVKITPRO/portlibs/switch/include/freetype2" \
             -c "$f" -o "$OUT/horizon/$(basename "${f%.c}").o" || ok=1
     done
+    mkdir -p "$OUT/instance"
+    aarch64-none-elf-gcc -mcpu=cortex-a78c+crypto -mtp=soft -O2 -g -fPIC -Wall -I"$ROOT/hzposix/include" \
+        -c "$ROOT/instance/horizon_instance.c" -o "$OUT/instance/horizon_instance.o" || ok=1
     return $ok
 }
 
 stage_drv() {
+    # Linked with win32u, same flags without _WIN32U_.
     log "horizon display driver (horizon/drv)"
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     mkdir -p "$OUT/horizon"
@@ -196,8 +197,7 @@ stage_drv() {
 }
 
 stage_audio() {
-    # The obj tree is configured --without-oss and has no rule for it, so use win32u's flags.
-    # horizon/include/sys/soundcard.h sends its calls to horizon_audio.c.
+    # No rule for it in the obj tree, so use win32u's flags.
     log "audio: wineoss unix side (oss.c)"
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     mkdir -p "$OUT/horizon/audio"
@@ -213,8 +213,7 @@ stage_audio() {
 }
 
 stage_gst() {
-    # gst-gl isn't built: gst/compat/include has a gl.h whose gst_gl_display_new() returns NULL,
-    # which winegstreamer already handles as no GL display.
+    # gst-gl isn't built, gst/compat/include has a stub gl.h.
     log "gst: winegstreamer unix side"
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     local g=$ROOT/build/gst-horizon s=$WSRC/dlls/winegstreamer f o gstflags failed=0
@@ -242,7 +241,7 @@ stage_gst() {
 }
 
 stage_fex() {
-    # Only the Horizon JIT object, the emulator DLL needs llvm-mingw. Links with virtual.c and -lkaihen.
+    # Only the JIT object, the emulator DLL needs llvm-mingw.
     log "fex unix JIT (FEXUnixLibHorizonJit)"
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     local S=$ROOT/fex/src/Source
@@ -257,8 +256,7 @@ stage_fex() {
 }
 
 stage_linkcheck() {
-    # A real link would hide these: with --gc-sections in a PIE, unresolved symbols silently become dynamic imports.
-    # Server objects count as definitions because they go into the same NRO.
+    # Look for undefined symbols here, a real link would hide them.
     log "link check (ntdll unix)"
     local objs="$OUT/obj/dlls/ntdll/unix/*.o $OUT/horizon/horizon_*.o" t=$OUT/horizon libdir
     local server_objs; server_objs=$(ls "$OUT"/obj/server/*.o 2>/dev/null)
@@ -301,7 +299,9 @@ stage_pe() {
         "$ROOT/test/hello.c" -lkernel32 || return 1
     # relocatable, so Wine moves it off 0x400000 by itself
     i686-w64-mingw32-clang -O2 -nostdlib -e _entry@0 -o "$OUT/pe/hello32.exe" "$ROOT/test/hello.c" -lkernel32 || return 1
+    # run.txt on the SD picks it
     x86_64-w64-mingw32-clang -O2 -nostdlib -e entry -o "$OUT/pe/wintest.exe"         "$ROOT/test/wintest.c" -lkernel32
+    x86_64-w64-mingw32-clang -O2 -nostdlib -e entry -o "$OUT/pe/proctest.exe" "$ROOT/test/proctest.c" -lkernel32
     # 64-bit division needs compiler-rt's builtins without the CRT
     i686-w64-mingw32-clang -O2 -nostdlib -e _entry@0 -o "$OUT/pe/wintest32.exe" "$ROOT/test/wintest.c" \
         -lkernel32 "$(i686-w64-mingw32-clang -print-libgcc-file-name)"
@@ -339,15 +339,17 @@ stage_sd() {
     [ -f "$OUT/pe/hello32.exe" ] && cp "$OUT/pe/hello32.exe" "$sd/steamgrator/wine/"
     [ -f "$OUT/pe/wintest32.exe" ] && cp "$OUT/pe/wintest32.exe" "$sd/steamgrator/wine/"
     [ -f "$OUT/pe/wintest.exe" ] && cp "$OUT/pe/wintest.exe" "$sd/steamgrator/wine/"
-    # load_arm64ec_module uses the full system32 path, with no builtin fallback, so FEX must be in the prefix too
+    # FEX must be in the prefix too, its full path has no builtin fallback
     mkdir -p "$sd/steamgrator/prefix/drive_c/windows/system32"
     [ -f "$pe/libarm64ecfex.dll" ] && cp "$pe/libarm64ecfex.dll" "$sd/steamgrator/prefix/drive_c/windows/system32/"
-    # init_registry only makes syswow64 along with a new drive_c/windows, and this tree already has one
+    # init_registry only makes syswow64 with a new prefix
     [ -d "$pe32" ] && mkdir -p "$sd/steamgrator/prefix/drive_c/windows/syswow64"
     # 32-bit DXVK for WoW64 games, d3d9=n needs it in syswow64
     if [ -d "$pe32" ] && [ -d "$ROOT/build/dxvk-i386/install/i386-windows" ]; then
         cp "$ROOT"/build/dxvk-i386/install/i386-windows/*.dll "$sd/steamgrator/prefix/drive_c/windows/syswow64/"
     fi
+    # vkd3d-proton in place of Wine's d3d12, see dxvk/build-vkd3d.sh
+    [ -d "$ROOT/build/vkd3d-arm64ec/install/aarch64-windows" ] && cp "$ROOT"/build/vkd3d-arm64ec/install/aarch64-windows/*.dll "$pe/"
     # loaded by full path too, so no builtin fallback
     for t in libwow64fex.dll wow64.dll wow64win.dll; do
         [ -d "$pe32" ] && [ -f "$pe/$t" ] && cp "$pe/$t" "$sd/steamgrator/prefix/drive_c/windows/system32/"
@@ -356,18 +358,18 @@ stage_sd() {
 }
 
 stage_nro() {
-    # One NRO means one global name: each module's __wine_unix_call_funcs is renamed with objcopy.
-    # Needs stages ntdll server horizon fex and `make -C horizon/hzposix lib`.
+    # Everything goes into one NRO, so names that clash are renamed. Needs stages ntdll server horizon fex
+    # and `make -C horizon/hzposix lib`.
     log "nro (wine.nro)"
     : "${DEVKITPRO:?source \$DEVKITPRO/switch2vars.sh first}"
     local hz=$ROOT/hzposix/build/horizon/libhzposix.a d=$OUT/nro cpu="-mcpu=cortex-a78c+crypto -mtp=soft"
     [ -f "$hz" ] || { echo "no $hz: run make -C horizon/hzposix lib"; return 1; }
     [ -f "$OUT/fex/FEXUnixLibHorizonJit.o" ] || { echo "no FEX object: run stage fex"; return 1; }
     mkdir -p "$d"
-    # ntdll and the server share global names. Keep only the server's entry global so each side has its own copy.
+    # ntdll and the server share names. Keep only the server's entry global.
     aarch64-none-elf-ld -r -o "$d/server.o" "$OUT"/obj/server/*.o &&
         aarch64-none-elf-objcopy -G horizon_wineserver_main --redefine-sym exit=horizon_server_exit "$d/server.o" || return 1
-    # It was its own .so: the globals it shares with ntdll must stay separate, so make them local.
+    # Names it shares with ntdll must stay separate, so make them local.
     aarch64-none-elf-ld -r -o "$d/win32u.o" $(ls "$OUT"/obj/dlls/win32u/*.o "$OUT"/obj/dlls/win32u/dibdrv/*.o | grep -v '/main\.o$') &&
         aarch64-none-elf-objcopy --redefine-sym __wine_unix_call_funcs=win32u_unix_call_funcs --redefine-sym __wine_unix_call_wow64_funcs=win32u_unix_call_wow64_funcs "$d/win32u.o" || return 1
     aarch64-none-elf-nm -g --defined-only "$d/win32u.o" | awk '{print $3}' | sort -u >"$d/win32u.syms"
@@ -383,7 +385,7 @@ stage_nro() {
     comm -12 "$d/winevulkan.syms" "$d/other.syms" >"$d/winevulkan.local"
     [ -s "$d/winevulkan.local" ] && { aarch64-none-elf-objcopy --localize-symbols="$d/winevulkan.local" "$d/winevulkan.o" || return 1; }
     echo "nro: winevulkan globals made local: $(tr '\n' ' ' <"$d/winevulkan.local")"
-    # opengl32 is needed even without a GL driver: d3dcompiler_47 gets vkd3d-shader from wined3d, which imports it.
+    # needed even without a GL driver, d3dcompiler_47 gets here through wined3d
     aarch64-none-elf-ld -r -o "$d/opengl32.o" "$OUT"/obj/dlls/opengl32/unix_wgl.o "$OUT"/obj/dlls/opengl32/unix_thunks.o &&
         aarch64-none-elf-objcopy --redefine-sym __wine_unix_call_funcs=opengl32_unix_call_funcs --redefine-sym __wine_unix_call_wow64_funcs=opengl32_unix_call_wow64_funcs "$d/opengl32.o" || return 1
     aarch64-none-elf-nm -g --defined-only "$d/opengl32.o" | awk '{print $3}' | sort -u >"$d/opengl32.syms"
@@ -391,7 +393,7 @@ stage_nro() {
     comm -12 "$d/opengl32.syms" "$d/other.syms" >"$d/opengl32.local"
     [ -s "$d/opengl32.local" ] && { aarch64-none-elf-objcopy --localize-symbols="$d/opengl32.local" "$d/opengl32.o" || return 1; }
     echo "nro: opengl32 globals made local: $(tr '\n' ' ' <"$d/opengl32.local")"
-    # tables renamed, registered by nro_main.c, horizon_unixlibs_net.c and horizon_unixlibs_crypto.c
+    # renamed tables, registered in horizon/src
     for m in crypt32 bcrypt secur32; do
         [ -f "$OUT/crypto/${m}_unix.o" ] || { echo "no $OUT/crypto/${m}_unix.o: run stage crypto"; return 1; }
         aarch64-none-elf-objcopy --redefine-sym __wine_unix_call_funcs=${m}_unix_call_funcs             --redefine-sym __wine_unix_call_wow64_funcs=${m}_unix_call_wow64_funcs "$OUT/crypto/${m}_unix.o" "$d/${m}_unix.o" || return 1
@@ -408,7 +410,7 @@ stage_nro() {
     comm -12 "$d/wineoss.syms" "$d/other.syms" >"$d/wineoss.local"
     [ -s "$d/wineoss.local" ] && { aarch64-none-elf-objcopy --localize-symbols="$d/wineoss.local" "$d/wineoss.o" || return 1; }
     echo "nro: wineoss globals made local: $(tr '\n' ' ' <"$d/wineoss.local")"
-    # same for winegstreamer, its libraries come in as archives in the group below
+    # same for winegstreamer
     ls "$OUT"/horizon/gst/*.o >/dev/null 2>&1 || { echo "no winegstreamer objects: run stage gst"; return 1; }
     aarch64-none-elf-ld -r -o "$d/winegstreamer.o" "$OUT"/horizon/gst/*.o &&
         aarch64-none-elf-objcopy --redefine-sym __wine_unix_call_funcs=winegstreamer_unix_call_funcs --redefine-sym __wine_unix_call_wow64_funcs=winegstreamer_unix_call_wow64_funcs "$d/winegstreamer.o" || return 1
@@ -420,20 +422,22 @@ stage_nro() {
     local gstlibs p=$DEVKITPRO/portlibs/switch/lib
     gstlibs="$(find "$ROOT/build/gst-horizon" -name '*.a' -not -path '*.p/*' -not -path '*girepository*' | sort | tr '\n' ' ')
         $p/libavfilter.a $p/libavcodec.a $p/libavformat.a $p/libswresample.a $p/libavutil.a $p/libdav1d.a $p/libpcre2-8.a $p/libvorbisenc.a $p/libvorbis.a $p/libtheoraenc.a $p/libtheoradec.a $p/libogg.a $p/libswscale.a $p/libpostproc.a $p/libass.a $p/libfribidi.a"
-    # Every archive that can allocate or free media memory gets the renames, so no block reaches plain free().
-    # The thin archives stay as they are, their members are inside the others.
+    # Rename in every archive that can allocate or free media memory, so no block reaches plain free().
     local media=(--redefine-sym malloc=hz_media_malloc --redefine-sym calloc=hz_media_calloc
         --redefine-sym realloc=hz_media_realloc --redefine-sym free=hz_media_free --redefine-sym memalign=hz_media_memalign
         --redefine-sym aligned_alloc=hz_media_aligned_alloc --redefine-sym posix_memalign=hz_media_posix_memalign)
     aarch64-none-elf-objcopy "${media[@]}" "$d/winegstreamer.o" || return 1
-    rm -rf "$d/media" && mkdir -p "$d/media" || return 1
+    mkdir -p "$d/media" || return 1
     local a n=0 renamed=
     for a in $gstlibs; do
         case "$a" in
         "$ROOT"/build/gst-horizon/*|*/libavutil.a|*/libdav1d.a)
             if [ "$(head -c 7 "$a")" = '!<arch>' ]; then
                 n=$((n + 1))
-                aarch64-none-elf-objcopy "${media[@]}" "$a" "$d/media/$n-$(basename "$a")" || return 1
+                # slow, so only again when the archive or this script changed
+                if [ ! "$d/media/$n-$(basename "$a")" -nt "$a" ] || [ ! "$d/media/$n-$(basename "$a")" -nt "$ROOT/build.sh" ]; then
+                    aarch64-none-elf-objcopy "${media[@]}" "$a" "$d/media/$n-$(basename "$a")" || return 1
+                fi
                 a=$d/media/$n-$(basename "$a")
             fi ;;
         esac
@@ -441,19 +445,17 @@ stage_nro() {
     done
     gstlibs=$renamed
     echo "nro: $n video archives allocate through hz_media_*"
-    # The driver's big aligned blocks come from the lazy region (hz_gpu_*).
-    # libouncevk-gl.a already includes the Vulkan driver, linking libouncevk.a too would clash.
+    # The driver's memory goes through hz_gpu_*. libouncevk-gl.a already has the Vulkan driver.
     aarch64-none-elf-objcopy --redefine-sym memalign=hz_gpu_memalign --redefine-sym aligned_alloc=hz_gpu_aligned_alloc \
         --redefine-sym _memalign_r=hz_gpu_memalign_r --redefine-sym free=hz_gpu_free --redefine-sym realloc=hz_gpu_realloc \
         --redefine-sym malloc=hz_gpu_malloc --redefine-sym calloc=hz_gpu_calloc \
         --redefine-sym heapGetFreeSize=hz_gpu_heap_free --redefine-sym heapGetTotalSize=hz_gpu_heap_total \
         "$DEVKITPRO/portlibs/switch2/lib/libouncevk-gl.a" "$d/libouncevk_hz.a" || return 1
-    # kaiHEN's buffers go through horizon_jitbuf.c, so a full malloc heap does not end the game
+    # kaiHEN's buffers go through horizon_jitbuf.c, a full heap would end the game
     aarch64-none-elf-objcopy --redefine-sym malloc=hz_jit_malloc --redefine-sym free=hz_jit_free \
         --redefine-sym kaihenJitPublishRanges=kaihenJitPublishRanges_real \
         "$DEVKITPRO/portlibs/switch2/lib/kaihen-jit.o" "$d/kaihen-jit.o" || return 1
-    # libounce's allocator with horizon/libounce-malloc.patch: small blocks failed with hundreds of MB free.
-    # This object defines all of libounce.a's malloc.o, so the linker never takes that one.
+    # libounce's allocator with horizon/libounce-malloc.patch, instead of the one in libounce.a.
     local ounce=${LIBOUNCE_SRC:-$ROOT/build/src/libounce/nx}
     if [ ! -f "$ounce/source/switch2/malloc/malloc.c" ]; then
         echo "nro: no libounce source at $ounce (run fetch.py, or set LIBOUNCE_SRC)"; return 1
@@ -467,11 +469,24 @@ stage_nro() {
             -I"$d/ounce/include" -I"$d/ounce/external/mimalloc/include" -iquote "$d/ounce/include/switch" \
             -c "$d/ounce/source/switch2/malloc/malloc.c" -o "$d/ounce_malloc.o" &&
         aarch64-none-elf-objcopy --wildcard --localize-symbol='mi_*' --localize-symbol='_mi_*' --localize-symbol='__mi_*' "$d/ounce_malloc.o" || return 1
-    # report-all: in a PIE an unresolved symbol would silently become a dynamic import.
-    # -fPIE picks the pic multilib of newlib/libstdc++, else -z text fails.
+    # One copy of Wine's unix side per Windows program, see horizon_process.h. The rest of the NRO is shared.
+    local k own shared="" insts=""
+    own=" horizon_drv.o horizon_unixlibs_net.o horizon_unixlibs_crypto.o fex_unixlib.o "
+    aarch64-none-elf-ld -r -d -T "$ROOT/instance/instance.ld" -o "$d/instance.o" \
+        "$OUT"/obj/dlls/ntdll/unix/*.o "$d/win32u.o" "$d/winevulkan.o" "$d/opengl32.o" "$d/wineoss.o" "$d/winegstreamer.o" \
+        "$d/ws2_32_unix.o" "$d/dnsapi_unix.o" "$d/nsiproxy_unix.o" "$d/crypt32_unix.o" "$d/bcrypt_unix.o" "$d/secur32_unix.o" \
+        $(for a in $own; do echo "$OUT/horizon/$a"; done) "$OUT/instance/horizon_instance.o" "$OUT/fex/FEXUnixLibHorizonJit.o" || return 1
+    for k in 0 1 2; do
+        # only the first keeps its debug info, 90 MB each
+        aarch64-none-elf-objcopy $([ $k = 0 ] || echo --strip-debug) --redefine-sym horizon_instance=horizon_instance_$k -G horizon_instance_$k \
+            --redefine-sym exit=horizon_instance_exit --redefine-sym _exit=horizon_instance__exit "$d/instance.o" "$d/instance_$k.o" || return 1
+        insts="$insts $d/instance_$k.o"
+    done
+    for a in "$OUT"/horizon/*.o; do case "$own" in *" $(basename "$a") "*) ;; *) shared="$shared $a" ;; esac; done
+    # report-all shows undefined symbols. -fPIE picks the right newlib, else -z text fails.
     aarch64-none-elf-g++ -specs="$DEVKITPRO/libounce/switch.specs" $cpu -fPIE -g -Wl,--gc-sections \
-        -Wl,--unresolved-symbols=report-all -Wl,--wrap=pthread_create -Wl,--wrap=_write_r -Wl,--wrap=condvarWaitTimeout -Wl,--wrap=__nx_gpu_exit -Wl,--wrap=__nx_win_exit -Wl,-Map,"$d/wine.map" -o "$d/wine.elf" \
-        "$OUT"/obj/dlls/ntdll/unix/*.o "$d/server.o" "$d/win32u.o" "$d/winevulkan.o" "$d/opengl32.o" "$d/wineoss.o" "$d/winegstreamer.o" "$d/ws2_32_unix.o" "$d/dnsapi_unix.o" "$d/nsiproxy_unix.o" "$d/crypt32_unix.o" "$d/bcrypt_unix.o" "$d/secur32_unix.o" "$OUT"/horizon/*.o "$OUT/fex/FEXUnixLibHorizonJit.o" \
+        -Wl,--unresolved-symbols=report-all -Wl,--wrap=pthread_create -Wl,--wrap=threadCreate -Wl,--wrap=_write_r -Wl,--wrap=condvarWaitTimeout -Wl,--wrap=__nx_gpu_exit -Wl,--wrap=__nx_win_exit -Wl,--wrap=virtmemFindCodeMemory -Wl,-Map,"$d/wine.map" -o "$d/wine.elf" \
+        $insts "$d/server.o" $shared \
         "$hz" "$ROOT/relocgen/build/switch2/librelocgen.a" -Wl,--start-group $gstlibs "$DEVKITPRO"/portlibs/switch/lib/libfreetype.a "$DEVKITPRO"/portlibs/switch/lib/libharfbuzz.a \
         "$DEVKITPRO"/portlibs/switch/lib/libpng16.a "$DEVKITPRO"/portlibs/switch/lib/libbz2.a "$DEVKITPRO"/portlibs/switch/lib/libz.a         "$DEVKITPRO"/portlibs/switch/lib/libmbedtls.a "$DEVKITPRO"/portlibs/switch/lib/libmbedx509.a "$DEVKITPRO"/portlibs/switch/lib/libmbedcrypto.a -Wl,--end-group \
         -L"$DEVKITPRO/portlibs/switch2/lib" -L"$DEVKITPRO/libounce/lib" "$d/libouncevk_hz.a" -lstdc++ "$d/kaihen-jit.o" "$d/ounce_malloc.o" -lounce -lm \

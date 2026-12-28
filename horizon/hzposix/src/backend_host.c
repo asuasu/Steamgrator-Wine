@@ -44,8 +44,7 @@ void *hzb_arena(size_t *size)
 
 size_t hzb_arena_default(void) { return (size_t)1 << 32; }
 
-/* Windows reserves at 64 KiB granularity, so addr must be 64 KiB aligned here.
- * 0x7ffe0000 (KUSER_SHARED_DATA) and 0x140000000 (the test .exe) are always EEXIST. */
+/* Windows wants addr aligned to 64 KiB. These two addresses are always taken. */
 uintptr_t hzb_host_refuse_va; /* tests: a fixed map starting here fails with EINVAL, like RO's 0xdc01 */
 
 int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
@@ -85,7 +84,7 @@ int hzb_fixed_seal(uintptr_t addr, size_t size, void *cookie, const struct hz_ex
     return 0;
 }
 
-/* HZ_LAZY=1 only. Commits count against HZ_LAZY_MB (default 64), like the Horizon pool. */
+/* only with HZ_LAZY=1. HZ_LAZY_MB is the pool, 64 by default */
 static uintptr_t lazy_base, lazy_end;
 static size_t lazy_budget, lazy_used;
 
@@ -193,7 +192,7 @@ intptr_t hzb_file_read(int fd, void *buf, size_t n, int64_t off)
     return (intptr_t)done;
 }
 
-/* Winsock SOCKETs stand in for BSD sockets, the tests check they fall below HZ_FD_BASE. */
+/* SOCKETs stand in for BSD sockets */
 static uint8_t os_nonblock[HZ_FD_BASE]; /* Winsock cannot report FIONBIO back */
 
 int hzb_os_poll(struct hz_pollfd *fds, size_t n, int timeout_ms)
@@ -319,7 +318,7 @@ int hzb_thread_get_context(uintptr_t h, hz_thread_context *ctx)
     ctx->sp = c.Sp;
     ctx->pc = c.Pc;
     ctx->pstate = c.Cpsr;
-#else /* x64: the integer registers in encoding order stand in for x0..x15 */
+#else /* the integer registers stand in for x0..x15 */
     const DWORD64 r[16] = { c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi,
                             c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15 };
     for (int i = 0; i < 16; i++) ctx->regs[i] = r[i];

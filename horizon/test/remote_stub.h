@@ -5,7 +5,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
-struct _reent { int _errno; };
+struct _reent { int _errno; void *deviceData; };
 typedef struct { unsigned int device, refcount; void *fileStruct; } __handle;
 typedef struct { int device; void *dirStruct; } DIR_ITER;
 typedef struct {
@@ -31,6 +31,9 @@ typedef struct {
     int (*rmdir_r)( struct _reent *, const char * );
     int (*lstat_r)( struct _reent *, const char *, struct stat * );
     int (*utimes_r)( struct _reent *, const char *, const struct timeval[2] );
+    int (*statvfs_r)( struct _reent *, const char *, struct statvfs * );
+    void *link_r, *chmod_r, *pathconf_r, *symlink_r, *readlink_r;
+    void *deviceData;
 } devoptab_t;
 const devoptab_t *GetDeviceOpTab( const char * );
 int AddDevice( const devoptab_t * );

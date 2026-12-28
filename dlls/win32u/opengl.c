@@ -1610,7 +1610,7 @@ static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_
 {
 }
 
-/* Lives in the EGL block but is used outside it; without EGL nothing is a framebuffer surface. */
+/* also used without EGL */
 struct framebuffer_surface
 {
     struct opengl_drawable base;

@@ -1,7 +1,6 @@
-/* Sends the game's Internet traffic through the PC (SOCKS5), since the console only reaches the LAN.
- * STEAMGRATOR_SOCKS=host:port (IPv4), or "off", "0" or empty. Unset: STEAMGRATOR_PROXY's host, port 1080.
- * The handshake runs in a thread because the wineserver calls connect and must not block.
- * The PC resolves names too, Winsock only connects to addresses. Build without horizon.h. */
+/* Sends the game's Internet traffic through the PC, the console only reaches the LAN.
+ * STEAMGRATOR_SOCKS=host:port or "off". Without it, STEAMGRATOR_PROXY's host and port 1080. Build without
+ * horizon.h. */
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -199,7 +198,7 @@ static int send_all( int fd, const void *buf, size_t n, uint64_t deadline )
     return 0;
 }
 
-/* exactly n bytes: what follows the SOCKS reply belongs to the tunnel */
+/* exactly n bytes, the rest belongs to the game */
 static int recv_all( int fd, void *buf, size_t n, uint64_t deadline )
 {
     char *p = buf;
@@ -362,7 +361,7 @@ int horizon_connect( int fd, const struct sockaddr *addr, socklen_t len )
         errno = e;
         return -1;
     }
-    /* dup it, so a close by the game can't hand the handshake someone else's socket */
+    /* dup it, the game may close it meanwhile */
     if ((h->fd = dup( fd )) < 0) { e = errno; free( h ); errno = e; return -1; }
 
     pthread_mutex_lock( &L );
@@ -385,7 +384,6 @@ int horizon_connect( int fd, const struct sockaddr *addr, socklen_t len )
         return 0;
     }
     pthread_attr_init( &attr );
-    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
     pthread_attr_setstacksize( &attr, 64 * 1024 );
     ret = pthread_create( &t, &attr, handshake_main, h );
     pthread_attr_destroy( &attr );
@@ -400,6 +398,7 @@ int horizon_connect( int fd, const struct sockaddr *addr, socklen_t len )
         errno = EAGAIN;
         return -1;
     }
+    pthread_detach( t );  /* newlib ignores the attribute */
     errno = EINPROGRESS;
     return -1;
 }
@@ -409,8 +408,7 @@ int horizon_socks_handshaking( void )
     return __atomic_load_n( &handshaking, __ATOMIC_ACQUIRE ) > 0;
 }
 
-/* Leaves out sockets in handshake, or they'd look writable before the tunnel is up.
- * Sleeps at most POLL_SLICE_MS so they are seen soon after. */
+/* Leaves out sockets still connecting, or they would look ready. */
 int horizon_socks_poll( struct pollfd *fds, nfds_t nfds, int timeout, int (*inner)( struct pollfd *, nfds_t, int ) )
 {
     struct pollfd stackbuf[64], *sub = nfds <= 64 ? stackbuf : malloc( nfds * sizeof(*sub) );
@@ -509,7 +507,7 @@ void horizon_socks_close( int fd )
     pthread_mutex_unlock( &L );
 }
 
-/* needs L, but releases it during the LAN round trip. 0, or an errno for the send. */
+/* needs L, released while it waits. 0, or an errno */
 static int associate( int fd, struct redir *r )
 {
     uint64_t now = now_ms(), deadline = now + CONTROL_MS;
@@ -535,7 +533,6 @@ static int associate( int fd, struct redir *r )
     r->associating = 1;
     pthread_mutex_unlock( &L );
 
-    /* DST: the address this socket sends from, or 0 and the proxy learns the port */
     memset( &local, 0, sizeof(local) );
     if (!getsockname( fd, (struct sockaddr *)&local, &len ) && local.sin_family == AF_INET)
         memcpy( req + 8, &local.sin_port, 2 );
@@ -679,7 +676,7 @@ ssize_t horizon_socks_recvmsg( int fd, struct msghdr *msg, int flags )
         n = (size_t)ret;
         if (from.sin_family == AF_INET && same( &from, &relay ))
         {
-            /* RSV RSV FRAG ATYP ADDR PORT; fragments and non-IPv4 sources are dropped */
+            /* fragments and IPv6 are dropped */
             if (n < 10 || buf[2] || buf[3] != 1) { if (flags & MSG_PEEK) recv( fd, buf, 1, 0 ); continue; }
             memset( &from, 0, sizeof(from) );
             from.sin_family = AF_INET;

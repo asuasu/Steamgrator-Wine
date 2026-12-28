@@ -1,4 +1,4 @@
-From 918928e3507939862f13d5651b18c86958a44680 Mon Sep 17 00:00:00 2001
+From 38153602832be6a35c184c2eb5d064d21c90ebbc Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 17:00:00 -0300
 Subject: [PATCH 05/14] Option to read the physical counter for hosts whose EL0
@@ -44,7 +44,7 @@ index 138d7ffa6..61b759691 100644
    add_compile_definitions(ENABLE_FEXCORE_PROFILER=1)
    string(TOUPPER "${FEXCORE_PROFILER_BACKEND}" FEXCORE_PROFILER_BACKEND)
 diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-index 7d553cd41..bc4004f80 100644
+index 7d553cd41..ed6513990 100644
 --- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 @@ -90,16 +90,24 @@ DEF_OP(InlineEntrypointOffset) {
@@ -52,7 +52,7 @@ index 7d553cd41..bc4004f80 100644
  DEF_OP(CycleCounter) {
    auto Op = IROp->C<IR::IROp_CycleCounter>();
 +#ifdef FEX_PHYSICAL_COUNTER
-+  // The host lets EL0 read only the physical counter (Horizon): the virtual one is an undefined instruction.
++  // On Horizon only the physical counter can be read.
 +  constexpr auto Counter = ARMEmitter::SystemRegister::CNTPCT_EL0;
 +  constexpr auto CounterSS = ARMEmitter::SystemRegister::CNTPCTSS_EL0;
 +#else
@@ -75,7 +75,7 @@ index 7d553cd41..bc4004f80 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 89563de5b..3df752b7d 100644
+index 51e072e2d..20e5a3014 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -64,7 +64,17 @@ static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
@@ -83,7 +83,7 @@ index 89563de5b..3df752b7d 100644
  // Reference implementation by Sebastiano Vigna, public domain (CC0)
  // https://prng.di.unimi.it/splitmix64.c
 +#ifdef FEX_PHYSICAL_COUNTER
-+// __builtin_readcyclecounter reads CNTVCT_EL0, which this host does not let EL0 read
++// the virtual counter can't be read on this host
 +static uint64_t ReadSeedCounter() {
 +  uint64_t Result;
 +  __asm volatile("mrs %[Res], CNTPCT_EL0" : [Res] "=r"(Result));

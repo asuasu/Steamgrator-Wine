@@ -1,4 +1,4 @@
-From 9c818869e05fef906eaa6254d67409584905f34f Mon Sep 17 00:00:00 2001
+From 94e6a3b73abc188b813140ef72ca837a0103e5d9 Mon Sep 17 00:00:00 2001
 From: Steamgrator Switch 2 port <steamgrator-switch2@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 19:00:00 -0300
 Subject: [PATCH 06/14] Horizon JIT: track live regions and release them all at
@@ -9,14 +9,14 @@ are RO mappings backed by heap pages, so they must all be unmapped first.
 FEXUnixLib_HorizonJitReleaseAll closes every live region; the Wine port calls
 it at exit after pausing every other thread.
 ---
- .../Windows/UnixLib/FEXUnixLibHorizonJit.cpp  | 62 ++++++++++++++++---
- 1 file changed, 54 insertions(+), 8 deletions(-)
+ .../Windows/UnixLib/FEXUnixLibHorizonJit.cpp  | 59 ++++++++++++++++---
+ 1 file changed, 51 insertions(+), 8 deletions(-)
 
 diff --git a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
-index 770832247..e44da5c34 100644
+index 5893e7292..c4189d858 100644
 --- a/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
 +++ b/Source/Windows/UnixLib/FEXUnixLibHorizonJit.cpp
-@@ -19,6 +19,7 @@
+@@ -6,6 +6,7 @@
  
  #include <cstdint>
  #include <cstdlib>
@@ -24,12 +24,11 @@ index 770832247..e44da5c34 100644
  #include <new>
  
  #include "FEXUnixLib.h"
-@@ -35,6 +36,18 @@ extern "C" void fex_horizon_mark_ec_code(void* Base, uint64_t Size, bool IsCode)
- // Keep mappings large: kaiHEN (RO) tracks at most 4096 live JIT mappings in total.
+@@ -22,6 +23,17 @@ extern "C" void fex_horizon_mark_ec_code(void* Base, uint64_t Size, bool IsCode)
+ // Keep mappings large, kaiHEN allows 4096 at most.
  static constexpr uint64_t MinJitAllocation = 1024 * 1024;
  
-+// Every live region, so process exit can give them all back (FEXUnixLib_HorizonJitReleaseAll). The Jit comes
-+// first: the handle FEX gets is also a Jit*.
++// Every live region, to give them all back at exit. Jit comes first, FEX's handle is also a Jit*.
 +namespace {
 +struct TrackedJit {
 +  Jit J;
@@ -43,7 +42,7 @@ index 770832247..e44da5c34 100644
  extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
    auto Args = static_cast<FEXUnixLib_JitRegion*>(_Args);
    if (Args->Size == 0) {
-@@ -44,13 +57,14 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+@@ -31,13 +43,14 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
  
    const uint64_t Size = (Args->Size < MinJitAllocation ? MinJitAllocation : (Args->Size + 0xFFF) & ~uint64_t {0xFFF});
  
@@ -61,9 +60,9 @@ index 770832247..e44da5c34 100644
      return STATUS_NO_MEMORY;
    }
  
-@@ -66,28 +80,60 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
+@@ -52,28 +65,58 @@ extern "C" NTSTATUS FEXUnixLib_HorizonJitAllocate(void* _Args) {
    if (Args->Exec == Args->Write) {
-     // Not the kaiHEN persistent alias backend: publishing ranges isn't possible.
+     // Not kaiHEN's backend, it can't publish ranges.
      jitClose(J);
 -    delete J;
 +    delete T;
@@ -102,7 +101,7 @@ index 770832247..e44da5c34 100644
 +      T->Next->Prev = T->Prev;
 +    }
 +  }
-   // FEX only frees a code buffer once no thread can execute from it anymore.
+   // FEX only frees a code buffer when no thread runs from it.
    fex_horizon_mark_ec_code(Args->Exec, Args->Size, false);
 -  jitClose(J);
 -  delete J;
@@ -111,9 +110,7 @@ index 770832247..e44da5c34 100644
    return STATUS_SUCCESS;
  }
  
-+// Process exit, with every other thread paused for good (one may hold TrackedLock, so no lock here): unmap every
-+// JIT region, so nothing of this process stays mapped through RO when the loader takes the heap back. The
-+// TrackedJit blocks are not freed (the process is going away). Returns how many regions were closed.
++// No lock, a paused thread may hold it at exit. Returns how many were closed.
 +extern "C" int FEXUnixLib_HorizonJitReleaseAll(void) {
 +  int Count = 0;
 +  for (auto T = Tracked; T; T = T->Next) {

@@ -2255,8 +2255,7 @@ static CRITICAL_SECTION_DEBUG component_info_cache_cs_dbg =
 };
 static CRITICAL_SECTION component_info_cache_cs = { &component_info_cache_cs_dbg, -1, 0, 0, 0, 0 };
 
-/* Wineboot registers the WIC components and it never runs here, so every CreateDecoder would fail.
- * Run our own DllRegisterServer before the first lookup if they are missing. */
+/* Wineboot never runs on Horizon, so register the codecs on first use. */
 HRESULT WINAPI DllRegisterServer(void);  /* regsvr.c */
 
 static BOOL WINAPI register_components_once( INIT_ONCE *once, void *param, void **context )

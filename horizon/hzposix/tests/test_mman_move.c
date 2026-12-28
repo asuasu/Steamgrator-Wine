@@ -1,4 +1,4 @@
-/* the default base is sometimes taken on the console, so it moves up 1 GiB at a time */
+/* the default base may be taken, so it moves up 1 GiB at a time */
 #include "test.h"
 
 extern uintptr_t hzb_host_refuse_va;

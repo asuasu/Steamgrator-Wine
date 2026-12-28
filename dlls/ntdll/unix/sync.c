@@ -88,7 +88,7 @@ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 
 
 #ifdef __horizon__
-/* 100 ns since boot is floor((8 * cntpct + K) / 25). The PE side does the same from QpcBias, without a syscall. */
+/* Keep equal to RtlQueryPerformanceCounter. */
 static LONGLONG horizon_qpc_k;
 
 static inline ULONGLONG horizon_cntpct(void)
@@ -459,8 +459,7 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     else request = NTSYNC_IOC_WAIT_ALL;
 
 #ifdef __horizon__
-    /* No signals here, so no SIGUSR1 handler fetches system APCs. The server interrupts the wait instead
-     * (hz_ntsync_interrupt): do what usr1_handler does, then wait again. */
+    /* No signals here, the server interrupts the wait instead. Do what usr1_handler does and wait again. */
     for (;;)
     {
         static LONG logged;
@@ -2385,8 +2384,7 @@ static void horizon_chain_end(void)
     NtTerminateProcess( GetCurrentProcess(), 0 );
 }
 
-/* The next program only runs once this one ends, so waiting for its end would hang: cut the wait short.
- * TRUE if cut: *timeout is the new one and STATUS_TIMEOUT means the end. */
+/* The next program only starts when this one ends, so cut the wait short. TRUE if it was cut. */
 static BOOL horizon_chain_cut_wait( DWORD count, const HANDLE *handles, const LARGE_INTEGER **timeout,
                                     LARGE_INTEGER *cut )
 {
@@ -2524,7 +2522,6 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 NTSTATUS WINAPI NtYieldExecution(void)
 {
 #ifdef __horizon__
-    /* FEX comes here when it leaves simulation with the suspend doorbell rung */
     horizon_suspend_in_syscall( TRUE );
 #endif
 #ifdef HAVE_SCHED_YIELD

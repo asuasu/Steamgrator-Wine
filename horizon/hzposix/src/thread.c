@@ -1,6 +1,5 @@
-/* Horizon can't set another thread's registers, so the target applies them itself at a safe point.
- * Same-priority threads on one core aren't time-sliced: anything that spins needs
- * a lower priority than main (higher number, e.g. 0x3B). */
+/* Horizon can't write another thread's registers, so the target applies them itself. Threads of equal
+ * priority don't take turns: one that spins needs a lower one than main. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +14,10 @@ struct thr {
     uint32_t pending;         /* the owner reads it without the lock */
     hz_thread_context req;
 };
+
+static _Thread_local int process;
+int hz_process(void) { return process; }
+void hz_process_set(int p) { process = p >= 0 && p < HZ_PROCESS_MAX ? p : 0; }
 
 static hzb_mutex lock;
 static struct thr *threads;   /* TODO: linear list, fine for a few hundred threads */
@@ -143,8 +146,6 @@ unsigned hz_thread_take_context(hz_thread_context *ctx)
     return which;
 }
 
-/* Horizon can't kill threads, so pause them while the memory goes away. Returns how many.
- * hz_thread_end_others must end them later: hbloader dies on a thread that is already paused. */
 /* for the profiler, which isn't an attached thread */
 void hz_thread_sample_all(void (*cb)(uint64_t tid, const uintptr_t regs[4], void *arg), void *arg)
 {
@@ -176,15 +177,16 @@ void hz_thread_dump_all(void)
     hzb_mutex_unlock(&lock);
 }
 
-static uintptr_t paused_handles[64];
-static uint64_t paused_tids[64];
+#define PAUSE_MAX 256
+static uintptr_t paused_handles[PAUSE_MAX];
+static uint64_t paused_tids[PAUSE_MAX];
 static int npaused;
 
 int hz_thread_pause_others(void)
 {
     hzb_mutex_lock(&lock);
     for (struct thr *t = threads; t; t = t->next) {
-        if (t == self || npaused >= 64 || hzb_thread_pause(t->handle)) continue;
+        if (t == self || npaused >= PAUSE_MAX || hzb_thread_pause(t->handle)) continue;
         paused_handles[npaused] = t->handle;
         paused_tids[npaused++] = t->tid;
     }
@@ -192,12 +194,11 @@ int hz_thread_pause_others(void)
     return npaused;
 }
 
-/* Only threads asleep in the kernel can be ended. No lock, this runs at the very end.
- * Arm all of them before any runs: they share condvars and take the mutex in turn. */
+/* Only sleeping threads can be ended. Prepare all of them before any runs, they share locks. */
 int hz_thread_end_others(void)
 {
-    static uintptr_t keys[64];
-    static char armed[64];
+    static uintptr_t keys[PAUSE_MAX];
+    static char armed[PAUSE_MAX];
     int n = 0;
     for (int i = 0; i < npaused; i++) {
         armed[i] = !hzb_thread_end_arm(paused_handles[i], paused_tids[i], &keys[i]);

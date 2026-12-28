@@ -1,5 +1,5 @@
-/* Stubs for meson's link probes, which only link horizon_posix.o and horizon_fs.o. Never in wine.nro.
- * If every probe fails with an "undefined reference" in meson-log.txt, add the name here. */
+/* Stubs for meson's link probes, never in wine.nro. If every probe fails with "undefined reference", add the
+ * name here. */
 void horizon_is_log_fd(void) {}
 void horizon_socks_close(void) {}
 void horizon_socks_sendmsg(void) {}

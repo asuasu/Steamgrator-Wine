@@ -378,7 +378,7 @@ static DWORD WINAPI dinput_thread_proc( void *params )
     SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE );
 
     di_em_win = CreateWindowW( L"DIEmWin", L"DIEmWin", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, DINPUT_instance, NULL );
-    /* sometimes NULL on the Switch 2, and then there is no raw input for the whole run: retry */
+    /* sometimes NULL on the Switch 2, so retry */
     for (int tries = 1; !di_em_win && tries <= 5; tries++)
     {
         ERR( "DIEmWin creation failed (error %lu), try %d of 5\n", GetLastError(), tries );
