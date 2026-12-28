@@ -491,7 +491,23 @@ static UINT HORIZON_VulkanInit( UINT version, void *vulkan_handle, const struct 
 static const struct egl_platform *gl_egl;
 static const struct opengl_funcs *gl_funcs;
 static struct opengl_driver_funcs horizon_gl_driver_funcs;
-static const struct opengl_drawable_funcs horizon_gl_drawable_funcs;
+static void *gl_window;
+
+static EGLConfig gl_config( int format )
+{
+    return gl_egl->configs[(format - 1) % gl_egl->config_count];
+}
+
+/* horizon_client_destroy uncounts it */
+static void screen_surface_added( HWND hwnd )
+{
+    if (vulkan_hwnd != hwnd) vulkan_hwnd_surfaces = 0;
+    vulkan_hwnd = hwnd;
+    vulkan_hwnd_surfaces++;
+    update_gdi_on_top();
+}
+
+#include "horizon_gl_screen.h"
 
 static void horizon_gl_init_egl_platform( struct egl_platform *platform )
 {
@@ -502,6 +518,7 @@ static void horizon_gl_init_egl_platform( struct egl_platform *platform )
 static void horizon_gl_drawable_destroy( struct opengl_drawable *base )
 {
     TRACE( "%s\n", debugstr_opengl_drawable( base ) );
+    gl_screen_drop( base );
 }
 
 static void horizon_gl_drawable_flush( struct opengl_drawable *base, UINT flags )
@@ -511,6 +528,7 @@ static void horizon_gl_drawable_flush( struct opengl_drawable *base, UINT flags 
 
 static BOOL horizon_gl_drawable_swap( struct opengl_drawable *base )
 {
+    if (!gl_screen_present( base, base->client->hwnd )) return TRUE;
     if (!gl_funcs->p_eglSwapBuffers( gl_egl->display, base->surface ))
         WARN( "eglSwapBuffers failed: %#x\n", gl_funcs->p_eglGetError() );
     return TRUE;
@@ -527,12 +545,10 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
 {
     struct opengl_drawable *previous = *drawable, *gl;
     struct client_surface *client;
-    EGLConfig config;
-    void *window;
+    BOOL screen;
 
     if (previous && previous->format == format) return TRUE;
     if (!gl_egl || !gl_egl->config_count || format < 1) return FALSE;
-    config = gl_egl->configs[(format - 1) % gl_egl->config_count];
 
     /* the window's old surface has to give the screen back first */
     if (previous)
@@ -541,17 +557,13 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
         *drawable = NULL;
     }
     /* take it first, the surface's destroy gives it back */
-    window = horizon_video_take_window();
+    gl_window = horizon_video_take_window();
     if (!(client = client_surface_create( sizeof(struct client_surface), &horizon_client_funcs, hwnd )))
     {
         horizon_video_release_window();
         return FALSE;
     }
     gl = opengl_drawable_create( sizeof(*gl), &horizon_gl_drawable_funcs, format, client );
-    /* count it now, horizon_client_destroy uncounts it on failure */
-    if (vulkan_hwnd != hwnd) vulkan_hwnd_surfaces = 0;
-    vulkan_hwnd = hwnd;
-    vulkan_hwnd_surfaces++;
     client_surface_release( client );
     if (!gl) return FALSE;
     gl->buffer_map[0] = GL_BACK_LEFT;
@@ -559,14 +571,17 @@ static BOOL horizon_gl_surface_create( HWND hwnd, BOOL raw, int format, struct o
     gl->buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
     gl->buffer_map[GL_FRONT_AND_BACK - GL_FRONT_LEFT] = GL_BACK;
 
-    if (!(gl->surface = gl_funcs->p_eglCreateWindowSurface( gl_egl->display, config, window, NULL )))
+    screen = gl_screen_take( gl, hwnd, TRUE );
+    if (!screen) gl->surface = gl_create_pbuffer( gl_config( format ) );
+    /* also when not on the screen, as the window's surfaces are counted by its handle */
+    if (screen || hwnd == vulkan_hwnd) screen_surface_added( hwnd );
+    if (!gl->surface)
     {
-        ERR( "hwnd %p format %d: eglCreateWindowSurface failed: %#x\n", hwnd, format, gl_funcs->p_eglGetError() );
+        ERR( "hwnd %p format %d: no pbuffer: %#x\n", hwnd, format, gl_funcs->p_eglGetError() );
         opengl_drawable_release( gl );  /* the client surface's destroy gives the window back */
         return FALSE;
     }
-    update_gdi_on_top();
-    ERR( "hwnd %p: GL window surface %p, format %d\n", hwnd, gl->surface, format );
+    ERR( "hwnd %p: GL %s surface %p, format %d\n", hwnd, screen ? "window" : "offscreen", gl->surface, format );
     *drawable = gl;
     return TRUE;
 }

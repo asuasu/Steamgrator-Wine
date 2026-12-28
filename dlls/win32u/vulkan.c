@@ -3287,8 +3287,13 @@ fail:
 
 static BOOL surface_get_fshack_dpi( struct surface *surface )
 {
+#ifdef __horizon__
+    /* the screen scales any swapchain size, and the driver refuses the storage images this needs */
+    return 0;
+#else
     UINT dpi = NtUserGetDpiForWindow( surface->hwnd ), raw = NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI );
     return fshack_enabled && dpi != raw ? raw : 0;
+#endif
 }
 
 static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
