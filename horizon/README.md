@@ -118,3 +118,9 @@ by it.
 
 The screen is 1280x720 for the games, or 1920x1080 with `video.resolution=1080` in the app's settings (`HZ_SCREEN=1080` in
 `env.txt` wins). Games can still pick a lower mode, which gets scaled up.
+
+### Graphics card
+
+`video.gpu=1002:6798 AMD Radeon R9 280X` in the app's settings (PCI vendor:device, then the name) is the card that DXGI and D3D9
+report to the game, for games that refuse cards they don't know. `auto` reports the console's. It only changes what the game is
+told. `DXVK_CONFIG` in `env.txt` replaces it.
