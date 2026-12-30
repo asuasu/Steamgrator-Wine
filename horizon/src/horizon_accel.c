@@ -85,17 +85,16 @@ static int gpu_options( char *out, size_t size, const char *value )
     if (sscanf( value, "%4[0-9a-fA-F]:%4[0-9a-fA-F] %n", vendor, device, &name ) != 2) return 0;
     if (strlen( vendor ) != 4 || strlen( device ) != 4 || !name || value[4] != ':' || value[9] != ' ') return 0;
     value += name;
-    if (!*value || strlen( value ) > 63 || strpbrk( value, "\";" )) return 0;  /* DXVK splits at ; */
-    snprintf( out, size, "; dxgi.customVendorId = %s; dxgi.customDeviceId = %s; dxgi.customDeviceDesc = \"%s\""
-              "; d3d9.customVendorId = %s; d3d9.customDeviceId = %s; d3d9.customDeviceDesc = \"%s\"",
-              vendor, device, value, vendor, device, value );
+    if (!*value || strlen( value ) > 47 || strpbrk( value, "\";" )) return 0;  /* DXVK splits at ; */
+    snprintf( out, size, ";dxgi.customVendorId=%s;dxgi.customDeviceId=%s;dxgi.customDeviceDesc=\"%s\""
+              ";d3d9.customVendorId=%s;d3d9.customDeviceId=%s", vendor, device, value, vendor, device );
     return 1;
 }
 
 /* call after env.txt, before the port's FEX_* defaults and Wine */
 void horizon_accel_startup(void)
 {
-    char line[160], var[48], summary[512], dxvk_config[640], gpu[448] = "";
+    char line[160], var[48], summary[512], dxvk_config[260], gpu[180] = "";  /* DXVK ignores a DXVK_CONFIG of 260 or more */
     char values[NUM_OPTIONS][16];
     char hud[8] = "off", gpu_memory[8] = "2048", corner[4] = "br";
     int preset = ACCEL_FAST, custom = 0, lender = -1, from_file = 0, lender_pos = HZ_LEND_POS_END, compilers = 2;
@@ -246,9 +245,9 @@ void horizon_accel_startup(void)
     /* OpenGL goes through Zink, which has its own HUD */
     if (strcmp( hud, "off" )) setenv( "GALLIUM_HUD", strcmp( hud, "fps" ) ? "fps,frametime" : "fps", 0 );
     if (!strcmp( gpu_memory, "auto" ))
-        snprintf( dxvk_config, sizeof(dxvk_config), "dxvk.numCompilerThreads = %d%s", compilers, gpu );
+        snprintf( dxvk_config, sizeof(dxvk_config), "dxvk.numCompilerThreads=%d%s", compilers, gpu );
     else
-        snprintf( dxvk_config, sizeof(dxvk_config), "dxvk.numCompilerThreads = %d; dxgi.maxDeviceMemory = %s; dxgi.maxSharedMemory = %s%s",
+        snprintf( dxvk_config, sizeof(dxvk_config), "dxvk.numCompilerThreads=%d;dxgi.maxDeviceMemory=%s;dxgi.maxSharedMemory=%s%s",
                   compilers, gpu_memory, gpu_memory, gpu );
     setenv( "DXVK_CONFIG", dxvk_config, 0 );
     setenv( "STEAMGRATOR_OVERLAY_CORNER", corner, 0 );  /* always: our steamclient does nothing without it */
