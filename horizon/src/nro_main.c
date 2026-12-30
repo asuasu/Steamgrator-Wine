@@ -1683,6 +1683,27 @@ static void seed_hidpad( FILE *f, const char *text )
 #undef HIDPAD_CLASS
 }
 
+/* The Documents folder's attributes, normally set by shell32's set_folder_attributes. Without WantsFORPARSING
+ * SHGetPathFromIDList gives "::{450D8FBA-...}" instead of its path, and games can't create their saves there. */
+static void seed_documents( FILE *f, const char *text, const char *const views[2] )
+{
+    static const char clsid[] = "{450D8FBA-AD25-11D0-98A8-0800361B1103}";
+    unsigned int v, added = 0;
+
+    for (v = 0; v < 2; v++)
+    {
+        char key[256];
+
+        snprintf( key, sizeof(key), "[%s\\\\%s\\\\ShellFolder]", views[v], clsid );
+        if (text && strstr( text, key )) continue;
+        /* SFGAO_HASSUBFOLDER | SFGAO_FOLDER | SFGAO_FILESYSANCESTOR, and SFGAO_FILESYSTEM */
+        fprintf( f, "\n%s 1797183057\n\"Attributes\"=dword:b0000000\n\"CallForAttributes\"=dword:40000000\n"
+                 "\"WantsFORPARSING\"=\"\"\n", key );
+        added++;
+    }
+    if (added) fprintf( stderr, "nro: registry seed: the Documents folder's attributes\n" );
+}
+
 static void seed_registry( const char *prefix )
 {
     static const struct { const char *clsid, *name, *dll; } classes[] =
@@ -1857,6 +1878,7 @@ static void seed_registry( const char *prefix )
     crypto_added = seed_crypto( f, text );
     seed_vcruntime( f, text );
     seed_wow64_classes_link( f, text );
+    seed_documents( f, text, views );
     seed_hidpad( f, text );
     fclose( f );
     free( text );
