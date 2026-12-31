@@ -43,13 +43,15 @@ make -C horizon/hzposix lib
 make -C horizon/relocgen lib
 bash horizon/gst/build.sh
 horizon/build.sh fex ntdll server win32u vulkan ws2_32 dnsapi nsiproxy opengl32 crypto drv
-horizon/build.sh peconfigure pe
+horizon/build.sh peconfigure pe fexdll
 horizon/build.sh audio gst nro
 ```
 
 The result is `horizon/build/wine-horizon/nro/wine.nro` and the DLLs in `horizon/build/wine-horizon/pe-obj`. Stage `sd` puts
-both in an SD card layout. Not in this repository yet: the builds of FEX's DLLs and of DXVK, which that layout takes from
-`horizon/build/`.
+both in an SD card layout. Stage `fexdll` builds FEX's DLLs, `libarm64ecfex.dll` for 64-bit games and `libwow64fex.dll` for
+32-bit ones, in `horizon/build/fex-arm64ec/Bin` and `horizon/build/fex-wow64/Bin`. `wine.nro` does not contain them, so after
+a change in `fex/patches` replace both on the SD card, in `steamgrator/wine/lib/wine/aarch64-windows/`. Not in this repository
+yet: the build of DXVK, which the layout also takes from `horizon/build/`.
 
 ## How it works
 

@@ -255,6 +255,28 @@ stage_fex() {
     echo "fex: FEXUnixLibHorizonJit.o built"
 }
 
+# FEX's DLLs, where stage sd takes them: ARM64EC for 64-bit games, WoW64 for 32-bit ones. Needs the steamgrator-switch-pe image.
+stage_fexdll() {
+    local S=$ROOT/fex/src t arch dir lib b
+    command -v arm64ec-w64-mingw32-clang >/dev/null || { echo "no llvm-mingw: use the steamgrator-switch-pe image (horizon/Containerfile.pe)"; return 1; }
+    [ -f "$S/Data/CMake/toolchain_mingw.cmake" ] || { echo "no fex/src: run py -3 horizon/fex/fetch.py on the host"; return 1; }
+    for t in arm64ec:fex-arm64ec:libarm64ecfex aarch64:fex-wow64:libwow64fex; do
+        IFS=: read -r arch dir lib <<<"$t"
+        b=$ROOT/build/$dir
+        log "fexdll: $lib.dll ($arch)"
+        # Without RPMALLOC_SMALL_SPANS FEX takes far more memory. The physical counter is the one Horizon lets us read.
+        { native env -u CC -u CXX cmake -S "$S" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE="$S/Data/CMake/toolchain_mingw.cmake" -DMINGW_TRIPLE="$arch-w64-mingw32" \
+              -DENABLE_LTO=False -DBUILD_TESTING=False -DENABLE_JEMALLOC_GLIBC_ALLOC=False -DENABLE_CCACHE=False \
+              -DBUILD_FEXCONFIG=False -DTUNE_CPU=cortex-a78c -DFEX_PHYSICAL_COUNTER=TRUE \
+              -DCMAKE_C_FLAGS=-DRPMALLOC_SMALL_SPANS &&
+          native env -u CC -u CXX ninja -C "$b" -j"$JOBS"; } >"$LOGS/$dir.log" 2>&1 ||
+            { grep -E 'error|FAILED' "$LOGS/$dir.log" | head -20; tail -5 "$LOGS/$dir.log"; return 1; }
+        [ -f "$b/Bin/$lib.dll" ] || { echo "no $lib.dll (log: $LOGS/$dir.log)"; return 1; }
+        echo "fexdll: $b/Bin/$lib.dll ($(stat -c %s "$b/Bin/$lib.dll") bytes)"
+    done
+}
+
 stage_linkcheck() {
     # Look for undefined symbols here, a real link would hide them.
     log "link check (ntdll unix)"
