@@ -1,0 +1,100 @@
+From 764fc990258274c29b3e3f48a32e644498f2caf1 Mon Sep 17 00:00:00 2001
+From: asuasu <asuasu@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:38:42 +0000
+Subject: [PATCH] Horizon: end a block before code it overwrites itself
+
+With SMCChecks=wxfull a block is checked on entry only, so one that rewrites its own later instructions ran the old ones.
+Some programs build an instruction just before running it, and add or store to it by RIP-relative address.
+
+Note the RIP-relative (32-bit: absolute) operands of a block while decoding and end the block before the first instruction they touch. The rest
+is decoded after the write. Writes through a register to the same block are still missed.
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 35 ++++++++++++++++++++++
+ FEXCore/Source/Interface/Core/Frontend.h   |  4 +++
+ 2 files changed, 39 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 94e4ac5..ffbcc97 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1325,6 +1325,31 @@ bool Decoder::InstCanContinue() const {
+   return false;
+ }
+ 
++// Notes the RIP-relative memory operand of the current instruction, and tells whether one noted in this block touches the
++// next instruction. Reads count too: which operand is written depends on the instruction, and ending a block early is harmless.
++bool Decoder::WritesCodeAhead(uint64_t NextPC) {
++  // 1 to 6 stand for 1 to 32 bytes
++  const auto SizeFlag = X86Tables::DecodeFlags::GetSizeDstFlags(DecodeInst->Flags);
++  const uint64_t Size = SizeFlag >= 1 && SizeFlag <= 6 ? 1ULL << (SizeFlag - 1) : 8;
++  const auto Note = [&](const X86Tables::DecodedOperand& Operand) {
++    if (Operand.IsRIPRelative()) {
++      // 32-bit code has an absolute address in the same encoding
++      const uint64_t Begin = BlockInfo.Is64BitMode ? NextPC + static_cast<int32_t>(Operand.Data.RIPLiteral.Value) :
++                                                     static_cast<uint32_t>(Operand.Data.RIPLiteral.Value);
++      if (Begin + Size > NextPC) {
++        OverwrittenCode.emplace_back(Begin, Begin + Size);
++      }
++    }
++  };
++  Note(DecodeInst->Dest);
++  for (const auto& Src : DecodeInst->Src) {
++    Note(Src);
++  }
++
++  return std::any_of(OverwrittenCode.begin(), OverwrittenCode.end(),
++                     [NextPC](const auto& Range) { return Range.first < NextPC + MAX_INST_SIZE && Range.second > NextPC; });
++}
++
+ void Decoder::AddBranchTarget(uint64_t Target) {
+   if (VisitedBlocks.contains(Target)) {
+     return;
+@@ -1568,6 +1593,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
+   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+ 
++  // Without write faults, a block that overwrites its own later instructions would run the old ones.
++  const bool EndBeforeOverwrittenCode =
++    CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXFULL || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_WXIMAGE;
++
+   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
+     bool Pausing = false;
+     fextl::vector<DecodedBlocks>::iterator BlockIt;
+@@ -1606,6 +1635,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+       BlockIt->DecodedInstructions = &DecodedBuffer[BlockStartOffset];
+       BlockIt->NumInstructions = 0;
++      OverwrittenCode.clear();
+ 
+       // Do a bit of pointer math to figure out where we are in code
+       InstStream = AdjustAddrForSpecialRegion(_InstStream, EntryPoint, RIPToDecode);
+@@ -1731,6 +1761,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         break;
+       }
+ 
++      // The code is about to change: end the block there, what follows is decoded after the write.
++      if (EndBeforeOverwrittenCode && WritesCodeAhead(OpEndAddress)) {
++        break;
++      }
++
+       PCOffset += DecodeInst->InstSize;
+       InstStream += DecodeInst->InstSize;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index ade14bc..04357a5 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -116,6 +116,10 @@ private:
+ 
+   void AddBranchTarget(uint64_t Target);
+ 
++  // Code that the current block accesses by RIP-relative address, ahead of the access.
++  bool WritesCodeAhead(uint64_t NextPC);
++  fextl::vector<std::pair<uint64_t, uint64_t>> OverwrittenCode;
++
+   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
+   void PruneInlinedBranchDataMasks();
+ 
+-- 
+2.39.5
+

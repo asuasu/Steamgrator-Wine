@@ -109,6 +109,13 @@ FEX runs with `SMCChecks=wxfull`, `GuestNullChecks=1` and `CooperativeSuspend=1`
 3. **The ARM64EC bitmap:** `fex_horizon_mark_ec_code` (virtual.c) marks the JIT's memory as native code.
 4. **No protection against writes to code:** FEX learns about changed code from Wine's own notifications.
 
+Atomic instructions fault on Arm when they cross a 16-byte boundary. With TSO on, ordinary loads and stores do too, and on
+uncached memory, such as the GPU's, at any misaligned address. FEX checks the address first and does those with plain loads and
+stores and barriers.
+
+Some programs rewrite their own next instructions. A write by RIP-relative address ends the block before the code it changes,
+so the new code is what runs. A write through a register to code later in the same block is still missed.
+
 ### Memory
 
 Wine reports 8,879 MB of RAM, what the console leaves for the game. `HZ_RAM_MB` reports less, for games that size their heaps

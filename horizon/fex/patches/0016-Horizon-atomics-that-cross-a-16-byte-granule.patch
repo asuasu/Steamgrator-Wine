@@ -1,0 +1,298 @@
+From 5792a698c66764fa96393343f00ac01eb81ff313 Mon Sep 17 00:00:00 2001
+From: asuasu <asuasu@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:03:41 +0000
+Subject: [PATCH] Horizon: atomics that cross a 16-byte granule
+
+x86 allows a locked instruction or xchg on any address. The Arm atomics fault when the value crosses a 16-byte granule, and
+FEX handles that in the fault handler. Horizon never delivers the fault and ends the program.
+
+With TSOBackpatchPadding off, the setting for such hosts, check the address before each atomic and use plain loads and
+stores between barriers when it crosses. That is not atomic against other threads. The common case costs three
+instructions, and NZCV is kept.
+---
+ .../Source/Interface/Config/Config.json.in    |  3 +-
+ .../Source/Interface/Core/JIT/AtomicOps.cpp   | 93 +++++++++++++++++++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |  9 ++
+ 3 files changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index ea48c45..4a7bd86 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -785,7 +785,8 @@
+         "Desc": [
+           "With TSO emulation, put a nop next to each TSO load/store, where the unaligned-access handler writes the",
+           "half-barrier. Off: no nop, and the handler backpatches unaligned accesses as non-atomic. For hosts that",
+-          "can't deliver the alignment fault at all (Horizon), where the nop is never patched."
++          "can't deliver the alignment fault at all (Horizon), where the nop is never patched. Atomic operations that",
++          "cross a 16-byte granule, which always fault, are then plain loads and stores between barriers."
+         ]
+       },
+       "CooperativeSuspend": {
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index c4fbf33..3d5120d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -10,6 +10,34 @@ $end_info$
+ #include "Interface/Core/JIT/JITClass.h"
+ 
+ namespace FEXCore::CPU {
++template<typename F>
++void Arm64JITCore::EmitSplitAtomic(IR::OpSize Size, ARMEmitter::Register Addr, ARMEmitter::ForwardLabel* Done, F&& Split) {
++  if (CTX->Config.TSOBackpatchPadding || Size == IR::OpSize::i8Bit) {
++    return;
++  }
++  ARMEmitter::ForwardLabel OneGranule;
++  // Bit 4 differs between the first and the last byte only when they are in different granules.
++  add(ARMEmitter::Size::i64Bit, TMP4, Addr, IR::OpSizeToSize(Size) - 1);
++  eor(ARMEmitter::Size::i64Bit, TMP4, TMP4, Addr);
++  (void)tbz(TMP4, 4, &OneGranule);
++  dmb(ARMEmitter::BarrierScope::ISH);
++  Split();
++  dmb(ARMEmitter::BarrierScope::ISH);
++  (void)b(Done);
++  (void)Bind(&OneGranule);
++}
++
++template<typename F>
++void Arm64JITCore::EmitSplitFetchOp(IR::OpSize Size, ARMEmitter::Size EmitSize, ARMEmitter::SubRegSize SubEmitSize, ARMEmitter::Register Dst,
++                                    ARMEmitter::Register Addr, ARMEmitter::ForwardLabel* Done, F&& Compute) {
++  EmitSplitAtomic(Size, Addr, Done, [&] {
++    ldr(SubEmitSize, TMP2, Addr);
++    Compute();
++    str(SubEmitSize, TMP3, Addr);
++    mov(EmitSize, Dst, TMP2.R());
++  });
++}
++
+ DEF_OP(CASPair) {
+   auto Op = IROp->C<IR::IROp_CASPair>();
+   LOGMAN_THROW_A_FMT(IROp->ElementSize == IR::OpSize::i32Bit || IROp->ElementSize == IR::OpSize::i64Bit, "Wrong element size");
+@@ -24,6 +52,23 @@ DEF_OP(CASPair) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+ 
+   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++  ARMEmitter::ForwardLabel Done;
++  // cmpxchg16b needs an aligned address on x86 too.
++  if (IROp->ElementSize == IR::OpSize::i32Bit) {
++    EmitSplitAtomic(IR::OpSize::i64Bit, MemSrc, &Done, [&] {
++      ARMEmitter::ForwardLabel NotExpected;
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP2.W(), TMP3.W(), MemSrc);
++      eor(EmitSize, TMP4, TMP2, Expected0);
++      eor(EmitSize, TMP1, TMP3, Expected1);
++      orr(EmitSize, TMP4, TMP4, TMP1);
++      (void)cbnz(EmitSize, TMP4, &NotExpected);
++      stp<ARMEmitter::IndexType::OFFSET>(Desired0.W(), Desired1.W(), MemSrc);
++      (void)Bind(&NotExpected);
++      mov(EmitSize, Dst0, TMP2.R());
++      mov(EmitSize, Dst1, TMP3.R());
++    });
++  }
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     // RA has heuristics to try to pair sources, but we need to handle the cases
+     // where they fail. We do so by moving to temporaries. Note we use 64-bit
+@@ -88,6 +133,7 @@ DEF_OP(CASPair) {
+     // Restore
+     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(CAS) {
+@@ -104,6 +150,20 @@ DEF_OP(CAS) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Dst = GetReg(Node);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitAtomic(IROp->Size, MemSrc, &Done, [&] {
++    ARMEmitter::ForwardLabel NotExpected;
++    ldr(SubEmitSize, TMP2, MemSrc);
++    eor(EmitSize, TMP3, TMP2, Expected);
++    if (IROp->Size == IR::OpSize::i16Bit) {
++      ubfm(EmitSize, TMP3, TMP3, 0, 15);
++    }
++    (void)cbnz(EmitSize, TMP3, &NotExpected);
++    str(SubEmitSize, Desired, MemSrc);
++    (void)Bind(&NotExpected);
++    mov(EmitSize, Dst, TMP2.R());
++  });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
+       casal(SubEmitSize, Dst, Desired, MemSrc);
+@@ -138,6 +198,7 @@ DEF_OP(CAS) {
+     clrex();
+     (void)Bind(&LoopExpected);
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicSwap) {
+@@ -158,6 +219,9 @@ DEF_OP(AtomicSwap) {
+                            OpSize == IR::OpSize::i16Bit ? ARMEmitter::SubRegSize::i16Bit :
+                                                           ARMEmitter::SubRegSize::i8Bit;
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { mov(EmitSize, TMP3, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc);
+   } else {
+@@ -168,6 +232,7 @@ DEF_OP(AtomicSwap) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     ubfm(EmitSize, GetReg(Node), TMP2, 0, IR::OpSizeAsBits(OpSize) - 1);
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchAdd) {
+@@ -179,6 +244,9 @@ DEF_OP(AtomicFetchAdd) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { add(EmitSize, TMP3, TMP2, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc);
+   } else {
+@@ -190,6 +258,7 @@ DEF_OP(AtomicFetchAdd) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchSub) {
+@@ -201,6 +270,9 @@ DEF_OP(AtomicFetchSub) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { sub(EmitSize, TMP3, TMP2, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     neg(EmitSize, TMP2, Src);
+     ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc);
+@@ -213,6 +285,7 @@ DEF_OP(AtomicFetchSub) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchAnd) {
+@@ -224,6 +297,9 @@ DEF_OP(AtomicFetchAnd) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { and_(EmitSize, TMP3, TMP2, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     mvn(EmitSize, TMP2, Src);
+     ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc);
+@@ -236,6 +312,7 @@ DEF_OP(AtomicFetchAnd) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchCLR) {
+@@ -247,6 +324,9 @@ DEF_OP(AtomicFetchCLR) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { bic(EmitSize, TMP3, TMP2, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     ldclral(SubEmitSize, Src, GetReg(Node), MemSrc);
+   } else {
+@@ -258,6 +338,7 @@ DEF_OP(AtomicFetchCLR) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchOr) {
+@@ -269,6 +350,9 @@ DEF_OP(AtomicFetchOr) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { orr(EmitSize, TMP3, TMP2, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc);
+   } else {
+@@ -280,6 +364,7 @@ DEF_OP(AtomicFetchOr) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchXor) {
+@@ -291,6 +376,9 @@ DEF_OP(AtomicFetchXor) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+   auto Src = GetReg(Op->Value);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { eor(EmitSize, TMP3, TMP2, Src); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc);
+   } else {
+@@ -302,6 +390,7 @@ DEF_OP(AtomicFetchXor) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(AtomicFetchNeg) {
+@@ -312,6 +401,9 @@ DEF_OP(AtomicFetchNeg) {
+   auto MemSrc = GetReg(Op->Addr);
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+ 
++  ARMEmitter::ForwardLabel Done;
++  EmitSplitFetchOp(IROp->Size, EmitSize, SubEmitSize, GetReg(Node), MemSrc, &Done, [&] { neg(EmitSize, TMP3, TMP2); });
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics
+     ldr(SubEmitSize, TMP2, MemSrc);
+@@ -332,6 +424,7 @@ DEF_OP(AtomicFetchNeg) {
+     (void)cbnz(EmitSize, TMP4, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
++  (void)Bind(&Done);
+ }
+ 
+ DEF_OP(TelemetrySetValue) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 85221ae..cfc4657 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -155,6 +155,15 @@ private:
+   fextl::vector<ProvenNullCheck> ProvenNullChecks;
+   // RecheckImm > 0: EA is only the base, the trap path tests the full address.
+   void EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite, int64_t RecheckImm = 0);
++
++  // Atomics that cross a 16-byte granule raise an alignment fault, which some hosts can't deliver. There, Split runs for
++  // them and jumps to Done; the code emitted next is only for the others. Clobbers TMP4, keeps NZCV.
++  template<typename F>
++  void EmitSplitAtomic(IR::OpSize Size, ARMEmitter::Register Addr, ARMEmitter::ForwardLabel* Done, F&& Split);
++  // Compute: TMP3 = what to store, from the old value in TMP2. Not atomic against other threads.
++  template<typename F>
++  void EmitSplitFetchOp(IR::OpSize Size, ARMEmitter::Size EmitSize, ARMEmitter::SubRegSize SubEmitSize, ARMEmitter::Register Dst,
++                        ARMEmitter::Register Addr, ARMEmitter::ForwardLabel* Done, F&& Compute);
+   void EmitPendingHostTraps();
+ 
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+-- 
+2.39.5
+
