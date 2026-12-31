@@ -221,6 +221,7 @@ static void seed_steam( const char *prefix )
              getenv( "SteamAppId" ), getenv( "STEAMGRATOR_PROXY" ) ? getenv( "STEAMGRATOR_PROXY" ) : "(none)" );
 }
 
+extern void horizon_socks_web_proxy( void );
 extern int relocgen_sidecar_name( const char *exe, char *buf, size_t cap );
 extern int relocgen_sidecar( const char *exe_path, const char *out_dir, char *err, size_t errcap );
 extern size_t relocgen_peak_bytes(void);
@@ -2213,6 +2214,7 @@ int main( int argc, char *argv[] )
     }
     else fprintf( stderr, "nro: HID pad %s (input.hid_pad / env.txt)\n",
                   getenv( "WINE_HORIZON_HID_PAD" )[0] == '1' ? "on" : "off" );
+    horizon_socks_web_proxy();
     fprintf( stderr, "nro: __wine_main %s\n", wargv[1] );
     horizon_process_main( n, wargv );
     return 0;

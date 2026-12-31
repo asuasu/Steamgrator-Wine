@@ -23,6 +23,7 @@
 #define POLL_SLICE_MS 10     /* poll's longest sleep while a handshake hides a socket */
 #define CONNECT_MS    20000  /* proxy connect + SOCKS reply (the PC's own connect waits up to 15 s) */
 #define CONTROL_MS    3000   /* UDP ASSOCIATE and RESOLVE: a LAN round trip */
+#define PROBE_MS      1000   /* is there a SOCKS port at all */
 
 struct redir
 {
@@ -279,6 +280,26 @@ static void socks_unreachable( const char *what, int err )
 {
     fprintf( stderr, "horizon socks: SOCKS5 endpoint %s unreachable (%s): %s failed. Is tools/proxy.py running on the PC?\n",
              socks_name, strerror( err ), what );
+}
+
+/* An ordinary web proxy has no SOCKS port next to it. wininet and winhttp can use it directly, and give it host
+ * names, which its rules may need. Call before Wine reads the environment. */
+void horizon_socks_web_proxy( void )
+{
+    const char *p = getenv( "STEAMGRATOR_PROXY" );
+    char url[300];
+    int fd;
+
+    if (!p || !*p || getenv( "STEAMGRATOR_SOCKS" ) || getenv( "http_proxy" )) return;
+    if (on() && (fd = dial( now_ms() + PROBE_MS )) >= 0)
+    {
+        close( fd );
+        return;
+    }
+    if (snprintf( url, sizeof(url), "%s%s", strstr( p, "://" ) ? "" : "http://", p ) >= (int)sizeof(url)) return;
+    setenv( "http_proxy", url, 1 );
+    setenv( "no_proxy", "<local>;localhost;127.0.0.1", 0 );
+    fprintf( stderr, "horizon socks: no SOCKS5 there: wininet and winhttp use the web proxy (STEAMGRATOR_PROXY)\n" );
 }
 
 struct handshake { int fd; void *key; struct sockaddr_in dest; };
