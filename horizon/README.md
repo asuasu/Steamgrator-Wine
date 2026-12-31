@@ -73,6 +73,7 @@ fatal. x18, where Windows code keeps the TEB, is preserved by the kernel.
   `wineboot` never runs, so ntdll also writes the Windows folder and version there.
 - An `.exe` gets its preferred address. A DLL that can move goes to the arena.
 - The GPU driver's big blocks come from the same memory pool, above the Windows limit.
+- Below 2^36 a program's image takes heap memory. A big one that would leave `malloc` short gets its own from the pool.
 - Native ARM64 code only runs from kaiHEN's JIT memory, which has one address to write and another to run.
 
 ### One process, and the wineserver

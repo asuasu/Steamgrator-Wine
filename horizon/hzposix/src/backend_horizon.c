@@ -151,10 +151,25 @@ static int in_kernel_map_region(u64 a, u64 n)
 
 /* Past what malloc owns. */
 static void *heap_top_alloc(size_t size);
-static int heap_top_owns(const void *p);
+static int heap_top_free(void *p);
 static void src_free(void *p)
 {
-    if (!heap_top_owns(p)) free(p); /* heap-top pages stay until exit */
+    if (!heap_top_free(p)) free(p);
+}
+
+/* A big program would leave malloc too little for thread stacks, the driver and Wine itself. */
+#define FIXED_BIG ((size_t)16 << 20)
+#define FIXED_HEAP_LEFT ((size_t)384 << 20)
+static uintptr_t lazy_end;
+
+static void *src_alloc(size_t size)
+{
+    void *p = NULL;
+    if (lazy_end && size >= FIXED_BIG && (size_t)heapGetFreeSize() < size + FIXED_HEAP_LEFT) p = heap_top_alloc(size);
+    if (!p) p = aligned_alloc(HZ_PAGE_SIZE, size);
+    /* the WoW64 arena, before the lazy region, is bigger than malloc's heap */
+    if (!p && (!lazy_end || size >= FIXED_BIG)) p = heap_top_alloc(size);
+    return p;
 }
 
 int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
@@ -162,9 +177,7 @@ int hzb_fixed_map(uintptr_t addr, size_t size, void **cookie)
     Service ro;
     if (R_FAILED(ro_session(&ro))) { errno = ENOSYS; return -1; } /* not started from hbloader under kaiHEN */
     if (va_free(addr, size)) return -1;
-    void *src = aligned_alloc(HZ_PAGE_SIZE, size);
-    /* malloc's heap is too small for the WoW64 arena, so grow it. Only works before the lazy region exists. */
-    if (!src) src = heap_top_alloc(size);
+    void *src = src_alloc(size);
     if (!src) { errno = ENOMEM; return -1; }
     if (in_kernel_map_region(addr, size)) {
         Result rc = svcMapMemory((void *)addr, src, size);
@@ -345,19 +358,25 @@ static int heap_restore(void)
     return 0;
 }
 
-static uintptr_t heap_top_lo, heap_top_hi; /* heap pages handed out past malloc's end */
+/* Heap pages past malloc's end. They stay heap until exit, freed blocks are kept for reuse. */
+#define HEAP_TOP_MAX 16
+static struct { uintptr_t at; size_t size; int used; } heap_top[HEAP_TOP_MAX];
+static int heap_tops;
 
+/* needs mman.c's lock, like all of the fixed maps */
 static void *heap_top_alloc(size_t size)
 {
     size_t n = (size + (2 << 20) - 1) & ~(size_t)((2 << 20) - 1);
     u64 heap_start = 0;
-    if (!lazy_given || n > lazy_given || lazy_end ||
+    for (int i = 0; i < heap_tops; i++)
+        if (!heap_top[i].used && heap_top[i].size >= n && heap_top[i].size / 2 <= n) {
+            heap_top[i].used = 1;
+            return (void *)heap_top[i].at;
+        }
+    if (heap_tops == HEAP_TOP_MAX || n >= lazy_given ||
         R_FAILED(svcGetInfo(&heap_start, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0)))
         return NULL;
-    /* heap_size_now() stops where RO took a block, so keep our own */
-    static size_t heap_set;
-    if (!heap_set) heap_set = heap_size_now();
-    size_t cur = heap_set;
+    size_t cur = lazy_heap_size - lazy_given;
     void *a = NULL;
     Result rc = svcSetHeapSize(&a, cur + n);
     if (R_FAILED(rc)) {
@@ -365,17 +384,20 @@ static void *heap_top_alloc(size_t size)
         return NULL;
     }
     lazy_given -= n;
-    heap_set = cur + n;
-    if (!heap_top_lo) heap_top_lo = heap_start + cur;
-    heap_top_hi = heap_start + cur + n;
+    heap_top[heap_tops].at = heap_start + cur;
+    heap_top[heap_tops].size = n;
+    heap_top[heap_tops++].used = 1;
     hz_logf("hzposix: heap top: %zu MB at 0x%llx from the lazy pool (heap %zu -> %zu MB)", n >> 20,
             (unsigned long long)(heap_start + cur), cur >> 20, (cur + n) >> 20);
     return (void *)(uintptr_t)(heap_start + cur);
 }
 
-static int heap_top_owns(const void *p)
+/* 0 if p is malloc's */
+static int heap_top_free(void *p)
 {
-    return (uintptr_t)p >= heap_top_lo && (uintptr_t)p < heap_top_hi;
+    for (int i = 0; i < heap_tops; i++)
+        if (heap_top[i].at == (uintptr_t)p) { heap_top[i].used = 0; return 1; }
+    return 0;
 }
 
 int hzb_lazy_wanted(void) { return lazy_given != 0; }
