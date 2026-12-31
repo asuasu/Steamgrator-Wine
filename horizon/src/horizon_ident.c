@@ -71,7 +71,9 @@ static unsigned int identity_dev( uint32_t id )
 }
 
 #ifndef HORIZON_IDENT_TEST
+#include <time.h>
 #include <sys/iosupport.h>
+#include "horizon_statcache.h"
 
 static void set_identity( struct stat *st, uint32_t id )
 {
@@ -83,10 +85,27 @@ static devoptab_t sdmc_ident;
 static const devoptab_t *sdmc_orig;
 static size_t id_offset;  /* our uint32_t identity sits after sdmc's own file struct */
 
-static uint32_t identity( const char *path )
+static struct stat folder_stat;
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static size_t canonical( const char *path, char canon[CANON_MAX] )
 {
     char cwd[1024];
-    return horizon_path_identity( path, getcwd( cwd, sizeof(cwd) ) );
+    if (path[0] == '/' || !strncmp( path, "sdmc:", 5 )) return canonical_path( path, NULL, canon );
+    return canonical_path( path, getcwd( cwd, sizeof(cwd) ), canon );
+}
+
+static void path_changed( const char *path )
+{
+    char canon[CANON_MAX];
+    size_t len = canonical( path, canon );
+    statcache_changed( canon, len, canonical_hash( canon, len ) );
 }
 
 /* Everyone who opens a file being written shares one session. TODO: open for reading, then for writing, is
@@ -181,6 +200,7 @@ static int ident_open( struct _reent *r, void *fs, const char *path, int flags, 
         }
         pthread_mutex_unlock( &shared_lock );
     }
+    if (flags & O_CREAT) statcache_changed( canon, len, canonical_hash( canon, len ) );
     if (ret != -1) *(uint32_t *)((char *)fs + id_offset) = canonical_hash( canon, len );
     return ret;
 }
@@ -219,11 +239,31 @@ static int ident_fstat( struct _reent *r, void *fs, struct stat *st )
 static int stat_path( struct _reent *r, int (*fn)( struct _reent *, const char *, struct stat * ),
                       const char *path, struct stat *st )
 {
-    int ret = fn( r, path, st );
+    char canon[CANON_MAX];
+    size_t len = canonical( path, canon );
+    uint32_t id = canonical_hash( canon, len );
+    uint64_t ticket, now = now_ms();
+    int ret;
+
+    switch (statcache_find( canon, len, id, now, &ticket ))
+    {
+    case STATCACHE_MISSING:
+        r->_errno = ENOENT;
+        return -1;
+    case STATCACHE_FOLDER:
+        *st = folder_stat;
+        set_identity( st, id );
+        return 0;
+    default:
+        break;
+    }
+    ret = fn( r, path, st );
+    if (ret && r->_errno == ENOENT) statcache_store( canon, len, id, now, ticket, STATCACHE_MISSING );
+    else if (!ret && st->st_mode == folder_stat.st_mode && S_ISDIR( st->st_mode ) &&
+             st->st_size == folder_stat.st_size && st->st_mtime == folder_stat.st_mtime)
+        statcache_store( canon, len, id, now, ticket, STATCACHE_FOLDER );
     if (ret && shared_ok && r->_errno == EIO)  /* open for writing: ask the open file */
     {
-        char cwd[1024], canon[CANON_MAX];
-        size_t len = canonical_path( path, getcwd( cwd, sizeof(cwd) ), canon );
         struct shared_file *s;
 
         pthread_mutex_lock( &shared_lock );
@@ -231,7 +271,7 @@ static int stat_path( struct _reent *r, int (*fn)( struct _reent *, const char *
         else ret = fn( r, path, st );
         pthread_mutex_unlock( &shared_lock );
     }
-    if (!ret) set_identity( st, identity( path ) );
+    if (!ret) set_identity( st, id );
     return ret;
 }
 
@@ -243,6 +283,35 @@ static int ident_stat( struct _reent *r, const char *path, struct stat *st )
 static int ident_lstat( struct _reent *r, const char *path, struct stat *st )
 {
     return stat_path( r, sdmc_orig->lstat_r ? sdmc_orig->lstat_r : sdmc_orig->stat_r, path, st );
+}
+
+/* a failure may have done part of the work, so these don't look at the result */
+static int ident_mkdir( struct _reent *r, const char *path, int mode )
+{
+    int ret = sdmc_orig->mkdir_r( r, path, mode );
+    path_changed( path );
+    return ret;
+}
+
+static int ident_rmdir( struct _reent *r, const char *path )
+{
+    int ret = sdmc_orig->rmdir_r( r, path );
+    path_changed( path );
+    return ret;
+}
+
+static int ident_unlink( struct _reent *r, const char *path )
+{
+    int ret = sdmc_orig->unlink_r( r, path );
+    path_changed( path );
+    return ret;
+}
+
+static int ident_rename( struct _reent *r, const char *from, const char *to )
+{
+    int ret = sdmc_orig->rename_r( r, from, to );
+    statcache_changed( NULL, 0, 0 );
+    return ret;
 }
 
 /* 0, or -1. Call before horizon_dosdevices_init */
@@ -261,6 +330,12 @@ int horizon_identity_init(void)
     sdmc_ident.fstat_r = ident_fstat;
     sdmc_ident.stat_r = ident_stat;
     sdmc_ident.lstat_r = ident_lstat;
+    sdmc_ident.mkdir_r = ident_mkdir;
+    sdmc_ident.rmdir_r = ident_rmdir;
+    sdmc_ident.unlink_r = ident_unlink;
+    sdmc_ident.rename_r = ident_rename;
+    /* folders have no times or sizes here, so they all look the same */
+    if (sdmc_orig->stat_r( _REENT, "sdmc:/", &folder_stat )) memset( &folder_stat, 0, sizeof(folder_stat) );
     return AddDevice( &sdmc_ident ) < 0 ? -1 : 0;
 }
 #endif

@@ -48,8 +48,8 @@ horizon/build.sh audio gst nro
 ```
 
 The result is `horizon/build/wine-horizon/nro/wine.nro` and the DLLs in `horizon/build/wine-horizon/pe-obj`. Stage `sd` puts
-both in an SD card layout. Not in this repository yet: the builds of FEX's DLLs and of DXVK, which that layout takes from
-`horizon/build/`.
+both in an SD card layout. It takes FEX's DLLs and DXVK's from `horizon/build/`. DXVK and its build are in
+[steamgrator-dxvk](https://github.com/marcussacana/steamgrator-dxvk), branch `horizon`. The build of FEX's DLLs is not published yet.
 
 ## How it works
 

@@ -3069,6 +3069,17 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+#ifdef __horizon__
+/* The SD card ignores case, so stat finds any plain name. Short names and non-ASCII case still need the listing. */
+static BOOL stat_finds_name( const WCHAR *name, unsigned int length )
+{
+    unsigned int i;
+    for (i = 0; i < length; i++) if (name[i] >= 0x80 || name[i] == '~') return FALSE;
+    return TRUE;
+}
+#endif
+
+
 /***********************************************************************
  *           find_file_in_dir
  *
@@ -3096,6 +3107,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
     }
     if (check_case) goto not_found;  /* we want an exact match */
+#ifdef __horizon__
+    if (stat_finds_name( name, length )) goto not_found;
+#endif
 
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
@@ -3786,12 +3800,34 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
     if (is_unix && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
         return STATUS_OBJECT_NAME_NOT_FOUND;
 
+#ifdef __horizon__
+    /* when the folder is there, only the last name can be missing */
+    if (ret >= 0 && ret < unix_len - pos - 1 && stat_finds_name( name, name_len ))
+    {
+        for (ptr = name + name_len - 1; ptr > name && ptr[-1] != '\\'; ptr--) ;  /* the last one may end in a backslash */
+        if (ptr > name)
+        {
+            unix_name[pos + (ptr - name)] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                if (!S_ISDIR( st.st_mode )) return STATUS_OBJECT_PATH_NOT_FOUND;
+                pos += ptr - name;
+                nt_pos += ptr - name;
+                name_len -= ptr - name;
+                name = ptr;
+            }
+        }
+    }
+#endif
+
     /* now do it component by component */
 
     while (name_len)
     {
         const WCHAR *end, *next;
+#ifndef __horizon__
         WCHAR *reparse_name;
+#endif
 
         end = name;
         while (end < name + name_len && *end != '\\') end++;
@@ -3811,6 +3847,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 
         status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
 
+#ifndef __horizon__  /* their names end in '?', which the SD card cannot hold */
         /* try to resolve it as a reparse point */
         if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
         {
@@ -3837,6 +3874,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             }
             free( reparse_name );
         }
+#endif
 
         /* if this is the last element, not finding it is not necessarily fatal */
         if (!name_len)

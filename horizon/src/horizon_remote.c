@@ -36,6 +36,10 @@
 
 extern uint32_t horizon_path_identity( const char *path, const char *cwd );
 extern void horizon_video_notice( const uint32_t *px );
+#ifndef HORIZON_REMOTE_TEST
+extern int hz_waitlog_on(void);
+extern void hz_waitlog_add( int kind, uint64_t start, uint64_t object, uint64_t extra, uint64_t timeout );
+#endif
 extern uint32_t *horizon_notice_create( const char *title, const char *text, const char *fonts );
 
 struct node
@@ -566,7 +570,13 @@ static int load_blocks( uint32_t node, uint32_t index, int ahead )
         {
             snprintf( line, 4096 + 128, "READ %u %llu %lld %llu %llu %s\n", appid, (unsigned long long)nodes[node].size,
                       (long long)nodes[node].time, (unsigned long long)off, (unsigned long long)want, path );
+#ifndef HORIZON_REMOTE_TEST
+            uint64_t start = armGetSystemTick();
+#endif
             got = lasting_request( line, pieces, n );
+#ifndef HORIZON_REMOTE_TEST
+            if (hz_waitlog_on()) hz_waitlog_add( 3, start, node, want, off );
+#endif
             if (got != (int64_t)want)
                 fprintf( stderr, "horizon remote: %s: %s\n", path, got == -2 ? last_err : "short read" );
         }

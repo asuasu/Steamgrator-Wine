@@ -127,6 +127,47 @@ int main(void)
     assert(hz_munmap(big, 6 * MB) == 0 && hz_mmap_lazy_free() == base_free);
     PASS("lent memory comes back with the block; HZ_LEND_MIN_MB=0 turns lending off");
 
+    /* the game commits lent pages again, as some games do: they need memory before it writes */
+    {
+        _putenv("HZ_LEND_MIN_MB=1");
+        assert(hz_mmap(big, 6 * MB, RW, FIX, -1, 0) == big);
+        memset(big, 0x11, MB);
+        big[6 * MB - 1] = 0x33;
+        assert(hz_mmap(other, 4 * MB, RW, FIX, -1, 0) == other && hz_lent_bytes() == lent);
+        memset(other, 0x22, 4 * MB); /* written: nothing to lend there */
+        char *mid = big + 3 * MB;
+        assert(!page_committed(mid));
+        assert(hz_mprotect(mid, 64 * 1024, HZ_PROT_NONE) == 0 && !page_committed(mid) && hz_lent_bytes() == lent); /* no use yet */
+        assert(hz_mprotect(mid, 64 * 1024, RW) == 0 && page_committed(mid));
+        assert(hz_lent_bytes() == lent - 64 * 1024);
+        assert(mid[0] == 0 && mid[64 * 1024 - 1] == 0);
+        memset(mid, 0x44, 64 * 1024);
+        assert(hz_mprotect(mid + 64 * 1024, PG, HZ_PROT_READ) == 0 && mid[64 * 1024] == 0);
+
+        /* not enough memory for all of it: an error, not a commit without memory behind it */
+        memset(big + MB, 0x55, PG);
+        for (char *p = big; p < big + 6 * MB; p += PG)
+            if (page_committed(p) && (p < mid + 64 * 1024 || p > mid + 64 * 1024)) *p = 0x66;
+        assert(hz_mmap_lazy_free() < hz_lent_bytes());
+        errno = 0;
+        assert(hz_mprotect(big, 6 * MB, RW) == -1 && errno == ENOMEM);
+        assert(big[0] == 0x66 && mid[5] == 0x44);
+
+        /* room again: everything comes back on its own */
+        _putenv("HZ_LEND_REPAY_MB=1");
+        assert(hz_lend_repay() == 0); /* under the reserve */
+        assert(hz_munmap(other, 4 * MB) == 0);
+        size_t owed = hz_lent_bytes();
+        assert(owed && hz_lend_repay() == owed && hz_lent_bytes() == 0 && hz_lend_repay() == 0);
+        for (char *p = big; p < big + 6 * MB; p += PG) assert(page_committed(p));
+        assert(big[4 * MB + 5] == 0 && mid[5] == 0x44 && (unsigned char)big[6 * MB - 1] == 0x33);
+        assert(hz_mmap_lazy_free() == base_free - 6 * MB);
+        assert(hz_munmap(big, 6 * MB) == 0 && hz_mmap_lazy_free() == base_free);
+        _putenv("HZ_LEND_REPAY_MB=");
+        _putenv("HZ_LEND_MIN_MB=0");
+        PASS("a commit takes lent pages back, and so does free memory");
+    }
+
     /* off only stops new loans */
     {
         char *third = r + 720 * MB;

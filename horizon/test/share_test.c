@@ -57,6 +57,7 @@ static int f_stat( struct _reent *r, const char *path, struct stat *st )
 static int f_trunc( struct _reent *r, void *fs, long long len ) { size = len; return 0; }
 static devoptab_t fake = { FSDEV_SIZE, f_open, f_close, f_fstat, f_stat, NULL, f_trunc };
 static devoptab_t dev;
+__thread struct _reent stub_reent;
 const devoptab_t *GetDeviceOpTab( const char *n ) { return dev.open_r ? &dev : &fake; }
 int AddDevice( const devoptab_t *d ) { dev = *d; return 0; }
 

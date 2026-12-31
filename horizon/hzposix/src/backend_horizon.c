@@ -278,9 +278,16 @@ static size_t lazy_given;       /* heap given back to the kernel at startup */
 static size_t lazy_heap_size;   /* the heap's size before */
 static uintptr_t lazy_init_info[4]; /* for the log, __libnx_initheap runs before logging */
 
+/* 0 under some host titles; svcMapPhysicalMemory then returns InvalidState */
+static u64 system_resource(void)
+{
+    u64 n = 0;
+    return R_SUCCEEDED(svcGetInfo(&n, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0)) ? n : 0;
+}
+
 static int lazy_capable(void)
 {
-    return envIsSyscallHinted(0x01) && envIsSyscallHinted(0x2C) && envIsSyscallHinted(0x2D);
+    return envIsSyscallHinted(0x01) && envIsSyscallHinted(0x2C) && envIsSyscallHinted(0x2D) && system_resource();
 }
 
 static size_t heap_size_now(void)
@@ -388,9 +395,10 @@ static int in_lazy(const void *p, size_t n)
 
 void *hzb_lazy_region(size_t *size)
 {
-    if (!lazy_given) hz_logf("hzposix: lazy: off (heap override %#lx+%#lx, heap %#lx+%#lx, hints %d)",
+    if (!lazy_given) hz_logf("hzposix: lazy: off (heap override %#lx+%#lx, heap %#lx+%#lx, capable %d, system resource %lu KB)",
                              (unsigned long)lazy_init_info[0], (unsigned long)lazy_init_info[1],
-                             (unsigned long)lazy_init_info[2], (unsigned long)lazy_init_info[3], lazy_capable());
+                             (unsigned long)lazy_init_info[2], (unsigned long)lazy_init_info[3], lazy_capable(),
+                             (unsigned long)(system_resource() >> 10));
     if (!lazy_given || lazy_end) return NULL;
     u64 alias = 0, alias_size = 0;
     if (R_FAILED(svcGetInfo(&alias, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0)) ||
@@ -510,10 +518,39 @@ void hzb_query_log(const void *p, size_t n)
     }
 }
 
+/* libounce-malloc.patch */
+extern bool heapTakeTop(size_t size) __attribute__((weak));
+#define HEAP_SPARE_FLOOR ((size_t)192 << 20) /* stays free in the heap: running out there ends the game */
+
+/* Safer than a loan from the game's own memory. Needs mman.c's lock. */
+static int heap_to_pool(size_t need)
+{
+    static int off;
+    size_t left = hzb_lazy_free(), n = need > left ? need - left : 0;
+    if (n < ((size_t)16 << 20)) n = (size_t)16 << 20;
+    n = (n + (2 << 20) - 1) & ~(size_t)((2 << 20) - 1);
+    /* heap_top_lo: the end of the heap is not malloc's then */
+    if (off || !lazy_given || heap_top_lo || !heapTakeTop || heapGetFreeSize() < n + HEAP_SPARE_FLOOR || !heapTakeTop(n))
+        return 0;
+    void *a = NULL;
+    size_t size = lazy_heap_size - lazy_given - n;
+    Result rc = svcSetHeapSize(&a, size);
+    if (R_FAILED(rc)) {
+        off = 1;
+        hz_logf("hzposix: lazy: heap to %zu MB failed rc=0x%x: no more heap memory for the game", size >> 20, rc);
+        return 0;
+    }
+    lazy_given += n;
+    hz_logf("hzposix: lazy: %zu MB of unused heap given to the game (heap %zu MB, %zu MB of it free)", n >> 20, size >> 20,
+            (size_t)heapGetFreeSize() >> 20);
+    return 1;
+}
+
 int hzb_commit(void *p, size_t n)
 {
     if (!in_lazy(p, n)) return set_perm(p, n, Perm_Rw);
     Result rc = svcMapPhysicalMemory(p, n);
+    if (R_FAILED(rc) && heap_to_pool(n)) rc = svcMapPhysicalMemory(p, n);
     if (R_SUCCEEDED(rc)) {
         if (!set_perm(p, n, Perm_Rw)) return 0;
         lazy_rw(p, n); /* parts mapped already keep their perm otherwise */

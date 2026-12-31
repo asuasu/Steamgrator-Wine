@@ -450,7 +450,10 @@ stage_nro() {
         --redefine-sym _memalign_r=hz_gpu_memalign_r --redefine-sym free=hz_gpu_free --redefine-sym realloc=hz_gpu_realloc \
         --redefine-sym malloc=hz_gpu_malloc --redefine-sym calloc=hz_gpu_calloc \
         --redefine-sym heapGetFreeSize=hz_gpu_heap_free --redefine-sym heapGetTotalSize=hz_gpu_heap_total \
-        "$DEVKITPRO/portlibs/switch2/lib/libouncevk-gl.a" "$d/libouncevk_hz.a" || return 1
+        --redefine-sym nvIoctl=hz_gpu_nvIoctl --redefine-sym nvIoctl2=hz_gpu_nvIoctl2 \
+        --redefine-sym gsvGpuRegisterMemory=hz_gpu_gsvGpuRegisterMemory --redefine-sym gsvGpuUnregisterMemory=hz_gpu_gsvGpuUnregisterMemory \
+        --redefine-sym gsvGpuMap=hz_gpu_gsvGpuMap --redefine-sym gsvGpuUnmap=hz_gpu_gsvGpuUnmap \
+        "${OUNCEVK_GL:-$DEVKITPRO/portlibs/switch2/lib/libouncevk-gl.a}" "$d/libouncevk_hz.a" || return 1
     # kaiHEN's buffers go through horizon_jitbuf.c, a full heap would end the game
     aarch64-none-elf-objcopy --redefine-sym malloc=hz_jit_malloc --redefine-sym free=hz_jit_free \
         --redefine-sym kaihenJitPublishRanges=kaihenJitPublishRanges_real \
@@ -485,7 +488,7 @@ stage_nro() {
     for a in "$OUT"/horizon/*.o; do case "$own" in *" $(basename "$a") "*) ;; *) shared="$shared $a" ;; esac; done
     # report-all shows undefined symbols. -fPIE picks the right newlib, else -z text fails.
     aarch64-none-elf-g++ -specs="$DEVKITPRO/libounce/switch.specs" $cpu -fPIE -g -Wl,--gc-sections \
-        -Wl,--unresolved-symbols=report-all -Wl,--wrap=pthread_create -Wl,--wrap=threadCreate -Wl,--wrap=_write_r -Wl,--wrap=condvarWaitTimeout -Wl,--wrap=__nx_gpu_exit -Wl,--wrap=__nx_win_exit -Wl,--wrap=virtmemFindCodeMemory -Wl,-Map,"$d/wine.map" -o "$d/wine.elf" \
+        -Wl,--unresolved-symbols=report-all -Wl,--wrap=pthread_create -Wl,--wrap=threadCreate -Wl,--wrap=_write_r -Wl,--wrap=condvarWaitTimeout -Wl,--wrap=svcSignalProcessWideKey -Wl,--wrap=__nx_gpu_exit -Wl,--wrap=__nx_win_exit -Wl,--wrap=virtmemFindCodeMemory -Wl,-Map,"$d/wine.map" -o "$d/wine.elf" \
         $insts "$d/server.o" $shared \
         "$hz" "$ROOT/relocgen/build/switch2/librelocgen.a" -Wl,--start-group $gstlibs "$DEVKITPRO"/portlibs/switch/lib/libfreetype.a "$DEVKITPRO"/portlibs/switch/lib/libharfbuzz.a \
         "$DEVKITPRO"/portlibs/switch/lib/libpng16.a "$DEVKITPRO"/portlibs/switch/lib/libbz2.a "$DEVKITPRO"/portlibs/switch/lib/libz.a         "$DEVKITPRO"/portlibs/switch/lib/libmbedtls.a "$DEVKITPRO"/portlibs/switch/lib/libmbedx509.a "$DEVKITPRO"/portlibs/switch/lib/libmbedcrypto.a -Wl,--end-group \

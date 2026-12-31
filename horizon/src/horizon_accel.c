@@ -35,9 +35,13 @@ static const struct
     { "SMCChecks",             { "wxfull", "wximage", "wximage", "wximage" },  "wximage|wxfull|full|none" },
     /* 0: a null access ends the game */
     { "GuestNullChecks",       { "1", "1", "1", "0" },                         "0|1" },
+    /* 0: a lock on an unaligned address ends the game */
+    { "UnalignedAtomicChecks", { "1", "1", "1", "1" },                         "0|1" },
+    { "UnalignedTSOChecks",    { "0", "0", "0", "0" },                         "0|1" },
     { "DisableL2Cache",        { "1", "1", "1", "1" },                         "0|1" },
     { "DynamicL1Cache",        { "1", "1", "1", "1" },                         "0|1" },
     { "ABILocalFlags",         { "0", "1", "1", "1" },                         "0|1" },
+    { "ConstantLiterals",      { "0", "1", "1", "1" },                         "0|1" },
     { "CallRetStackKB",        { "4096", "2048", "2048", "2048" },             "256|512|1024|2048|4096" },
     { "CallRetRing",           { "1", "1", "1", "1" },                         "0|1" },
     { "RetMissDispatch",       { "1", "1", "1", "1" },                         "0|1" },
@@ -82,7 +86,7 @@ void horizon_accel_startup(void)
     char line[160], var[48], summary[512], dxvk_config[160];
     char values[NUM_OPTIONS][16];
     char hud[8] = "off", gpu_memory[8] = "2048", corner[4] = "br";
-    int preset = ACCEL_FAST, custom = 0, lender = -1, from_file = 0, lender_pos = HZ_LEND_POS_END, compilers = 2;
+    int preset = ACCEL_FAST, custom = 0, lender = -1, from_file = 0, lender_pos = HZ_LEND_POS_END, compilers = 2, texture_limit = 0, texture_scale = 0;
     int lazy_reserve = 1, extended_reserve = 0, video_pool = 1, video_sysmem = -1, parallel_wake = -1, lender_max_mb = 3072, kernel_stack_kb = 0, old_stacks = 1, old_lender_pos = 1;
     size_t i, len;
     const char *path = getenv( "SG_GAME_SETTINGS" );
@@ -164,6 +168,16 @@ void horizon_accel_startup(void)
                 int n = atoi( line + 15 );
                 if (n >= 1 && n <= 4) compilers = n;
             }
+            else if (!strncmp( line, "dxvk.texture_limit=", 19 ))
+            {
+                /* "1": older settings files */
+                static const struct { const char *name; int limit, scale; } sizes[] =
+                    {{"1", 1280, 0}, {"70", 0, 70}, {"50", 0, 50}, {"25", 0, 25}, {"12", 0, 12},
+                     {"720p", 1280, 0}, {"512p", 512, 0}, {"256p", 256, 0}, {"128p", 128, 0}};
+                texture_limit = texture_scale = 0;
+                for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+                    if (!strcmp( line + 19, sizes[i].name )) { texture_limit = sizes[i].limit; texture_scale = sizes[i].scale; }
+            }
             else if (!strncmp( line, "dxvk.gpu_memory=", 16 ))
             {
                 int n = atoi( line + 16 );
@@ -224,6 +238,12 @@ void horizon_accel_startup(void)
     else
         snprintf( dxvk_config, sizeof(dxvk_config), "dxvk.numCompilerThreads = %d; dxgi.maxDeviceMemory = %s; dxgi.maxSharedMemory = %s",
                   compilers, gpu_memory, gpu_memory );
+    if (texture_limit || texture_scale)
+    {
+        len = strlen( dxvk_config );
+        snprintf( dxvk_config + len, sizeof(dxvk_config) - len, "; %s = %d",
+                  texture_limit ? "d3d11.maxTextureSize" : "d3d11.textureScale", texture_limit ? texture_limit : texture_scale );
+    }
     setenv( "DXVK_CONFIG", dxvk_config, 0 );
     setenv( "STEAMGRATOR_OVERLAY_CORNER", corner, 0 );  /* always: our steamclient does nothing without it */
     horizon_audio_load_chime();

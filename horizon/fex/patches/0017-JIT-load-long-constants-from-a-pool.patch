@@ -1,0 +1,163 @@
+From ae8d69ed9f4038a4888923a9e131c48c81bf4177 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Marcus=20Andr=C3=A9?= <ddtank.marcus@gmail.com>
+Date: Thu, 31 Dec 2026 00:47:37 -0300
+Subject: [PATCH 17/17] JIT: load long constants from a pool
+
+---
+ .../Source/Interface/Config/Config.json.in    |  8 ++++
+ FEXCore/Source/Interface/Context/Context.h    |  1 +
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp  |  3 ++
+ .../Interface/Core/JIT/Arm64Relocations.cpp   |  4 ++
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 38 +++++++++++++++++++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 12 ++++++
+ 6 files changed, 66 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 96947164b..f08e0411d 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -785,6 +785,14 @@
+           "plain access and a barrier."
+         ]
+       },
++      "ConstantLiterals": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Loads constants that need three or more moves from a pool after the block's code: one instruction each."
++        ]
++      },
+       "ABILocalFlags": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 700ce15c4..895ed9c12 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -386,6 +386,7 @@ public:
+     FEX_CONFIG_OPT(GuestNullChecks, GUESTNULLCHECKS);
+     FEX_CONFIG_OPT(UnalignedAtomicChecks, UNALIGNEDATOMICCHECKS);
+     FEX_CONFIG_OPT(UnalignedTSOChecks, UNALIGNEDTSOCHECKS);
++    FEX_CONFIG_OPT(ConstantLiterals, CONSTANTLITERALS);
+     FEX_CONFIG_OPT(ABILocalFlags, ABILOCALFLAGS);
+     FEX_CONFIG_OPT(TSOBackpatchPadding, TSOBACKPATCHPADDING);
+     FEX_CONFIG_OPT(CooperativeSuspend, COOPERATIVESUSPEND);
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index ed6513990..f81fc0b0b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -49,6 +49,9 @@ DEF_OP(Constant) {
+     default: return CPU::Arm64Emitter::PadType::AUTOPAD;
+     }
+   }();
++  if (PadType != CPU::Arm64Emitter::PadType::DOPAD && TryLoadLiteral(Dst, Op->Constant)) {
++    return;
++  }
+   LoadConstant(ARMEmitter::Size::i64Bit, Dst, Op->Constant, PadType, Op->MaxBytes);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
+index bb00718c4..a4de79645 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
+@@ -89,6 +89,10 @@ auto Arm64JITCore::InsertGuestRIPLiteral(uint64_t GuestRIP) -> NamedSymbolLitera
+ }
+ 
+ void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant) {
++  if (TryLoadLiteral(Reg, Constant)) {
++    return;
++  }
++
+   Relocation MoveABI {};
+   MoveABI.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE};
+   // NOTE: Cache serialization will subtract the guest binary base address later to produce consistency results
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 0c1f44563..73fc4d9f1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1225,6 +1225,41 @@ void Arm64JITCore::EmitPendingUnaligneds() {
+   PendingUnaligneds.clear();
+ }
+ 
++bool Arm64JITCore::TryLoadLiteral(ARMEmitter::Register Reg, uint64_t Constant) {
++  // Cached code patches its constants in place. Far jumps mean the block may be over the 1 MB reach of the load.
++  if (!CTX->Config.ConstantLiterals() || SupportCodeRelocations || RequiresFarARM64Jumps) {
++    return false;
++  }
++
++  int Moves = 0;
++  for (int i = 0; i < 4; ++i) {
++    Moves += ((Constant >> (i * 16)) & 0xFFFF) != 0;
++  }
++  if (Moves < 3 || ((~Constant) >> 32) == 0 || ARMEmitter::Emitter::IsImmLogical(Constant, 64)) {
++    return false;
++  }
++
++  const auto [It, New] = PendingLiteralIndex.try_emplace(Constant, PendingLiterals.size());
++  if (New) {
++    PendingLiterals.push_back({.Value = Constant, .Label = {}});
++  }
++  ldr(Reg.X(), &PendingLiterals[It->second].Label);
++  return true;
++}
++
++void Arm64JITCore::EmitPendingLiterals() {
++  if (PendingLiterals.empty()) {
++    return;
++  }
++  Align(8);
++  for (auto& Literal : PendingLiterals) {
++    BindOrRestart(&Literal.Label);
++    dc64(Literal.Value);
++  }
++  PendingLiterals.clear();
++  PendingLiteralIndex.clear();
++}
++
+ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+@@ -1258,6 +1293,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   PendingJumpThunks.clear();
+   PendingHostTraps.clear();
+   PendingUnaligneds.clear();
++  PendingLiterals.clear();
++  PendingLiteralIndex.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1402,6 +1439,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   // Everything after this is out of line.
+   [[maybe_unused]] const uint64_t InlineCodeSize = GetCursorAddress<uint8_t*>() - CodeBegin;
++  EmitPendingLiterals(); // right after the code, so short blocks share the last cache line
+   EmitPendingHostTraps();
+   EmitPendingUnaligneds();
+   [[maybe_unused]] const uint64_t TrapCodeSize = GetCursorAddress<uint8_t*>() - CodeBegin - InlineCodeSize;
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index fb8d5e676..575513d3b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -117,6 +117,18 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // ConstantLiterals: one entry per value, placed after the block's inline code.
++  struct PendingLiteral {
++    uint64_t Value;
++    ARMEmitter::ForwardLabel Label;
++  };
++  fextl::vector<PendingLiteral> PendingLiterals;
++  fextl::unordered_map<uint64_t, size_t> PendingLiteralIndex;
++
++  // False if the constant is better off as moves. Nothing is emitted then.
++  bool TryLoadLiteral(ARMEmitter::Register Reg, uint64_t Constant);
++  void EmitPendingLiterals();
++
+   // Rarely used, so they go after the block's code.
+   struct PendingHostTrap {
+     ARMEmitter::BackwardLabel Site;
+-- 
+2.50.1.windows.1
+

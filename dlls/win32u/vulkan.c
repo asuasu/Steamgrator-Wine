@@ -35,6 +35,7 @@
 #define WIN32_NO_STATUS
 #include "win32u_private.h"
 #include "ntuser_private.h"
+#include "ntgdi_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 
@@ -5666,6 +5667,10 @@ const struct vulkan_funcs *__wine_get_vulkan_driver( UINT version )
         return NULL;
     }
 
+#ifdef __horizon__
+    /* loading it from inside vulkan_init_once asks for Vulkan again and deadlocks */
+    init_display_driver();
+#endif
     pthread_once( &init_once, vulkan_init_once );
     if (!vulkan_handle) return NULL;
     return &vulkan_funcs;
