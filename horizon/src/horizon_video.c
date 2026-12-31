@@ -1183,7 +1183,7 @@ static int kbd_hides_pad( void )
     return kbd_visible || kbd_full_busy || kbd_pad_hold;
 }
 
-/* One key event per call. Spaced in time, games miss short presses and 50 ms was too short for NieR. */
+/* One key event per call. Spaced in time, games miss short presses and 50 ms was too short for some. */
 int horizon_input_text( unsigned short *vks, unsigned short *chars, int *up )
 {
     static int key_down;

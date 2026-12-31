@@ -81,7 +81,7 @@ int main(void)
 
     refuse_from = 10 * KB;
     refuse_to = 512 * KB;
-    p = hz_gpu_malloc(51208); /* DARK SOULS III, 26/12/2026 */
+    p = hz_gpu_malloc(51208); /* size seen in a real game */
     assert(p && hz_rescue_size(p) >= 51208);
     memset(p, 3, 51208);
     q = hz_gpu_realloc(p, 120000);

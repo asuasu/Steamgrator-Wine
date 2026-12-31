@@ -4,7 +4,7 @@ Date: Mon, 21 Dec 2026 16:49:34 -0300
 Subject: [PATCH 14/14] Horizon: call-ret ring, ret miss to a shared L1 lookup,
  block header lookup
 
-Three code-size options found by comparing generated ARM64 on Dark Souls III,
+Three code-size options found by comparing generated ARM64 on a real game,
 all default off and set per game:
 
 - CallRetRing: the call-ret stack is a power-of-two ring aligned to its size,

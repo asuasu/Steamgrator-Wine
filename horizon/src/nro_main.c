@@ -595,13 +595,14 @@ void horizon_exit_watchdog(void)
     fprintf( stderr, "nro: exit watchdog armed: %#x\n", rc );
 }
 
-/* Logs the heap's lowest point, and every 30 s what is free, to spot leaks. */
+/* The lowest point is for the out of memory report. HZ_PROFILE also logs what is free, to spot leaks. */
 extern void hz_media_stats( long *heap, long *lazy, int *lazy_blocks );
 static Thread heap_sampler_thread;
 unsigned long horizon_heap_low_water = ~0ul;
 
 static void heap_sampler( void *arg )
 {
+    const int profile = getenv( "HZ_PROFILE" ) != NULL;
     unsigned long reported = ~0ul;
     unsigned int ticks = 0;
     (void)arg;
@@ -614,7 +615,7 @@ static void heap_sampler( void *arg )
             reported = free_now;
             fprintf( stderr, "nro: heap low-water %lu MiB\n", free_now >> 20 );
         }
-        if (++ticks % 150 == 0)
+        if (profile && ++ticks % 150 == 0)
         {
             long heap, lazy;
             int blocks, waiting, released;
@@ -1516,7 +1517,7 @@ static unsigned int seed_mf_transforms( FILE *f, const char *text )
     return added;
 }
 
-/* mf.rgs. Without it a video can't be opened by its path, Kingdom Hearts crashes. */
+/* mf.rgs. Without it a video can't be opened by its path and the game may crash. */
 static unsigned int seed_mf_schemes( FILE *f, const char *text )
 {
     static const char *const roots[] = { "Software", "Software\\\\Wow6432Node" };
@@ -1629,7 +1630,7 @@ static void seed_wow64_classes_link( FILE *f, const char *text )
     fprintf( stderr, "nro: registry seed: Software\\Wow6432Node\\Classes linked to Software\\Classes\\Wow6432Node\n" );
 }
 
-/* Folders wineboot would make. NieR hangs without Documents. */
+/* Folders wineboot would make. Some games hang without Documents. */
 static void create_profile_folders( const char *prefix )
 {
     static const char *const dirs[] =
@@ -1794,7 +1795,7 @@ static void seed_registry( const char *prefix )
         { "{62EE5DDB-4F52-48E2-8928-787B0253A0BC}", "Wine WMV decoder", "winegstreamer.dll" },
         { "{92F35E78-15A5-486B-888E-575F99651CE2}", "Wine resampler", "winegstreamer.dll" },
         { "{F47E2DA5-E370-47B7-903A-078DDD45A5CC}", "Wine color converter", "winegstreamer.dll" },
-        /* NieR's name entry needs it */
+        /* some games' text entry needs it */
         { "{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}", "TF_ThreadMgr", "msctf.dll" },
         { "{33C53A50-F456-4884-B049-85FD643ECFED}", "TF_InputProcessorProfiles", "msctf.dll" },
         { "{A4B544A1-438D-4B41-9325-869523E2D6C7}", "TF_CategoryMgr", "msctf.dll" },
@@ -1804,7 +1805,7 @@ static void seed_registry( const char *prefix )
         { "{CACAF262-9370-4615-A13B-9F5539DA4C0A}", "WIC Imaging Factory", "windowscodecs.dll" },
         { "{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}", "WIC Imaging Factory 2", "windowscodecs.dll" },
         { "{56FDF344-FD6D-11D0-958A-006097C9A090}", "Task Bar Communication", "explorerframe.dll" },
-        /* games ask WMI if the pad is an Xbox one, else Kingdom Hearts mixes up the buttons */
+        /* games ask WMI if the pad is an Xbox one, else some mix up the buttons */
         { "{4590F811-1D3A-11D0-891F-00AA004B2E24}", "WBEM Locator", "wbemprox.dll" },
     };
     static const char *const views[] = { "Software\\\\Classes\\\\CLSID", "Software\\\\Classes\\\\Wow6432Node\\\\CLSID" };
