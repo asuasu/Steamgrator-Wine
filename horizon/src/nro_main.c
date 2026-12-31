@@ -189,7 +189,8 @@ static int load_launch_env(void)
     return n;
 }
 
-/* steam_api finds the client through ActiveProcess: pid must be alive and ActiveUser not zero. */
+/* steam_api finds the client through ActiveProcess: pid must be alive and ActiveUser not zero.
+ * SteamPath is the client's folder, written the way Steam does; some games read it without checking. */
 static void seed_steam( const char *prefix )
 {
     char path[512];
@@ -210,7 +211,8 @@ static void seed_steam( const char *prefix )
         return;
     }
     if (size <= 0) fputs( "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n", f );
-    fprintf( f, "\n[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1797183057\n"
+    fprintf( f, "\n[Software\\\\Valve\\\\Steam] 1797183057\n\"SteamPath\"=\"z:/steamgrator/wine/steam\"\n"
+                "\n[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1797183057\n"
                 "\"ActiveUser\"=dword:00000001\n\"pid\"=dword:00000020\n"
                 "\"SteamClientDll\"=\"Z:\\\\steamgrator\\\\wine\\\\steam\\\\steamclient.dll\"\n"
                 "\"SteamClientDll64\"=\"Z:\\\\steamgrator\\\\wine\\\\steam\\\\steamclient64.dll\"\n" );
@@ -1320,6 +1322,81 @@ static unsigned int seed_crypto( FILE *f, const char *text )
     return sizeof(provs) / sizeof(provs[0]);
 }
 
+/* wintrust's own DllRegisterServer, without the encoders and the test provider. Without these WinVerifyTrust accepts
+ * every file unchecked. */
+static unsigned int seed_wintrust( FILE *f, const char *text )
+{
+    static const char *const steps[] = { "Initialization", "Message", "Signature", "Certificate", "CertCheck", "FinalPolicy",
+                                         "Cleanup" };
+    static const struct { const char *guid, *init, *cert, *policy, *cleanup; } actions[] =
+    {
+        { "{00AAC56B-CD44-11D0-8CC2-00C04FC295EE}", NULL, NULL, NULL, NULL },  /* WINTRUST_ACTION_GENERIC_VERIFY_V2 */
+        { "{64B9D180-8DA2-11CF-8736-00AA00A485EB}", NULL, NULL, NULL, NULL },  /* WIN_SPUB_ACTION_PUBLISHED_SOFTWARE */
+        { "{C6B2E8D0-E005-11CF-A134-00C04FD7BF43}", NULL, NULL, NULL, NULL },  /* the same without bad UI */
+        { "{189A3842-3041-11D1-85E1-00C04FC295EE}", "SoftpubDefCertInit", NULL, NULL, NULL },
+        { "{573E31F8-AABA-11D0-8CCB-00C04FC295EE}", NULL, "HTTPSCertificateTrust", "HTTPSFinalProv", NULL },
+        { "{5555C2CD-17FB-11D1-85C4-00C04FC295EE}", "OfficeInitializePolicy", NULL, NULL, "OfficeCleanupPolicy" },
+        { "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}", "DriverInitializePolicy", NULL, "DriverFinalPolicy", "DriverCleanupPolicy" },
+        { "{FC451C16-AC75-11D1-B4B8-00C04FB66EA0}", NULL, "GenericChainCertificateTrust", "GenericChainFinalProv", NULL },
+    };
+    static const struct { const char *oid, *num, *name; } decoders[] =
+    {
+        { "1.3.6.1.4.1.311.2.1.15", "#2004", "SpcPeImageData" },
+        { "1.3.6.1.4.1.311.2.1.25", "#2008", "SpcLink" },
+        { "1.3.6.1.4.1.311.2.1.20", "#2009", "SpcLink" },
+        { "1.3.6.1.4.1.311.2.1.28", "#2005", "SpcLink" },
+        { "1.3.6.1.4.1.311.2.1.30", "#2130", "SpcSigInfo" },
+        { "1.3.6.1.4.1.311.2.1.4", "#2003", "SpcIndirectDataContent" },
+        { "1.3.6.1.4.1.311.2.1.10", "#2000", "SpcSpAgencyInfo" },
+        { "1.3.6.1.4.1.311.2.1.26", "#2001", "SpcMinimalCriteriaInfo" },
+        { "1.3.6.1.4.1.311.2.1.27", "#2002", "SpcFinancialCriteriaInfo" },
+        { "1.3.6.1.4.1.311.2.1.11", "#2006", "SpcStatementType" },
+        { "1.3.6.1.4.1.311.12.2.1", "#2221", "CatNameValue" },
+        { "1.3.6.1.4.1.311.12.2.2", "#2222", "CatMemberInfo" },
+        { "1.3.6.1.4.1.311.2.1.12", "#2007", "SpcSpOpusInfo" },
+    };
+    /* file types: catalog, cabinet, PE, Java class (3) */
+    static const char *const subjects[] =
+    {
+        "{DE351A42-8E59-11D0-8C47-00C04FC295EE}", "{C689AABA-8E78-11D0-8C47-00C04FC295EE}",
+        "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}", "{C689AAB9-8E78-11D0-8C47-00C04FC295EE}",
+        "{DE351A43-8E59-11D0-8C47-00C04FC295EE}", "{9BA61D3F-E73A-11D0-8CD2-00C04FC295EE}",
+    };
+    static const char *const sip[] = { "PutSignedDataMsg", "GetSignedDataMsg", "RemoveSignedDataMsg", "CreateIndirectData",
+                                       "VerifyIndirectData" };
+    static const char *const views[] = { "Software\\\\Microsoft\\\\Cryptography", "Software\\\\Wow6432Node\\\\Microsoft\\\\Cryptography" };
+    unsigned int i, j, v;
+
+    if (text && strstr( text, "\\\\Providers\\\\Trust\\\\FinalPolicy\\\\{00AAC56B-CD44-11D0-8CC2-00C04FC295EE}]" )) return 0;
+    for (v = 0; v < sizeof(views) / sizeof(views[0]); v++)
+    {
+        for (i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
+        {
+            const char *funcs[sizeof(steps) / sizeof(steps[0])] = { "SoftpubInitialize", "SoftpubLoadMessage", "SoftpubLoadSignature",
+                "WintrustCertificateTrust", "SoftpubCheckCert", "SoftpubAuthenticode", "SoftpubCleanup" };
+
+            if (actions[i].init) funcs[0] = actions[i].init;
+            if (actions[i].cert) funcs[3] = actions[i].cert;
+            if (actions[i].policy) funcs[5] = actions[i].policy;
+            if (actions[i].cleanup) funcs[6] = actions[i].cleanup;
+            for (j = 0; j < sizeof(steps) / sizeof(steps[0]); j++)
+                fprintf( f, "\n[%s\\\\Providers\\\\Trust\\\\%s\\\\%s] 1797183057\n\"$DLL\"=\"WINTRUST.DLL\"\n\"$Function\"=\"%s\"\n",
+                         views[v], steps[j], actions[i].guid, funcs[j] );
+        }
+        for (i = 0; i < sizeof(decoders) / sizeof(decoders[0]); i++)
+            for (j = 0; j < 2; j++)
+                fprintf( f, "\n[%s\\\\OID\\\\EncodingType 1\\\\CryptDllDecodeObject\\\\%s] 1797183057\n"
+                         "\"Dll\"=\"WINTRUST.DLL\"\n\"FuncName\"=\"WVTAsn1%sDecode\"\n",
+                         views[v], j ? decoders[i].num : decoders[i].oid, decoders[i].name );
+        for (i = 0; i < sizeof(subjects) / sizeof(subjects[0]); i++)
+            for (j = 0; j < sizeof(sip) / sizeof(sip[0]); j++)
+                fprintf( f, "\n[%s\\\\OID\\\\EncodingType 0\\\\CryptSIPDll%s\\\\%s] 1797183057\n"
+                         "\"Dll\"=\"WINTRUST.DLL\"\n\"FuncName\"=\"CryptSIP%s\"\n", views[v], sip[j], subjects[i], sip[j] );
+    }
+    fprintf( stderr, "nro: registry seed: signature checks (wintrust)\n" );
+    return sizeof(actions) / sizeof(actions[0]);
+}
+
 /* Say the VC++ runtime is installed, or Unreal's launcher tries to install it. Keep the version equal to the
  * DLLs' version.rc. */
 static unsigned int seed_vcruntime( FILE *f, const char *text )
@@ -1368,13 +1445,14 @@ static int copy_file( const char *src, const char *dst )
     return ok;
 }
 
-/* Unreal's launcher wants these by full path */
-static void seed_vcruntime_files( const char *prefix, const char *lib )
+/* Opened by full path, which doesn't find lib/wine: the VC++ runtime by Unreal's launcher, wintrust by games that check
+ * their files' signatures. */
+static void seed_system_files( const char *prefix, const char *lib )
 {
     static const char *const names[] =
     {
         "concrt140", "msvcp140", "msvcp140_1", "msvcp140_2", "msvcp140_atomic_wait", "msvcp140_codecvt_ids",
-        "vccorlib140", "vcomp140", "vcruntime140", "vcruntime140_1",
+        "vccorlib140", "vcomp140", "vcruntime140", "vcruntime140_1", "wintrust",
     };
     static const char *const dirs[2][2] = { { "aarch64-windows", "system32" }, { "i386-windows", "syswow64" } };
     char src[512], dst[512];
@@ -1398,7 +1476,7 @@ static void seed_vcruntime_files( const char *prefix, const char *lib )
             else fprintf( stderr, "nro: can't copy %s to %s: %s\n", src, dst, strerror( errno ) );
         }
     }
-    if (copied) fprintf( stderr, "nro: %u Visual C++ runtime DLLs copied to the prefix\n", copied );
+    if (copied) fprintf( stderr, "nro: %u system DLLs copied to the prefix\n", copied );
 }
 
 /* Media Foundation transforms, normally registered by each DLL. */
@@ -1876,6 +1954,7 @@ static void seed_registry( const char *prefix )
     dmo_added = seed_dmos( f, text );
     mci_added = seed_mci( f, text );
     crypto_added = seed_crypto( f, text );
+    seed_wintrust( f, text );
     seed_vcruntime( f, text );
     seed_wow64_classes_link( f, text );
     seed_documents( f, text, views );
@@ -2000,6 +2079,7 @@ int main( int argc, char *argv[] )
     setenv( "USERNAME", "steamuser", 0 );
     setenv( "APPDATA", "C:\\users\\steamuser\\AppData\\Roaming", 0 );
     setenv( "LOCALAPPDATA", "C:\\users\\steamuser\\AppData\\Local", 0 );
+    setenv( "windir", "C:\\windows", 0 );
     /* system32 is empty, so take the DLLs from lib/wine */
     setenv( "WINEBOOTSTRAPMODE", "1", 1 );
     setenv( "WINEDEBUG", "err+all,warn+module,+loaddll,+process", 0 );
@@ -2050,7 +2130,7 @@ int main( int argc, char *argv[] )
     }
     create_profile_folders( getenv( "WINEPREFIX" ) );
     seed_registry( getenv( "WINEPREFIX" ) );
-    seed_vcruntime_files( getenv( "WINEPREFIX" ), "/steamgrator/wine/lib/wine" );
+    seed_system_files( getenv( "WINEPREFIX" ), "/steamgrator/wine/lib/wine" );
     seed_steam( getenv( "WINEPREFIX" ) );
     /* the server starts on ntdll's first connection */
     fprintf( stderr, "nro: registered libarm64ecfex.so, libwow64fex.so and the C:/Z: devices\n" );
