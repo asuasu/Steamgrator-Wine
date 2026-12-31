@@ -32,6 +32,7 @@ extern void *horizon_video_take_window(void);
 extern void horizon_video_release_window(void);
 extern void horizon_video_set_gdi_on_top( int on );
 extern int horizon_chain_due(void);
+extern void horizon_chain_window_shown(void);
 extern void hidpad_pump(void);
 
 static HWND vulkan_hwnd;  /* the window whose Vulkan surface has the screen */
@@ -312,6 +313,8 @@ static void HORIZON_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
     {
         ERR( "hwnd %p shown (flags %#x): the window to keep focused\n", hwnd, swp_flags );
         activate_hwnd = hwnd;
+        if (new_rects->visible.right > new_rects->visible.left && new_rects->visible.bottom > new_rects->visible.top)
+            horizon_chain_window_shown();
     }
     clear_old_rect( hwnd, &new_rects->visible );
     set_window_rect( hwnd, &new_rects->visible );

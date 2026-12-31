@@ -20,3 +20,142 @@
    return false;
  }
  
+--- a/source/switch2/malloc/heap_pages.c
++++ b/source/switch2/malloc/heap_pages.c
+@@ -20,6 +20,7 @@
+     u64* used;               ///< Bit set: the page is in use.
+     size_t free_page_count;
+     size_t first_free_hint;  ///< No page below this index is free.
++    size_t taken_count;      ///< Pages at the end that heapTakeTop gave away.
+     Mutex lock;
+ } HeapPages;
+ 
+@@ -169,6 +170,23 @@
+     mutexUnlock(&g_heapPages.lock);
+ }
+ 
++// Steamgrator: moves the free end of the heap to the games' pool, for good.
++// The total stays the same.
++bool heapTakeTop(size_t size) {
++    const size_t count = size / HEAP_PAGE_SIZE;
++    bool taken = false;
++    mutexLock(&g_heapPages.lock);
++    const size_t end = g_heapPages.page_count - g_heapPages.taken_count;
++    if (count > 0 && count < end && _heapPagesFindUsed(end - count, end) == end) {
++        _heapPagesMark(end - count, count, true);
++        g_heapPages.free_page_count -= count;
++        g_heapPages.taken_count += count;
++        taken = true;
++    }
++    mutexUnlock(&g_heapPages.lock);
++    return taken;
++}
++
+ u64 _heapPagesGetTotalSize(void) {
+     return (u64)g_heapPages.page_count * HEAP_PAGE_SIZE;
+ }
+--- a/source/switch2/malloc/malloc.c
++++ b/source/switch2/malloc/malloc.c
+@@ -27,6 +27,7 @@
+ #include <stdint.h>
+ #include "switch2/memory/heap.h"
+ #include "heap_pages.h"
++#include "heap_pages.c" // Steamgrator: with heapTakeTop, so not the copy in libounce.a
+ 
+ // The thread id of mimalloc is the thread's kernel TLS page (TPIDRRO_EL0):
+ // it is unique to each live thread and 0x200-aligned. The default on AArch64
+@@ -79,6 +80,10 @@
+ #define MALLOC_POOL_MIN       (8 * 1024 * 1024)
+ #define MALLOC_POOL_MAX       (128 * 1024 * 1024)
+ 
++// Steamgrator: kept out of the main arena so heapTakeTop can give it to the games.
++// mimalloc makes a second arena of it if the main one fills up first.
++#define MALLOC_SPARE          (192 * 1024 * 1024)
++
+ //-----------------------------------------------------------------------------
+ // Heap
+ //-----------------------------------------------------------------------------
+@@ -96,9 +101,15 @@
+     mi_option_set(mi_option_arena_max_object_size, MI_ARENA_MAX_SIZE / MI_KiB);
+     mi_option_set(mi_option_purge_delay, -1);
+ 
++    const u64 all_free = _heapPagesGetFreeSize();
++    const u64 spare = all_free >= 4 * (u64)MALLOC_SPARE ? MALLOC_SPARE : 0;
++    // In KiB, and mimalloc takes a quarter without virtual memory.
++    if (spare)
++        mi_option_set(mi_option_arena_reserve, 4 * (MALLOC_SPARE / MI_KiB));
++
+     // The main arena: the free pages except the pool, at most the largest
+     // arena mimalloc accepts.
+-    const u64 free_size = _heapPagesGetFreeSize();
++    const u64 free_size = all_free - spare;
+     u64 pool_size = free_size / MALLOC_POOL_DIVISOR;
+     if (pool_size < MALLOC_POOL_MIN)
+         pool_size = MALLOC_POOL_MIN;
+@@ -156,20 +167,31 @@
+ // to link, not take over part of the allocation calls.
+ //-----------------------------------------------------------------------------
+ 
++// Steamgrator: who holds the heap (horizon_heapwho.c). NULL unless asked for.
++void (*heapWhoAdd)(void* p, size_t size);
++void (*heapWhoDrop)(void* p);
++static inline void* _who(void* p, size_t size) {
++    if (__builtin_expect(heapWhoAdd != NULL, 0)) heapWhoAdd(p, size);
++    return p;
++}
++static inline void _whoDrop(void* p) {
++    if (__builtin_expect(heapWhoDrop != NULL, 0)) heapWhoDrop(p);
++}
++
+ #define MALLOC_ENTRY __attribute__((weak))
+ 
+-MALLOC_ENTRY void* malloc(size_t size) { return mi_malloc(size); }
+-MALLOC_ENTRY void free(void* p) { mi_free(p); }
+-MALLOC_ENTRY void cfree(void* p) { mi_free(p); }
+-MALLOC_ENTRY void* calloc(size_t count, size_t size) { return mi_calloc(count, size); }
+-MALLOC_ENTRY void* realloc(void* p, size_t size) { return mi_realloc(p, size); }
+-MALLOC_ENTRY void* reallocf(void* p, size_t size) { return mi_reallocf(p, size); }
+-MALLOC_ENTRY void* reallocarray(void* p, size_t count, size_t size) { return mi_reallocarray(p, count, size); }
+-MALLOC_ENTRY void* memalign(size_t alignment, size_t size) { return mi_memalign(alignment, size); }
+-MALLOC_ENTRY void* aligned_alloc(size_t alignment, size_t size) { return mi_aligned_alloc(alignment, size); }
+-MALLOC_ENTRY void* valloc(size_t size) { return mi_valloc(size); }
+-MALLOC_ENTRY void* pvalloc(size_t size) { return mi_pvalloc(size); }
+-MALLOC_ENTRY int posix_memalign(void** p, size_t alignment, size_t size) { return mi_posix_memalign(p, alignment, size); }
++MALLOC_ENTRY void* malloc(size_t size) { return _who(mi_malloc(size), size); }
++MALLOC_ENTRY void free(void* p) { _whoDrop(p); mi_free(p); }
++MALLOC_ENTRY void cfree(void* p) { _whoDrop(p); mi_free(p); }
++MALLOC_ENTRY void* calloc(size_t count, size_t size) { return _who(mi_calloc(count, size), count * size); }
++MALLOC_ENTRY void* realloc(void* p, size_t size) { _whoDrop(p); return _who(mi_realloc(p, size), size); }
++MALLOC_ENTRY void* reallocf(void* p, size_t size) { _whoDrop(p); return _who(mi_reallocf(p, size), size); }
++MALLOC_ENTRY void* reallocarray(void* p, size_t count, size_t size) { _whoDrop(p); return _who(mi_reallocarray(p, count, size), count * size); }
++MALLOC_ENTRY void* memalign(size_t alignment, size_t size) { return _who(mi_memalign(alignment, size), size); }
++MALLOC_ENTRY void* aligned_alloc(size_t alignment, size_t size) { return _who(mi_aligned_alloc(alignment, size), size); }
++MALLOC_ENTRY void* valloc(size_t size) { return _who(mi_valloc(size), size); }
++MALLOC_ENTRY void* pvalloc(size_t size) { return _who(mi_pvalloc(size), size); }
++MALLOC_ENTRY int posix_memalign(void** p, size_t alignment, size_t size) { const int rc = mi_posix_memalign(p, alignment, size); if (!rc) _who(*p, size); return rc; }
+ MALLOC_ENTRY size_t malloc_usable_size(void* p) { return mi_usable_size(p); }
+ 
+ // The heap cannot shrink, and newlib's tuning options do not apply.
+@@ -187,14 +209,14 @@
+ // newlib's reentrant entry points, which newlib itself calls
+ //-----------------------------------------------------------------------------
+ 
+-void* _malloc_r(struct _reent* r, size_t size) { (void)r; return mi_malloc(size); }
+-void _free_r(struct _reent* r, void* p) { (void)r; mi_free(p); }
+-void* _calloc_r(struct _reent* r, size_t count, size_t size) { (void)r; return mi_calloc(count, size); }
+-void* _realloc_r(struct _reent* r, void* p, size_t size) { (void)r; return mi_realloc(p, size); }
+-void* _reallocf_r(struct _reent* r, void* p, size_t size) { (void)r; return mi_reallocf(p, size); }
+-void* _memalign_r(struct _reent* r, size_t alignment, size_t size) { (void)r; return mi_memalign(alignment, size); }
+-void* _valloc_r(struct _reent* r, size_t size) { (void)r; return mi_valloc(size); }
+-void* _pvalloc_r(struct _reent* r, size_t size) { (void)r; return mi_pvalloc(size); }
++void* _malloc_r(struct _reent* r, size_t size) { (void)r; return _who(mi_malloc(size), size); }
++void _free_r(struct _reent* r, void* p) { (void)r; _whoDrop(p); mi_free(p); }
++void* _calloc_r(struct _reent* r, size_t count, size_t size) { (void)r; return _who(mi_calloc(count, size), count * size); }
++void* _realloc_r(struct _reent* r, void* p, size_t size) { (void)r; _whoDrop(p); return _who(mi_realloc(p, size), size); }
++void* _reallocf_r(struct _reent* r, void* p, size_t size) { (void)r; _whoDrop(p); return _who(mi_reallocf(p, size), size); }
++void* _memalign_r(struct _reent* r, size_t alignment, size_t size) { (void)r; return _who(mi_memalign(alignment, size), size); }
++void* _valloc_r(struct _reent* r, size_t size) { (void)r; return _who(mi_valloc(size), size); }
++void* _pvalloc_r(struct _reent* r, size_t size) { (void)r; return _who(mi_pvalloc(size), size); }
+ size_t _malloc_usable_size_r(struct _reent* r, void* p) { (void)r; return mi_usable_size(p); }
+ int _malloc_trim_r(struct _reent* r, size_t pad) { (void)r; return malloc_trim(pad); }
+ int _mallopt_r(struct _reent* r, int parameter, int value) { (void)r; return mallopt(parameter, value); }

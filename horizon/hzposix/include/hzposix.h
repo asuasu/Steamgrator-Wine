@@ -63,6 +63,8 @@ size_t hz_lazy_dev_used(void);
 void hz_lazy_dev_query(void); /* logs GPU/JIT blocks that are not plain RW */
 void hz_lend_scan(void);                     /* one scanner pass now, for tests */
 size_t hz_lent_bytes(void);
+/* Gives lent memory back while there is room, returns the bytes. The scanner thread calls it. */
+size_t hz_lend_repay(void);
 /* Call before a system call touches a game buffer. 0, or -1 when there is no memory left. */
 int hz_lend_reclaim(const void *addr, size_t len);
 /* Most memory lent at once, 0 = no limit. */

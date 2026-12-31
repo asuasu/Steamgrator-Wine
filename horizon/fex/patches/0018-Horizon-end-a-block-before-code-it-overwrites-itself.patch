@@ -1,7 +1,7 @@
-From 764fc990258274c29b3e3f48a32e644498f2caf1 Mon Sep 17 00:00:00 2001
+From 27991cbec5f77ec9a92b0bf6b56c630f9e616874 Mon Sep 17 00:00:00 2001
 From: asuasu <asuasu@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 00:38:42 +0000
-Subject: [PATCH] Horizon: end a block before code it overwrites itself
+Subject: [PATCH 18/19] Horizon: end a block before code it overwrites itself
 
 With SMCChecks=wxfull a block is checked on entry only, so one that rewrites its own later instructions ran the old ones.
 Some programs build an instruction just before running it, and add or store to it by RIP-relative address.

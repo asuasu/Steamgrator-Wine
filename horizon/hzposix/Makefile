@@ -2,7 +2,7 @@
 # make lib  : libhzposix.a for Horizon, inside the devkit image
 
 SRC   := src/mman.c src/fd.c src/signal.c src/dl.c src/thread.c src/ntsync.c
-TESTS := mman mman_fallback mman_move mman_seal mman_lazy mman_big media gpumem detach condwait fd signal dl thread ntsync process
+TESTS := mman mman_fallback mman_move mman_seal mman_lazy mman_tight mman_big media gpumem detach condwait fd signal dl thread ntsync process
 
 HOSTCC     ?= clang
 HOSTCFLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -D_CRT_SECURE_NO_WARNINGS

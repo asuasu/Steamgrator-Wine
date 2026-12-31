@@ -1,0 +1,43 @@
+From 935448887f477c84cb79d96761e6cb535999fb93 Mon Sep 17 00:00:00 2001
+From: asuasu <asuasu@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:41:37 +0000
+Subject: [PATCH 19/19] Horizon: leave room in the JIT's temporary buffer
+
+Running out of it was found by a fault on its guard page. Horizon never delivers the fault and ends the program. The checks for
+unaligned accesses make the code larger, so this got more likely. Check the room left before each op and retry with a larger
+buffer, and start with a larger one when those checks are on.
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 73fc4d9..81255e7 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1270,7 +1270,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   this->DebugData = DebugData;
+   this->IR = IR;
+   RequiresFarARM64Jumps = false;
+-  SSANodeMultiplier = 24;
++  // Checked accesses carry a second version for unaligned addresses.
++  SSANodeMultiplier = CTX->Config.UnalignedTSOChecks ? 40 : 24;
+ 
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
+@@ -1410,6 +1411,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     }
+ 
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      // The guard page works by fault, which some hosts can't deliver, so retry with a larger buffer before reaching it.
++      // Leaves room for one op and for what comes after the ops: constants, traps, unaligned accesses, jump thunks and RIP entries.
++      const size_t Reserve = FEXCore::Utils::FEX_PAGE_SIZE + PendingLiterals.size() * 8 + PendingHostTraps.size() * 32 +
++                             PendingUnaligneds.size() * 32 + PendingJumpThunks.size() * 64 + DebugData->GuestOpcodes.size() * 8;
++      if (GetCursorOffset() + Reserve > UsableBufferRange) [[unlikely]] {
++        FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace));
++      }
+       CurrentNullCheckOp = IROp;
+       CurrentNullCheckNode = IR->GetID(CodeNode).Value;
+       switch (IROp->Op) {
+-- 
+2.39.5
+

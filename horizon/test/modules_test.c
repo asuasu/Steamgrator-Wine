@@ -156,6 +156,10 @@ int main(void)
     stats = 0;
     ok( is( C "/windows/system32/a.dll", "prefix a" ) && !stats );
     ok( !horizon_module_file( 0, "system.reg", buf, sizeof(buf) ) );
+    ok( !horizon_module_listed( "nvapi" ) );
+    setenv( "SG_MODULES", "mono,nvapi", 1 );
+    ok( horizon_module_listed( "nvapi" ) && horizon_module_listed( "mono" ) && !horizon_module_listed( "nva" ) && !horizon_module_listed( "nvapi2" ) );
+    unsetenv( "SG_MODULES" );
     start( "half,../one,ONE,none,one/../two,,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" );
     ok( under[0] == &sdcard );
     puts( "ok: no modules, invalid ids and half installed ones change nothing" );

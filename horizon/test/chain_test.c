@@ -35,6 +35,8 @@ int main(void)
     horizon_chain_main_failed();
     assert( chain_refusal( G "Launcher.exe", G "LAUNCHER.exe" ) );
     assert( !chain_refusal( G "Launcher.exe", G "AkibaHD.exe" ) );
+    chain_asked(); assert( chain_window_drops() );    /* spawned before its window: the game itself */
+    chain_asked(); assert( !chain_window_drops() );   /* a launcher already on screen */
     puts( "chain ok" );
     return 0;
 }

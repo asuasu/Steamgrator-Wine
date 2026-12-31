@@ -36,6 +36,16 @@ const char *horizon_module_file( unsigned i, const char *name, char *buf, size_t
     return buf;
 }
 
+/* Whether the app turned it on, also before the modules are loaded. */
+int horizon_module_listed( const char *id )
+{
+    const char *p = getenv( "SG_MODULES" );
+    size_t n = strlen( id );
+    for (; p && *p; p += strcspn( p, "," ), p += *p == ',')
+        if (strcspn( p, "," ) == n && !memcmp( p, id, n )) return 1;
+    return 0;
+}
+
 static void load_ids(void)
 {
     const char *p = getenv( "SG_MODULES" );

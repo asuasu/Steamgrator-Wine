@@ -471,11 +471,18 @@ extern void hz_cond_wait_end( int slot );
 
 extern Result __real_condvarWaitTimeout( CondVar *c, Mutex *m, u64 timeout );
 
+extern int hz_waitlog_on(void);                               /* horizon_waitlog.c */
+extern void hz_waitlog_add( int kind, uint64_t start, uint64_t object, uint64_t extra, uint64_t timeout );
+extern void hz_waitlog_start(void);
+extern void hz_waitlog_stop(void);
+
 Result __wrap_condvarWaitTimeout( CondVar *c, Mutex *m, u64 timeout )
 {
+    u64 start = hz_waitlog_on() ? armGetSystemTick() : 0;
     int s = hz_cond_wait_begin( threadGetCurHandle(), (uintptr_t)c, (uintptr_t)m );
     Result rc = __real_condvarWaitTimeout( c, m, timeout );
     hz_cond_wait_end( s );
+    if (start && hz_waitlog_on()) hz_waitlog_add( 1, start, (uintptr_t)c, R_FAILED( rc ), timeout );
     return rc;
 }
 
@@ -598,26 +605,38 @@ void horizon_exit_watchdog(void)
     fprintf( stderr, "nro: exit watchdog armed: %#x\n", rc );
 }
 
-/* Logs the heap's lowest point, and every 30 s what is free, to spot leaks. */
+/* The lowest point is for the out of memory report. HZ_PROFILE also logs what is free, to spot leaks. */
 extern void hz_media_stats( long *heap, long *lazy, int *lazy_blocks );
+extern void horizon_heap_who_start( unsigned long used_kb );  /* horizon_heapwho.c */
+extern void horizon_heap_who_report( unsigned long used_kb, int count );
 static Thread heap_sampler_thread;
 unsigned long horizon_heap_low_water = ~0ul;
 
 static void heap_sampler( void *arg )
 {
+    const int profile = getenv( "HZ_PROFILE" ) != NULL;
     unsigned long reported = ~0ul;
     unsigned int ticks = 0;
+    int who_full = 0;
     (void)arg;
     for (;;)
     {
         unsigned long free_now = (unsigned long)heapGetFreeSize();
+        unsigned long used_kb = (unsigned long)(heapGetTotalSize() - free_now) >> 10;
         if (free_now < horizon_heap_low_water) horizon_heap_low_water = free_now;
         if (free_now + (128ul << 20) <= reported)
         {
             reported = free_now;
             fprintf( stderr, "nro: heap low-water %lu MiB\n", free_now >> 20 );
+            horizon_heap_who_report( used_kb, 25 );
         }
-        if (++ticks % 150 == 0)
+        if (free_now < (48ul << 20) && !who_full)
+        {
+            who_full = 1;
+            horizon_heap_who_report( used_kb, 60 );
+        }
+        if (++ticks % 600 == 0) horizon_heap_who_report( used_kb, 40 );
+        if (profile && ticks % 150 == 0)
         {
             long heap, lazy;
             int blocks, waiting, released;
@@ -636,7 +655,9 @@ static void heap_sampler( void *arg )
 
 static void start_heap_sampler(void)
 {
-    Result rc = threadCreate( &heap_sampler_thread, heap_sampler, NULL, NULL, 0x8000, 0x2c, -2 );
+    Result rc;
+    if (getenv( "HZ_PROFILE" )) horizon_heap_who_start( (unsigned long)(heapGetTotalSize() - heapGetFreeSize()) >> 10 );
+    rc = threadCreate( &heap_sampler_thread, heap_sampler, NULL, NULL, 0x8000, 0x2c, -2 );
     if (R_SUCCEEDED( rc )) rc = threadStart( &heap_sampler_thread );
     if (R_FAILED( rc )) fprintf( stderr, "nro: heap sampler failed: %#x\n", rc );
 }
@@ -1031,6 +1052,18 @@ void hz_profile_report(void)
         }
         prof_thr[best].run = 0;  /* not picked again, the table is cleared below */
     }
+    /* where each thread spends its waits, long ones only */
+    for (int k = 0; k < 90; k++)
+    {
+        unsigned j, top = PROF_SPOTS;
+        for (j = 0; j < PROF_SPOTS; j++)
+            if (prof_twait[j].n >= 200 && (top == PROF_SPOTS || prof_twait[j].n > prof_twait[top].n)) top = j;
+        if (top == PROF_SPOTS) break;
+        fprintf( stderr, "nro: profile: thread %llu waits %u in svc 0x%02x from %p, outside the NRO %p %p\n",
+                 (unsigned long long)prof_thr[prof_twait[top].c3].tid, prof_twait[top].n, (unsigned)(prof_twait[top].pc >> 56),
+                 (void *)(prof_twait[top].pc & (((uintptr_t)1 << 56) - 1)), (void *)prof_twait[top].lr, (void *)prof_twait[top].c2 );
+        prof_twait[top].n = 0;
+    }
     memset( prof_tspot, 0, sizeof(prof_tspot) );
     memset( prof_twait, 0, sizeof(prof_twait) );
     prof_top( prof_spot, PROF_SPOTS, 30, "run" );
@@ -1060,9 +1093,11 @@ static void profiler( void *arg )
         int i;
         for (i = 0; i < 2000; i++)
         {
+            if (i == 1600) hz_waitlog_start();  /* the last 4 seconds */
             hz_thread_sample_all( prof_sample, NULL );
             svcSleepThread( 10000000LL );
         }
+        hz_waitlog_stop();
         hz_profile_report();
     }
 }
@@ -1644,7 +1679,7 @@ static unsigned int seed_mf_transforms( FILE *f, const char *text )
     return added;
 }
 
-/* mf.rgs. Without it a video can't be opened by its path, Kingdom Hearts crashes. */
+/* mf.rgs. Without it a video can't be opened by its path and the game may crash. */
 static unsigned int seed_mf_schemes( FILE *f, const char *text )
 {
     static const char *const roots[] = { "Software", "Software\\\\Wow6432Node" };
@@ -1757,7 +1792,7 @@ static void seed_wow64_classes_link( FILE *f, const char *text )
     fprintf( stderr, "nro: registry seed: Software\\Wow6432Node\\Classes linked to Software\\Classes\\Wow6432Node\n" );
 }
 
-/* Folders wineboot would make. NieR hangs without Documents. */
+/* Folders wineboot would make. Some games hang without Documents. */
 static void create_profile_folders( const char *prefix )
 {
     static const char *const dirs[] =
@@ -1943,7 +1978,7 @@ static void seed_registry( const char *prefix )
         { "{62EE5DDB-4F52-48E2-8928-787B0253A0BC}", "Wine WMV decoder", "winegstreamer.dll" },
         { "{92F35E78-15A5-486B-888E-575F99651CE2}", "Wine resampler", "winegstreamer.dll" },
         { "{F47E2DA5-E370-47B7-903A-078DDD45A5CC}", "Wine color converter", "winegstreamer.dll" },
-        /* NieR's name entry needs it */
+        /* some games' text entry needs it */
         { "{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}", "TF_ThreadMgr", "msctf.dll" },
         { "{33C53A50-F456-4884-B049-85FD643ECFED}", "TF_InputProcessorProfiles", "msctf.dll" },
         { "{A4B544A1-438D-4B41-9325-869523E2D6C7}", "TF_CategoryMgr", "msctf.dll" },
@@ -1953,7 +1988,7 @@ static void seed_registry( const char *prefix )
         { "{CACAF262-9370-4615-A13B-9F5539DA4C0A}", "WIC Imaging Factory", "windowscodecs.dll" },
         { "{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}", "WIC Imaging Factory 2", "windowscodecs.dll" },
         { "{56FDF344-FD6D-11D0-958A-006097C9A090}", "Task Bar Communication", "explorerframe.dll" },
-        /* games ask WMI if the pad is an Xbox one, else Kingdom Hearts mixes up the buttons */
+        /* games ask WMI if the pad is an Xbox one, else some mix up the buttons */
         { "{4590F811-1D3A-11D0-891F-00AA004B2E24}", "WBEM Locator", "wbemprox.dll" },
     };
     static const char *const views[] = { "Software\\\\Classes\\\\CLSID", "Software\\\\Classes\\\\Wow6432Node\\\\CLSID" };
@@ -2069,6 +2104,8 @@ static void start_sockets( int remote )
     else atexit( socketExit );
 }
 
+extern int horizon_module_listed( const char *id );  /* horizon_modules.c */
+
 int main( int argc, char *argv[] )
 {
     static char arg0[] = "wine";
@@ -2152,6 +2189,12 @@ int main( int argc, char *argv[] )
         char all[2048];
         snprintf( all, sizeof(all), "%s;%s", getenv( "WINEDLLOVERRIDES" ), getenv( "SG_MODULE_OVERRIDES" ) );
         setenv( "WINEDLLOVERRIDES", all, 1 );
+    }
+    /* the nvapi module only starts when DXVK shows the GPU as NVIDIA's */
+    if (horizon_module_listed( "nvapi" ))
+    {
+        setenv( "DXVK_ENABLE_NVAPI", "1", 0 );
+        if (getenv( "HZ_PROFILE" )) setenv( "DXVK_NVAPI_LOG_LEVEL", "info", 0 );
     }
     setenv( "WINE_CPU_TOPOLOGY", "4", 0 );
     /* or every shader is converted again on each run */

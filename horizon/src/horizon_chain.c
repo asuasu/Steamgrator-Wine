@@ -8,6 +8,8 @@
 
 #define CHAIN_MAX 10            /* so two programs that keep opening each other stop somewhere */
 #define CHAIN_GRACE_MS 4000
+/* for a launcher that never shows a window. TODO: a game that draws later than this is ended */
+#define CHAIN_SILENT_MS 30000
 #define CHAIN_WAIT_MS 1000      /* it only waits for the other program */
 
 /* 0 keeps the caller's timeout, which is in 100 ns */
@@ -69,6 +71,20 @@ static const char *command_args( const char *cmd )
     for (; *cmd && (quoted || (*cmd != ' ' && *cmd != '\t')); cmd++) if (*cmd == '"') quoted = !quoted;
     while (*cmd == ' ' || *cmd == '\t') cmd++;
     return cmd;
+}
+
+/* Started before the caller has a window, the other program may be only a helper of the game. */
+static int has_window, tentative;
+
+static void chain_asked(void) { tentative = !has_window; }
+
+/* 1 when the waiting program must be forgotten */
+static int chain_window_drops(void)
+{
+    int drop = tentative;
+    has_window = 1;
+    tentative = 0;
+    return drop;
 }
 
 #ifndef HORIZON_CHAIN_TEST
@@ -144,9 +160,17 @@ int horizon_chain_process( const char *path, const char *command_line )
         fprintf( stderr, "nro: chain: %s refused: %s\n", path, why );
         return 0;
     }
+    chain_asked();
     next_tick = armGetSystemTick();
     fprintf( stderr, "nro: chain: %s runs when this program ends\n", next_args );
     return 1;
+}
+
+void horizon_chain_window_shown(void)
+{
+    if (!chain_window_drops() || !next_tick) return;
+    next_tick = 0;
+    fprintf( stderr, "nro: chain: this program opened its window: %s will not run\n", next_args );
 }
 
 /* hot path: keep it to one load */
@@ -158,7 +182,7 @@ unsigned int horizon_chain_wait_ms( const long long *timeout ) { return chain_wa
 int horizon_chain_due(void)
 {
     static int told;
-    if (!next_tick || armTicksToNs( armGetSystemTick() - next_tick ) < CHAIN_GRACE_MS * 1000000ull) return 0;
+    if (!next_tick || armTicksToNs( armGetSystemTick() - next_tick ) < (tentative ? CHAIN_SILENT_MS : CHAIN_GRACE_MS) * 1000000ull) return 0;
     if (__atomic_exchange_n( &told, 1, __ATOMIC_ACQ_REL )) return 0;
     fprintf( stderr, "nro: chain: the program is still here: ending it\n" );
     return 1;

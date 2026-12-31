@@ -1,0 +1,883 @@
+From 0270ddbdaf1006ea7708bbd8d10eff9cc79ed962 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Marcus=20Andr=C3=A9?= <ddtank.marcus@gmail.com>
+Date: Wed, 30 Dec 2026 04:01:39 -0300
+Subject: [PATCH 16/17] Horizon: check guest atomics for alignment, emulate the
+ unaligned ones
+
+An alignment fault ends the process on Horizon, so the SIGBUS emulation never
+runs. UnalignedAtomicChecks tests the address before the atomic (2 instructions,
+none when it is 8-bit or its alignment is known at compile time) and calls the
+same emulation out of line. Operations that cross 16 bytes take two CAS there: a
+lock keeps two of them from losing an update. Unaligned cmpxchg16b raises an
+access violation, as on Windows.
+
+UnalignedTSOChecks does the same for the TSO loads and stores.
+
+CodeSizeValidation HZ_ATOMICTEST runs x86 cases through the JIT, see
+tools/fex-local/atomics.
+---
+ .../Source/Interface/Config/Config.json.in    | 18 ++++
+ FEXCore/Source/Interface/Context/Context.h    |  2 +
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 54 +++++++++++
+ .../Interface/Core/Dispatcher/Dispatcher.h    |  1 +
+ .../Source/Interface/Core/JIT/AtomicOps.cpp   | 38 +++++---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 80 +++++++++++++++-
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 37 ++++++++
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   | 84 +++++++++++++++++
+ FEXCore/Source/Interface/IR/PassManager.cpp   |  2 +-
+ FEXCore/Source/Utils/ArchHelpers/Arm64.cpp    | 33 +++++++
+ .../Source/Utils/ArchHelpers/Arm64_stubs.cpp  |  4 +
+ FEXCore/include/FEXCore/Core/CoreState.h      |  3 +
+ .../include/FEXCore/Utils/ArchHelpers/Arm64.h |  4 +
+ Source/Tools/CodeSizeValidation/Main.cpp      | 93 +++++++++++++++++--
+ 14 files changed, 434 insertions(+), 19 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index ea48c4577..96947164b 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -767,6 +767,24 @@
+           "Mono/.NET rely on null dereferences raising an exception. Requires a frontend HostTrapHandler (ARM64EC)."
+         ]
+       },
++      "UnalignedAtomicChecks": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Checks the alignment of guest atomics (lock prefix, xchg) before running them and emulates the unaligned",
++          "ones out of line, without a host fault. For hosts that can't deliver alignment faults (Horizon)."
++        ]
++      },
++      "UnalignedTSOChecks": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Same as UnalignedAtomicChecks for the loads and stores of the TSO emulation: the unaligned ones run as a",
++          "plain access and a barrier."
++        ]
++      },
+       "ABILocalFlags": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index f212c7e56..700ce15c4 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -384,6 +384,8 @@ public:
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(GuestNullChecks, GUESTNULLCHECKS);
++    FEX_CONFIG_OPT(UnalignedAtomicChecks, UNALIGNEDATOMICCHECKS);
++    FEX_CONFIG_OPT(UnalignedTSOChecks, UNALIGNEDTSOCHECKS);
+     FEX_CONFIG_OPT(ABILocalFlags, ABILOCALFLAGS);
+     FEX_CONFIG_OPT(TSOBackpatchPadding, TSOBACKPATCHPADDING);
+     FEX_CONFIG_OPT(CooperativeSuspend, COOPERATIVESUSPEND);
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 2f7d2be42..41cc01294 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -91,6 +91,7 @@ void Dispatcher::RelocateToExecutableAlias() {
+          &SignalHandlerReturnAddressRT,
+          &GuestSignal_SynchronousFault,
+          &HostTrapStubAddress,
++         &UnalignedAtomicStubAddress,
+          &F64SinHandlerAddress,
+          &F64CosHandlerAddress,
+          &F64TanHandlerAddress,
+@@ -782,6 +783,58 @@ void Dispatcher::EmitDispatcher() {
+     ret();
+   }
+ 
++  {
++    // Unaligned guest atomic. Entered with `blr`: x30 points to a copy of the instruction to emulate and the code
++    // resumes after it; [sp] = guest LR. Every other register is as the instruction would see it, and only the
++    // instruction's results change.
++    using Core::HostTrapContext;
++    constexpr uint64_t ContextSize = sizeof(HostTrapContext);
++    const auto XOffset = [](uint32_t Reg) {
++      return static_cast<uint32_t>(offsetof(HostTrapContext, X) + Reg * 8);
++    };
++
++    UnalignedAtomicStubAddress = GetCursorAddress<uint64_t>();
++    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, ContextSize);
++    for (uint32_t i = 0; i < 30; i += 2) {
++      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, XOffset(i));
++    }
++    str(ARMEmitter::XReg::x30, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, ReturnAddress));
++    for (uint32_t i = 0; i < 32; i += 2) {
++      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp,
++                                         offsetof(HostTrapContext, V) + i * 16);
++    }
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, ContextSize);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(30));
++    mrs(ARMEmitter::XReg::x0, ARMEmitter::SystemRegister::NZCV);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Nzcv));
++
++    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE);
++    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::r30);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, X));
++    ldr(ARMEmitter::XReg::x3, STATE_PTR(CpuStateFrame, Pointers.UnalignedAtomicHandler));
++    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++      GenerateIndirectRuntimeCall<void, void*, void*, void*>(ARMEmitter::Reg::r3);
++    } else {
++      blr(ARMEmitter::Reg::r3);
++    }
++
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, XOffset(30));
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, ContextSize);
++    ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, Nzcv));
++    msr(ARMEmitter::SystemRegister::NZCV, ARMEmitter::XReg::x0);
++    for (uint32_t i = 0; i < 32; i += 2) {
++      ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp,
++                                         offsetof(HostTrapContext, V) + i * 16);
++    }
++    for (uint32_t i = 0; i < 30; i += 2) {
++      ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, XOffset(i));
++    }
++    ldr(ARMEmitter::XReg::x30, ARMEmitter::Reg::rsp, offsetof(HostTrapContext, ReturnAddress));
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, ContextSize);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r30, ARMEmitter::Reg::r30, 4);
++    ret();
++  }
++
+   {
+     // All dynamic and static registers are spilled coming in to this handler.
+     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
+@@ -2883,6 +2936,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
+     Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
+     Ptrs.HostTrapStub = HostTrapStubAddress;
++    Ptrs.UnalignedAtomicStub = UnalignedAtomicStubAddress;
+     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;
+     Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
+     Ptrs.F64SinHandler = F64SinHandlerAddress;
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 4a592a424..a2b33a5a9 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -89,6 +89,7 @@ private:
+   uint64_t SignalHandlerReturnAddressRT {};
+   uint64_t GuestSignal_SynchronousFault {};
+   uint64_t HostTrapStubAddress {};
++  uint64_t UnalignedAtomicStubAddress {};
+ 
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+   /**  @} */
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index c4fbf3342..b192c1950 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -9,6 +9,8 @@ $end_info$
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Core/JIT/JITClass.h"
+ 
++#include <FEXCore/Core/HostTrap.h>
++
+ namespace FEXCore::CPU {
+ DEF_OP(CASPair) {
+   auto Op = IROp->C<IR::IROp_CASPair>();
+@@ -24,6 +26,16 @@ DEF_OP(CASPair) {
+   EmitGuestNullCheck(Op->Addr, MemSrc, 0, true);
+ 
+   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++  if (CTX->Config.UnalignedAtomicChecks && EmitSize == ARMEmitter::Size::i64Bit && !KnownAligned(Op->Addr, IR::OpSize::i128Bit, 0)) {
++    // cmpxchg16b raises #GP when unaligned, which Windows reports as an access violation reading address -1.
++    auto& Trap = AddHostTrap(Core::HOST_TRAP_GUEST_NULL_ACCESS, std::nullopt);
++    Trap.FaultAddress = ~0ULL;
++    and_(ARMEmitter::Size::i64Bit, TMP1, MemSrc, 15);
++    BindOrRestart(&Trap.Site);
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Trap.Trap);
++    BindOrRestart(&Trap.Resume);
++  }
++
+   if (CTX->HostFeatures.SupportsAtomics) {
+     // RA has heuristics to try to pair sources, but we need to handle the cases
+     // where they fail. We do so by moving to temporaries. Note we use 64-bit
+@@ -46,7 +58,11 @@ DEF_OP(CASPair) {
+     // ISA limitations. But by making them 64-bit, Firestorm can rename.
+     mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
+     mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+-    caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
++    if (EmitSize == ARMEmitter::Size::i32Bit) {
++      EmitCheckedAtomic(Op->Addr, IR::OpSize::i64Bit, MemSrc, std::nullopt, [&] { caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc); });
++    } else {
++      caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
++    }
+ 
+     if (CaspalDst0 != Dst0) {
+       mov(ARMEmitter::Size::i64Bit, Dst0, CaspalDst0);
+@@ -106,10 +122,10 @@ DEF_OP(CAS) {
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
+-      casal(SubEmitSize, Dst, Desired, MemSrc);
++      EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { casal(SubEmitSize, Dst, Desired, MemSrc); });
+     } else {
+       mov(EmitSize, TMP2, Expected);
+-      casal(SubEmitSize, TMP2, Desired, MemSrc);
++      EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { casal(SubEmitSize, TMP2, Desired, MemSrc); });
+       mov(EmitSize, Dst, TMP2.R());
+     }
+   } else {
+@@ -159,7 +175,7 @@ DEF_OP(AtomicSwap) {
+                                                           ARMEmitter::SubRegSize::i8Bit;
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+-    ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -180,7 +196,7 @@ DEF_OP(AtomicFetchAdd) {
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+-    ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -203,7 +219,7 @@ DEF_OP(AtomicFetchSub) {
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     neg(EmitSize, TMP2, Src);
+-    ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -226,7 +242,7 @@ DEF_OP(AtomicFetchAnd) {
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     mvn(EmitSize, TMP2, Src);
+-    ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -248,7 +264,7 @@ DEF_OP(AtomicFetchCLR) {
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+-    ldclral(SubEmitSize, Src, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldclral(SubEmitSize, Src, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -270,7 +286,7 @@ DEF_OP(AtomicFetchOr) {
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+-    ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -292,7 +308,7 @@ DEF_OP(AtomicFetchXor) {
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+-    ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc); });
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -319,7 +335,7 @@ DEF_OP(AtomicFetchNeg) {
+     (void)Bind(&LoopTop);
+     mov(EmitSize, TMP4, TMP2);
+     neg(EmitSize, TMP3, TMP2);
+-    casal(SubEmitSize, TMP2, TMP3, MemSrc);
++    EmitCheckedAtomic(Op->Addr, IROp->Size, MemSrc, TMP1, [&] { casal(SubEmitSize, TMP2, TMP3, MemSrc); });
+     sub(EmitSize, TMP3, TMP2, TMP4);
+     (void)cbnz(EmitSize, TMP3, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 91673122a..0c1f44563 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -27,6 +27,7 @@ $end_info$
+ #include "Interface/IR/Passes/GuestNullCheckInfo.h"
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/JITMemory.h>
+@@ -681,6 +682,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+     Ptrs.PrintMsgValue = reinterpret_cast<uint64_t>(PrintMsg);
+ 
+     Ptrs.ThreadRemoveCodeEntryFromJIT = reinterpret_cast<uintptr_t>(&Context::ContextImpl::ThreadRemoveCodeEntryFromJit);
++    Ptrs.UnalignedAtomicHandler = reinterpret_cast<uintptr_t>(&ArchHelpers::Arm64::EmulateUnalignedAtomic);
+     Ptrs.MonoBackpatcherWrite = reinterpret_cast<uint64_t>(&Context::ContextImpl::MonoBackpatcherWrite);
+     Ptrs.CPUIDObj = reinterpret_cast<uint64_t>(&CTX->CPUID);
+ 
+@@ -1106,7 +1108,7 @@ void Arm64JITCore::EmitPendingHostTraps() {
+       }
+     }
+     if (!Trap.Address) {
+-      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0);
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Trap.FaultAddress);
+     } else if (Trap.Address->Idx() != TMP1.Idx()) {
+       mov(ARMEmitter::Size::i64Bit, TMP1, *Trap.Address);
+     }
+@@ -1149,6 +1151,80 @@ void Arm64JITCore::EmitPendingHostTraps() {
+   PendingHostTraps.clear();
+ }
+ 
++void Arm64JITCore::EmitAlignmentCheck(PendingUnaligned& Access, ARMEmitter::Register Addr, IR::OpSize Size,
++                                      std::optional<ARMEmitter::Register> Scratch) {
++  const uint32_t Bits = FEXCore::ilog2(IR::OpSizeToSize(Size));
++  if (Bits > 1 && Scratch) {
++    and_(ARMEmitter::Size::i64Bit, *Scratch, Addr, (1ULL << Bits) - 1);
++    cbnz_OrRestart(ARMEmitter::Size::i32Bit, *Scratch, &Access.Slow);
++    return;
++  }
++  for (uint32_t Bit = 0; Bit < Bits; ++Bit) {
++    tbnz_OrRestart(Addr, Bit, &Access.Slow);
++  }
++}
++
++// RIP-relative and constant addresses: images move by multiples of 64 KiB, so their alignment is fixed.
++bool Arm64JITCore::KnownAligned(const IR::OrderedNodeWrapper& AddrNode, IR::OpSize Size, int64_t Offset) const {
++  using Info = IR::GuestNullCheckInfoPass;
++  const uint32_t AddrID = NullCheckOrigArg(AddrNode);
++  if (!AddrID || !NullCheckInfo->Has(AddrID)) {
++    return false;
++  }
++  const auto& A = NullCheckInfo->Get(AddrID);
++  if (A.Kind != Info::ROOT_CONSTANT && A.Kind != Info::ROOT_ENTRYPOINT) {
++    return false;
++  }
++  const uint64_t Address = (A.Kind == Info::ROOT_ENTRYPOINT ? Entry : 0) + A.Const + A.Disp + Offset;
++  return (Address & (IR::OpSizeToSize(Size) - 1)) == 0;
++}
++
++void Arm64JITCore::EmitPendingUnaligneds() {
++  using Type = PendingUnaligned::Type;
++  const auto Load = [this](const PendingUnaligned& A) {
++    switch (A.Size) {
++    case IR::OpSize::i16Bit: ldurh(A.Data, A.Addr, A.Offset); break;
++    case IR::OpSize::i32Bit: ldur(A.Data.W(), A.Addr, A.Offset); break;
++    default: ldur(A.Data.X(), A.Addr, A.Offset); break;
++    }
++  };
++  const auto Store = [this](const PendingUnaligned& A, ARMEmitter::Register Addr) {
++    switch (A.Size) {
++    case IR::OpSize::i16Bit: sturh(A.Data, Addr, A.Offset); break;
++    case IR::OpSize::i32Bit: stur(A.Data.W(), Addr, A.Offset); break;
++    default: stur(A.Data.X(), Addr, A.Offset); break;
++    }
++  };
++
++  for (auto& Access : PendingUnaligneds) {
++    BindOrRestart(&Access.Slow);
++    switch (Access.Kind) {
++    case Type::Atomic:
++      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
++      ldr(ARMEmitter::XReg::lr, STATE_PTR(CpuStateFrame, Pointers.UnalignedAtomicStub));
++      blr(ARMEmitter::Reg::r30);
++      dc32(Access.Instr);
++      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
++      break;
++    case Type::Load:
++      Load(Access);
++      dmb(ARMEmitter::BarrierScope::ISHLD);
++      break;
++    case Type::Store:
++      dmb(ARMEmitter::BarrierScope::ISH);
++      Store(Access, Access.Addr);
++      break;
++    case Type::Copy:
++      Load(Access);
++      dmb(ARMEmitter::BarrierScope::ISH);
++      Store(Access, Access.Dest);
++      break;
++    }
++    b_OrRestart(&Access.Resume);
++  }
++  PendingUnaligneds.clear();
++}
++
+ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+@@ -1181,6 +1257,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
+   PendingHostTraps.clear();
++  PendingUnaligneds.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1326,6 +1403,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   // Everything after this is out of line.
+   [[maybe_unused]] const uint64_t InlineCodeSize = GetCursorAddress<uint8_t*>() - CodeBegin;
+   EmitPendingHostTraps();
++  EmitPendingUnaligneds();
+   [[maybe_unused]] const uint64_t TrapCodeSize = GetCursorAddress<uint8_t*>() - CodeBegin - InlineCodeSize;
+ 
+   ARMEmitter::ForwardLabel l_ExitLink;
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 85221ae95..fb8d5e676 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -124,6 +124,7 @@ private:
+     ARMEmitter::ForwardLabel Trap;
+     // Register with the fault address, 0 if none.
+     std::optional<ARMEmitter::Register> Address;
++    uint64_t FaultAddress {};
+     uint64_t Reason {};
+     // For checks that only test the base
+     std::optional<ARMEmitter::Register> RecheckBase;
+@@ -157,6 +158,42 @@ private:
+   void EmitGuestNullTrapBranch(ARMEmitter::Register EA, bool IsWrite, int64_t RecheckImm = 0);
+   void EmitPendingHostTraps();
+ 
++  // UnalignedAtomicChecks and UnalignedTSOChecks: the inline code only tests the address and leaves for a cold path
++  // when it is unaligned. NZCV may hold guest flags, so the tests don't touch it.
++  struct PendingUnaligned {
++    enum class Type { Atomic, Load, Store, Copy } Kind {};
++    ARMEmitter::ForwardLabel Slow;
++    ARMEmitter::BackwardLabel Resume;
++    uint32_t Instr {};
++    IR::OpSize Size {};
++    ARMEmitter::Register Data {ARMEmitter::Reg::r0};
++    ARMEmitter::Register Addr {ARMEmitter::Reg::r0};
++    ARMEmitter::Register Dest {ARMEmitter::Reg::r0};
++    int32_t Offset {};
++  };
++  fextl::vector<PendingUnaligned> PendingUnaligneds;
++  void EmitPendingUnaligneds();
++  FEX_CONFIG_OPT(UnalignedAtomicChecks, UNALIGNEDATOMICCHECKS);
++  // Without a scratch register the address bits are tested one by one.
++  void EmitAlignmentCheck(PendingUnaligned& Access, ARMEmitter::Register Addr, IR::OpSize Size, std::optional<ARMEmitter::Register> Scratch);
++  bool KnownAligned(const IR::OrderedNodeWrapper& AddrNode, IR::OpSize Size, int64_t Offset) const;
++
++  // Emit must emit a single atomic instruction on [Addr].
++  template<typename F>
++  void EmitCheckedAtomic(const IR::OrderedNodeWrapper& AddrNode, IR::OpSize Size, ARMEmitter::Register Addr,
++                         std::optional<ARMEmitter::Register> Scratch, F&& Emit) {
++    if (!UnalignedAtomicChecks() || Size == IR::OpSize::i8Bit || KnownAligned(AddrNode, Size, 0)) {
++      Emit();
++      return;
++    }
++    auto& Access = PendingUnaligneds.emplace_back();
++    Access.Kind = PendingUnaligned::Type::Atomic;
++    EmitAlignmentCheck(Access, Addr, Size, Scratch);
++    Emit();
++    Access.Instr = *(GetCursorAddress<const uint32_t*>() - 1);
++    BindOrRestart(&Access.Resume);
++  }
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 63076af61..f6b0f5fe1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -779,6 +779,30 @@ DEF_OP(LoadMemTSO) {
+     LOGMAN_THROW_A_FMT(Op->OffsetType == IR::MemOffsetType::SXTX, "unexpected offset type");
+   }
+ 
++  std::optional<size_t> Unaligned;
++  if (CTX->Config.UnalignedTSOChecks && Op->Class == IR::RegClass::GPR && OpSize != IR::OpSize::i8Bit) {
++    uint64_t Offset = 0;
++    if (!Op->Offset.IsInvalid()) {
++      (void)IsInlineConstant(Op->Offset, &Offset);
++    }
++    if (!KnownAligned(Op->Addr, OpSize, Offset)) {
++      auto CheckReg = MemReg;
++      if (Offset & (IR::OpSizeToSize(OpSize) - 1)) {
++        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Offset);
++        add(ARMEmitter::Size::i64Bit, TMP1, MemReg, TMP1);
++        CheckReg = TMP1;
++      }
++      Unaligned = PendingUnaligneds.size();
++      auto& Access = PendingUnaligneds.emplace_back();
++      Access.Kind = PendingUnaligned::Type::Load;
++      Access.Size = OpSize;
++      Access.Data = GetReg(Node);
++      Access.Addr = MemReg;
++      Access.Offset = static_cast<int32_t>(Offset);
++      EmitAlignmentCheck(Access, CheckReg, OpSize, TMP1);
++    }
++  }
++
+   if (CTX->HostFeatures.SupportsTSOImm9 && Op->Class == IR::RegClass::GPR) {
+     const auto Dst = GetReg(Node);
+     uint64_t Offset = 0;
+@@ -859,6 +883,10 @@ DEF_OP(LoadMemTSO) {
+       dmb(ARMEmitter::BarrierScope::ISHLD);
+     }
+   }
++
++  if (Unaligned) {
++    BindOrRestart(&PendingUnaligneds[*Unaligned].Resume);
++  }
+ }
+ 
+ DEF_OP(VLoadVectorMasked) {
+@@ -1815,6 +1843,30 @@ DEF_OP(StoreMemTSO) {
+     LOGMAN_THROW_A_FMT(Op->OffsetType == IR::MemOffsetType::SXTX, "unexpected offset type");
+   }
+ 
++  std::optional<size_t> Unaligned;
++  if (CTX->Config.UnalignedTSOChecks && Op->Class == IR::RegClass::GPR && OpSize != IR::OpSize::i8Bit) {
++    uint64_t Offset = 0;
++    if (!Op->Offset.IsInvalid()) {
++      (void)IsInlineConstant(Op->Offset, &Offset);
++    }
++    if (!KnownAligned(Op->Addr, OpSize, Offset)) {
++      auto CheckReg = MemReg;
++      if (Offset & (IR::OpSizeToSize(OpSize) - 1)) {
++        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Offset);
++        add(ARMEmitter::Size::i64Bit, TMP1, MemReg, TMP1);
++        CheckReg = TMP1;
++      }
++      Unaligned = PendingUnaligneds.size();
++      auto& Access = PendingUnaligneds.emplace_back();
++      Access.Kind = PendingUnaligned::Type::Store;
++      Access.Size = OpSize;
++      Access.Data = GetZeroableReg(Op->Value);
++      Access.Addr = MemReg;
++      Access.Offset = static_cast<int32_t>(Offset);
++      EmitAlignmentCheck(Access, CheckReg, OpSize, TMP1);
++    }
++  }
++
+   if (CTX->HostFeatures.SupportsTSOImm9 && Op->Class == IR::RegClass::GPR) {
+     const auto Src = GetZeroableReg(Op->Value);
+     uint64_t Offset = 0;
+@@ -1878,6 +1930,10 @@ DEF_OP(StoreMemTSO) {
+     default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
+     }
+   }
++
++  if (Unaligned) {
++    BindOrRestart(&PendingUnaligneds[*Unaligned].Resume);
++  }
+ }
+ 
+ DEF_OP(MemSet) {
+@@ -1935,6 +1991,15 @@ DEF_OP(MemSet) {
+       // 8bit load is always aligned to natural alignment
+       stlrb(Value.W(), TMP2);
+     } else {
++      const bool Check = CTX->Config.UnalignedTSOChecks;
++      if (Check) {
++        auto& Access = PendingUnaligneds.emplace_back();
++        Access.Kind = PendingUnaligned::Type::Store;
++        Access.Size = IR::SizeToOpSize(OpSize);
++        Access.Data = Value;
++        Access.Addr = TMP2;
++        EmitAlignmentCheck(Access, TMP2, Access.Size, TMP3);
++      }
+       if (CTX->Config.TSOBackpatchPadding) {
+         nop();
+       }
+@@ -1944,6 +2009,9 @@ DEF_OP(MemSet) {
+       case 8: stlr(Value.X(), TMP2); break;
+       default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
+       }
++      if (Check) {
++        BindOrRestart(&PendingUnaligneds.back().Resume);
++      }
+     }
+ 
+     if (Size >= 0) {
+@@ -2188,6 +2256,18 @@ DEF_OP(MemCpy) {
+   };
+ 
+   auto MemCpyTSO = [this](uint32_t OpSize, int32_t Size) {
++    const bool Check = CTX->Config.UnalignedTSOChecks && OpSize != 1;
++    if (Check) {
++      auto& Access = PendingUnaligneds.emplace_back();
++      Access.Kind = PendingUnaligned::Type::Copy;
++      Access.Size = IR::SizeToOpSize(OpSize);
++      Access.Data = TMP4;
++      Access.Addr = TMP3;
++      Access.Dest = TMP2;
++      orr(ARMEmitter::Size::i64Bit, TMP4, TMP2, TMP3);
++      EmitAlignmentCheck(Access, TMP4, Access.Size, TMP4);
++    }
++
+     if (CTX->HostFeatures.SupportsRCPC) {
+       if (OpSize == 1) {
+         // 8bit load is always aligned to natural alignment
+@@ -2246,6 +2326,10 @@ DEF_OP(MemCpy) {
+       }
+     }
+ 
++    if (Check) {
++      BindOrRestart(&PendingUnaligneds.back().Resume);
++    }
++
+     if (Size >= 0) {
+       add(ARMEmitter::Size::i64Bit, TMP2, TMP2, OpSize);
+       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, OpSize);
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index 7dbf64e2f..d0d6f1746 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -80,7 +80,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+ 
+   // HZ_FEX_NCINFO=0 turns the pass off.
+   const char* HzNcInfo = getenv("HZ_FEX_NCINFO");
+-  if (ctx->Config.GuestNullChecks && !(HzNcInfo && HzNcInfo[0] == '0')) {
++  if ((ctx->Config.GuestNullChecks || ctx->Config.UnalignedAtomicChecks || ctx->Config.UnalignedTSOChecks) && !(HzNcInfo && HzNcInfo[0] == '0')) {
+     // Must run before register allocation.
+     InsertPass(IR::CreateGuestNullCheckInfoPass(), "NullCheckInfo");
+   }
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 865524c27..55382d7fd 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -8,11 +8,13 @@
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <mutex>
+ 
+ namespace FEXCore::ArchHelpers::Arm64 {
+ constexpr uint32_t CASPAL_MASK = 0xBF'E0'FC'00;
+@@ -2207,5 +2209,36 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   return std::nullopt;
+ }
+ 
++// Emulated atomics that cross 16 bytes take two CAS: without the lock, two of them on the same variable can lose an
++// update. A blocking lock, not a spin one: with fixed thread priorities a spinning waiter can starve the owner.
++static FEXCore::ForkableUniqueMutex SplitAtomicMutex;
++
++void EmulateUnalignedAtomic(FEXCore::Core::CpuStateFrame* Frame, const uint32_t* Instr, uint64_t* GPRs) {
++  const uint32_t Op = *Instr;
++  const uint64_t Addr = GPRs[GetRnReg(Op)];
++  bool Handled = false;
++
++  const bool Pair = (Op & CASPAL_MASK) == CASPAL_INST;
++  const uint32_t Size = Pair ? 8 : 1U << (Op >> 30);
++  std::unique_lock Lock(SplitAtomicMutex, std::defer_lock);
++  if ((Addr & 15) + Size > 16) {
++    Lock.lock();
++  }
++
++  if (Pair) {
++    Handled = HandleCASPAL(Op, GPRs, nullptr);
++    // The instruction clears the upper half of its results
++    GPRs[GetRmReg(Op)] &= 0xFFFF'FFFFULL;
++    GPRs[GetRmReg(Op) + 1] &= 0xFFFF'FFFFULL;
++  } else if ((Op & CASAL_MASK) == CASAL_INST) {
++    Handled = HandleCASAL(GPRs, Op, nullptr);
++  } else if ((Op & ATOMIC_MEM_MASK) == ATOMIC_MEM_INST) {
++    Handled = HandleAtomicMemOp(Op, GPRs, nullptr);
++  }
++
++  if (!Handled) {
++    ERROR_AND_DIE_FMT("Unhandled unaligned atomic {:08x} at {:x}", Op, Addr);
++  }
++}
+ 
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp
+index adda8a26b..f85bd057e 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64_stubs.cpp
+@@ -16,6 +16,10 @@ HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandl
+   ERROR_AND_DIE_FMT("HandleAtomicMemOp Not Implemented");
+ }
+ 
++void EmulateUnalignedAtomic(FEXCore::Core::CpuStateFrame* Frame, const uint32_t* Instr, uint64_t* GPRs) {
++  ERROR_AND_DIE_FMT("EmulateUnalignedAtomic Not Implemented");
++}
++
+ #endif
+ 
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 401eb4356..0ab52ce25 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -436,6 +436,9 @@ struct JITPointers {
+   uint64_t F64FPREM1Handler {};
+   // L1 lookup, then the block or the dispatcher
+   uint64_t RetMissL1Lookup {};
++  // UnalignedAtomicChecks: called by the JIT's cold path, and the emulator it calls
++  uint64_t UnalignedAtomicStub {};
++  uint64_t UnalignedAtomicHandler {};
+   /**  @} */
+ 
+   // Copy of process-wide named vector constants data.
+diff --git a/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h b/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
+index 93141425a..b3b4b193d 100644
+--- a/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
++++ b/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
+@@ -7,6 +7,7 @@
+ #include <optional>
+ 
+ namespace FEXCore::Core {
++struct CpuStateFrame;
+ struct InternalThreadState;
+ }
+ 
+@@ -34,4 +35,7 @@ enum class UnalignedHandlerType {
+ [[nodiscard]]
+ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
+   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
++
++// UnalignedAtomicChecks: emulates the atomic at Instr with the given registers (x0..x30), which get its results.
++void EmulateUnalignedAtomic(FEXCore::Core::CpuStateFrame* Frame, const uint32_t* Instr, uint64_t* GPRs);
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
+index 48ab68ba4..007eaf5a7 100644
+--- a/Source/Tools/CodeSizeValidation/Main.cpp
++++ b/Source/Tools/CodeSizeValidation/Main.cpp
+@@ -14,6 +14,9 @@
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ 
+ #include <charconv>
++#include <setjmp.h>
++#include <signal.h>
++#include <thread>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -490,8 +493,11 @@ class SimpleSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore
+ public:
+   SimpleSyscallHandler() = default;
+   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
+-    // Don't do anything
++    if (GuestExit) {
++      longjmp(*GuestExit, 1);
++    }
+   }
++  static inline thread_local jmp_buf* GuestExit {};
+ 
+   // These are no-ops implementations of the SyscallHandler API
+   std::optional<FEXCore::ExecutableFileSectionInfo>
+@@ -583,6 +589,73 @@ static int RunImage(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThrea
+   return 0;
+ }
+ 
++// HZ_ATOMICTEST=<blob> HZ_ATOMICOUT=<file>: runs the cases of tools/fex-local/atomics through the JIT.
++// HZ_ATOMICALIGNED=1 leaves the unaligned addresses out.
++#include "../../../../../tools/fex-local/atomics/runner.h"
++static int RunAtomicTest(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Parent) {
++  static fextl::string Data;
++  if (!FEXCore::FileLoading::LoadFile(Data, getenv("HZ_ATOMICTEST"))) {
++    return 1;
++  }
++  const auto* Blob = reinterpret_cast<const uint8_t*>(Data.data());
++  const auto* H = reinterpret_cast<const AtomicTest::Header*>(Blob);
++
++  const auto Call = [&](FEXCore::Core::InternalThreadState* Thread, uint8_t* Stack, const uint8_t* Code, uint64_t RDI, uint64_t RSI) {
++    auto& State = Thread->CurrentFrame->State;
++    auto* SP = reinterpret_cast<uint64_t*>(Stack) - 1;
++    *SP = reinterpret_cast<uint64_t>(Blob + H->GuestExit);
++    State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(SP);
++    State.gregs[FEXCore::X86State::REG_RDI] = RDI;
++    State.gregs[FEXCore::X86State::REG_RSI] = RSI;
++    State.rip = reinterpret_cast<uint64_t>(Code);
++    jmp_buf Exit;
++    SimpleSyscallHandler::GuestExit = &Exit;
++    if (!setjmp(Exit)) {
++      CTX->ExecuteThread(Thread);
++    }
++  };
++
++  // As the Windows frontend: a call-ret stack aligned to its size, entered in the middle.
++  const auto SetupCallRet = [](FEXCore::Core::InternalThreadState* Thread) {
++    constexpr size_t Size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++    const auto Raw = reinterpret_cast<uint64_t>(::mmap(nullptr, Size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    const uint64_t Base = (Raw + Size - 1) & ~(Size - 1);
++    Thread->CallRetStackBase = reinterpret_cast<void*>(Base);
++    Thread->CurrentFrame->State.callret_sp = Base + Size / 4;
++  };
++  SetupCallRet(Parent);
++
++  alignas(16) static uint8_t Stacks[4][65536];
++  FILE* Out = fopen(getenv("HZ_ATOMICOUT"), "w");
++  AtomicTest::RunAll(Blob, Out, getenv("HZ_ATOMICALIGNED") != nullptr,
++                     [&](const uint8_t* Code, uint64_t Addr, uint64_t Regs) { Call(Parent, Stacks[0] + 65536, Code, Addr, Regs); });
++  fclose(Out);
++
++  if (const char* Loops = getenv("HZ_ATOMICTHREADS")) {
++    const uint64_t N = strtoull(Loops, nullptr, 10);
++    alignas(64) static uint8_t Mem[128];
++    for (uint32_t Off : {0, 2, 13, 62}) {
++      memset(Mem, 0, sizeof(Mem));
++      std::thread Threads[4];
++      FEXCore::Core::InternalThreadState* States[4];
++      for (int i = 0; i < 4; ++i) {
++        States[i] = CTX->CreateThread(&Parent->CurrentFrame->State);
++        SetupCallRet(States[i]);
++      }
++      for (int i = 0; i < 4; ++i) {
++        Threads[i] = std::thread([&, i] { Call(States[i], Stacks[i] + 65536, Blob + H->ThreadXadd, reinterpret_cast<uint64_t>(Mem + Off), N); });
++      }
++      for (auto& T : Threads) {
++        T.join();
++      }
++      uint32_t V;
++      memcpy(&V, Mem + Off, 4);
++      fextl::fmt::print("threads offset {}: {} of {} {}\n", Off, V, N * 4, V == N * 4 ? "OK" : "FAIL");
++    }
++  }
++  return 0;
++}
++
+ int main(int argc, char** argv, char** const envp) {
+   FEXCore::Allocator::GLIBCScopedFault GLIBFaultScope;
+ 
+@@ -610,13 +683,15 @@ int main(int argc, char** argv, char** const envp) {
+ 
+   // Setup configurations that this tool needs
+   // One instruction at most.
+-  if (!getenv("HZ_IMAGE")) {
++  if (!getenv("HZ_IMAGE") && !getenv("HZ_ATOMICTEST")) {
+     FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "1");
+   }
+   // Enable block disassembly.
+-  FEXCore::Config::Set(
+-    FEXCore::Config::CONFIG_DISASSEMBLE,
+-    fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS | FEXCore::Config::Disassemble::STATS)));
++  if (!getenv("HZ_ATOMICTEST")) {
++    FEXCore::Config::Set(
++      FEXCore::Config::CONFIG_DISASSEMBLE,
++      fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS | FEXCore::Config::Disassemble::STATS)));
++  }
+   // Choose bitness.
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, TestHeaderData->Bitness == 64 ? "1" : "0");
+   // Disable telemetry, it can affect instruction counts.
+@@ -810,7 +885,7 @@ int main(int argc, char** argv, char** const envp) {
+   {
+     auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
+     // No CI markers, like the console.
+-    HostFeatures.IsInstCountCI = !getenv("HZ_IMAGE");
++    HostFeatures.IsInstCountCI = !getenv("HZ_IMAGE") && !getenv("HZ_ATOMICTEST");
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+@@ -851,6 +926,12 @@ int main(int argc, char** argv, char** const envp) {
+     }
+   }
+ 
++  if (getenv("HZ_ATOMICTEST")) {
++    const auto R = RunAtomicTest(CTX.get(), ParentThread);
++    fflush(nullptr);
++    _exit(R);
++  }
++
+   // Calculate the base stats for instruction testing.
+   CodeSize::Validation->CalculateBaseStats(CTX.get(), ParentThread);
+ 
+-- 
+2.50.1.windows.1
+

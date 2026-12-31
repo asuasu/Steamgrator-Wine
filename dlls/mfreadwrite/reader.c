@@ -1852,7 +1852,7 @@ static void media_stream_destroy_transforms(struct media_stream *stream)
 }
 
 /* Our media source decodes by itself, its frames are in system memory. On Windows they come from a decoder
- * that uses the DXGI device, and applications expect textures (Kingdom Hearts shows no picture without them). */
+ * that uses the DXGI device, and applications expect textures (some games show no picture without them). */
 static BOOL source_reader_needs_texture_output(struct source_reader *reader, DWORD index, IMFMediaType *type)
 {
     struct media_stream *stream = &reader->streams[index];

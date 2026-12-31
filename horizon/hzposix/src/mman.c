@@ -218,6 +218,9 @@ static size_t run_end(const struct region *r, size_t i, size_t end, uint8_t mask
 
 /* kept at each end: 1/8, at least 64 MB, 1/4 if the run is short */
 #define LEND_GAP_FLOOR_PAGES (((size_t)64 << 20) / HZ_PAGE_SIZE)
+#define LEND_GAP_PAGES (((size_t)8 << 20) / HZ_PAGE_SIZE)    /* least kept when lend_tight */
+/* needs lock. Set when the commit would fail otherwise: a game rarely survives that */
+static int lend_tight;
 static size_t lend_gap(size_t len)
 {
     static size_t div;
@@ -226,14 +229,13 @@ static size_t lend_gap(size_t len)
         size_t d = e && *e ? strtoull(e, NULL, 10) : 8;
         div = d < 4 ? 4 : d > 64 ? 64 : d;
     }
-    size_t gap = len / div;
-    if (gap < LEND_GAP_FLOOR_PAGES) gap = LEND_GAP_FLOOR_PAGES;
+    size_t gap = lend_tight ? len / 32 : len / div, least = lend_tight ? LEND_GAP_PAGES : LEND_GAP_FLOOR_PAGES;
+    if (gap < least) gap = least;
     if (2 * gap >= len) gap = len / 4;
     return gap;
 }
-#define LEND_GAP_PAGES (((size_t)8 << 20) / HZ_PAGE_SIZE)    /* least kept from written pages on both sides */
 #define LEND_CHUNK_PAGES lend_chunk_pages(64)                /* least taken per loan: fewer scans */
-#define LEND_RUN_PAGES (((size_t)64 << 20) / HZ_PAGE_SIZE)   /* shortest null run to lend from, skips lone pages between written data */
+#define LEND_RUN_PAGES (((size_t)(lend_tight ? 32 : 64) << 20) / HZ_PAGE_SIZE)   /* shortest null run to lend from, skips lone pages between written data */
 
 /* HZ_LEND_CHUNK_KB overrides def_mb, for the host tests */
 static size_t lend_chunk_pages(size_t def_mb)
@@ -586,6 +588,72 @@ void hz_lend_scan(void)
     }
 }
 
+/* Lent memory paid back in the background can't be cleared, the owner may already be writing to it. So check that
+ * new memory from the kernel is zero. */
+#define FRESH_ENOUGH 8
+static unsigned fresh_seen, fresh_dirty; /* needs lock */
+
+static void fresh_check(const uint8_t *p)
+{
+    const uint64_t *q = (const uint64_t *)p;
+    for (size_t i = 0; i < HZ_PAGE_SIZE / sizeof(*q); i++)
+        if (q[i]) {
+            if (!fresh_dirty++) hz_logf("hzposix: lazy: new memory at %p is not zero: loans are not paid back early", (const void *)p);
+            return;
+        }
+    fresh_seen++;
+}
+static int fresh_is_zero(void) { return fresh_seen >= FRESH_ENOUGH && !fresh_dirty; }
+
+/* HZ_LEND_REPAY_MB: what stays free. 0: never pay back early */
+static size_t repay_reserve(void)
+{
+    const char *e = getenv("HZ_LEND_REPAY_MB");
+    return (e && *e ? strtoul(e, NULL, 10) : 128) << 20;
+}
+
+/* A write to lent memory ends the game, so give it back as soon as there is room. */
+size_t hz_lend_repay(void)
+{
+    static int paying;
+    size_t reserve = repay_reserve(), done = 0, left = 0;
+    if (!reserve) return 0;
+    for (size_t k = 0;;) {
+        __atomic_store_n(&scan_busy, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&scan_stop, __ATOMIC_SEQ_CST)) { __atomic_store_n(&scan_busy, 0, __ATOMIC_SEQ_CST); break; }
+        hzb_mutex_lock(&lock);
+        struct region *r = lazy_region();
+        size_t avail = r && lent_pages ? hzb_lazy_free() : 0;
+        int go = r && lent_pages && k < r->npages && fresh_is_zero() && avail >= (paying ? reserve : reserve + reserve / 2);
+        paying = go;
+        if (go) {
+            size_t stop = k + ((size_t)1 << 18) < r->npages ? k + ((size_t)1 << 18) : r->npages;
+            while (k < stop && !(r->state[k] & LENT)) k++;
+            if (k < stop) {
+                size_t j = run_end(r, k, k + GRAN_PAGES < r->npages ? k + GRAN_PAGES : r->npages, PROT | LENT);
+                size_t n = (j - k) * HZ_PAGE_SIZE;
+                uint8_t *p = r->base + k * HZ_PAGE_SIZE;
+                int prot = r->state[k] & PROT;
+                if (hzb_commit(p, n)) go = 0;
+                else {
+                    if (prot != RW) hzb_protect(p, n, prot);
+                    for (size_t i = k; i < j; i++) r->state[i] = (uint8_t)(r->state[i] & ~LENT);
+                    lent_pages -= j - k;
+                    done += n;
+                    k = j;
+                }
+            }
+        }
+        left = lent_pages * HZ_PAGE_SIZE;
+        hzb_mutex_unlock(&lock);
+        __atomic_store_n(&scan_busy, 0, __ATOMIC_SEQ_CST);
+        if (!go) break;
+    }
+    if (done) hz_logf("hzposix: lazy: %zu MB free again: gave %zu KB of lent memory back to the game, %zu KB still lent",
+                      hzb_lazy_free() >> 20, done >> 10, left >> 10);
+    return done;
+}
+
 static void scanner(void *arg)
 {
     (void)arg;
@@ -609,8 +677,10 @@ static void scanner(void *arg)
         }
         const char *e = getenv("HZ_LEND_SCAN_S");
         unsigned s = e && *e ? (unsigned)strtoul(e, NULL, 10) : 10;
-        for (unsigned ms = 0; ms < s * 1000 && !__atomic_load_n(&scan_stop, __ATOMIC_SEQ_CST); ms += 100)
+        for (unsigned ms = 0; ms < s * 1000 && !__atomic_load_n(&scan_stop, __ATOMIC_SEQ_CST); ms += 100) {
+            if (ms % 500 == 0) hz_lend_repay();
             hzb_sleep_ns(100000000);
+        }
     }
 }
 
@@ -668,6 +738,14 @@ static size_t lend(struct region *r, const uint8_t *to, size_t need)
     size_t got = lend_cands(r, to, need);
     if (got < need) got += lend_full(r, to, need - got, 1);
     if (got < need) got += lend_full(r, to, need - got, 0);
+    if (got < need && !lend_tight && hzb_lazy_free() < need) {
+        lend_tight = 1;
+        ncand = 0; /* found with the wide margins */
+        hz_logf("hzposix: lazy: WARNING memory is about to run out: lending closer to used pages from now on (%zu MB lent)",
+                (lent_pages * HZ_PAGE_SIZE) >> 20);
+        got += lend_full(r, to, need - got, 1);
+        if (got < need) got += lend_full(r, to, need - got, 0);
+    }
     if (got) lend_count++;
     else {
         lend_dry = 1;
@@ -677,8 +755,39 @@ static size_t lend(struct region *r, const uint8_t *to, size_t need)
     return got;
 }
 
-/* Wine calls this before a syscall touches a game buffer. Lent pages were all zero, so zeroed memory is
- * right. 0, or -1 when there is no memory. */
+/* needs lock. Lent pages were all zero, so zeroed memory is right. 0, or -1 when there is no memory. */
+static int take_back(struct region *r, size_t first, size_t last, size_t *taken)
+{
+    if (born)
+        for (size_t g = first / GRAN_PAGES, now = now_s(); g <= (last - 1) / GRAN_PAGES; g++) born[g] = (uint32_t)now;
+    for (int pass = 0; pass < 3; pass++) { /* a last-resort lend may take young pages of this range */
+        size_t again = 0;
+        for (size_t i = first; i < last;) {
+            size_t j = run_end(r, i, last, PROT | LENT);
+            if (!(r->state[i] & LENT)) { i = j; continue; }
+            uint8_t *p = r->base + i * HZ_PAGE_SIZE;
+            size_t n = (j - i) * HZ_PAGE_SIZE;
+            int prot = r->state[i] & PROT;
+            if (hzb_commit(p, n) && !(errno == ENOMEM && lend(r, p, n) && !hzb_commit(p, n))) {
+                hz_logf("hzposix: lazy: could not take back %zu KB of lent memory at %p (pool full)", n >> 10, (void *)p);
+                errno = ENOMEM;
+                return -1;
+            }
+            if (!fresh_is_zero()) memset(p, 0, n);
+            if (prot != RW && hzb_protect(p, n, prot))
+                hz_logf("hzposix: lazy: taken back %zu KB at %p, but protection %d failed", n >> 10, (void *)p, prot);
+            for (size_t k = i; k < j; k++) r->state[k] = (uint8_t)(r->state[k] & ~LENT);
+            lent_pages -= j - i;
+            *taken += j - i;
+            again = 1;
+            i = j;
+        }
+        if (!again) break;
+    }
+    return 0;
+}
+
+/* Wine calls this before a syscall touches a game buffer. 0, or -1 when there is no memory. */
 int hz_lend_reclaim(const void *addr, size_t len)
 {
     static unsigned int told;
@@ -699,34 +808,7 @@ int hz_lend_reclaim(const void *addr, size_t len)
     if (e > hi) e = hi;
     size_t first = (a - lo) / HZ_PAGE_SIZE, last = (e - lo + HZ_PAGE_SIZE - 1) / HZ_PAGE_SIZE;
     size_t taken = 0;
-    int ret = 0;
-    if (born)
-        for (size_t g = first / GRAN_PAGES, now = now_s(); g <= (last - 1) / GRAN_PAGES; g++) born[g] = (uint32_t)now;
-    for (int pass = 0; pass < 3 && !ret; pass++) { /* a last-resort lend may take young pages of this range */
-        size_t again = 0;
-        for (size_t i = first; i < last;) {
-            size_t j = run_end(r, i, last, PROT | LENT);
-            if (!(r->state[i] & LENT)) { i = j; continue; }
-            uint8_t *p = r->base + i * HZ_PAGE_SIZE;
-            size_t n = (j - i) * HZ_PAGE_SIZE;
-            int prot = r->state[i] & PROT;
-            if (hzb_commit(p, n) && !(errno == ENOMEM && lend(r, p, n) && !hzb_commit(p, n))) {
-                hz_logf("hzposix: lazy: could not take back %zu KB of lent memory at %p (pool full)", n >> 10, (void *)p);
-                errno = ENOMEM;
-                ret = -1;
-                break;
-            }
-            memset(p, 0, n);
-            if (prot != RW && hzb_protect(p, n, prot))
-                hz_logf("hzposix: lazy: taken back %zu KB at %p, but protection %d failed", n >> 10, (void *)p, prot);
-            for (size_t k = i; k < j; k++) r->state[k] = (uint8_t)(r->state[k] & ~LENT);
-            lent_pages -= j - i;
-            taken += j - i;
-            again = 1;
-            i = j;
-        }
-        if (!again) break;
-    }
+    int ret = take_back(r, first, last, &taken);
     hzb_mutex_unlock(&lock);
     if (taken && told++ < 16)
         hz_logf("hzposix: lazy: took back %zu KB of lent memory at %p-%p for a system call",
@@ -751,10 +833,7 @@ static int apply(struct region *r, size_t first, size_t count, int prot)
         uint8_t *p = r->base + i * HZ_PAGE_SIZE;
         size_t n = (j - i) * HZ_PAGE_SIZE;
         int cur = state[i] & PROT, stale = state[i] & STALE;
-        if (state[i] & LENT) { /* no memory behind it, only record the protection */
-            static int told;
-            if (told++ < 5)
-                hz_logf("hzposix: lazy: WARNING protection %d on %zu KB of lent memory at %p", prot, n >> 10, (void *)p);
+        if (state[i] & LENT) { /* no memory behind it, only record the protection. commit() takes it back */
             for (size_t k = i; k < j; k++) state[k] = (uint8_t)(USED | LENT | prot);
             i = j;
             continue;
@@ -762,6 +841,7 @@ static int apply(struct region *r, size_t first, size_t count, int prot)
         if (stale && prot != HZ_PROT_NONE) {
             if (cur != RW && hzb_commit(p, n) && !(errno == ENOMEM && lend(r, p, n) && !hzb_commit(p, n)))
                 return -1; /* stale pages are RW only after a failed fixed unmap */
+            if (cur != RW && r->lazy) fresh_check(p);
             memset(p, 0, n);
             if (r->lazy && born)
                 for (size_t g = i / GRAN_PAGES, now = now_s(); g <= (j - 1) / GRAN_PAGES; g++) born[g] = (uint32_t)now;
@@ -773,6 +853,20 @@ static int apply(struct region *r, size_t first, size_t count, int prot)
         for (size_t k = i; k < j; k++) state[k] = (uint8_t)((state[k] & USED) | stale | prot);
         i = j;
     }
+    return 0;
+}
+
+/* A commit or a new protection means the owner is about to use the pages, so lent ones get their memory back. */
+static int commit(struct region *r, size_t first, size_t count, int prot)
+{
+    static unsigned told;
+    size_t taken = 0;
+    if (apply(r, first, count, prot)) return -1;
+    if (prot == HZ_PROT_NONE || !r->lazy || !lent_pages || !count) return 0;
+    if (take_back(r, first, first + count, &taken)) return -1;
+    if (taken && told++ < 16)
+        hz_logf("hzposix: lazy: took back %zu KB of lent memory, the game asked for %p-%p again", (taken * HZ_PAGE_SIZE) >> 10,
+                (void *)(r->base + first * HZ_PAGE_SIZE), (void *)(r->base + (first + count) * HZ_PAGE_SIZE));
     return 0;
 }
 
@@ -795,6 +889,7 @@ static void release(struct region *r, size_t first, size_t count)
             hz_logf("hzposix: lazy: %zu KB freed since lending went dry (last %zu KB at %p): lending resumes (%lu commits failed without a scan)",
                     lend_dry_freed >> 10, ((j - i) * HZ_PAGE_SIZE) >> 10, (void *)(r->base + i * HZ_PAGE_SIZE), lend_dry_skips);
             lend_dry = 0;
+            lend_tight = 0;
             lend_dry_skips = 0;
             lend_dry_freed = 0;
         }
@@ -942,7 +1037,7 @@ void *hz_lazy_alloc(size_t size, size_t align)
             continue;
         }
         for (k = i; k < i + count; k++) r->state[k] |= USED;
-        if (apply(r, i, count, RW)) { /* out of pool: give back what was committed */
+        if (commit(r, i, count, RW)) { /* out of pool: give back what was committed */
             release(r, i, count);
             break;
         }
@@ -1075,7 +1170,7 @@ void *hz_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
     uint8_t *p = r->base + first * HZ_PAGE_SIZE;
     for (size_t i = first; i < first + count; i++) r->state[i] |= USED;
     /* PROT_NONE pages stay stale, no kernel call until mprotect */
-    int err = apply(r, first, count, anon ? prot : RW) ? ENOMEM : 0;
+    int err = commit(r, first, count, anon ? prot : RW) ? ENOMEM : 0;
     /* file mappings are private copies */
     if (!err && !anon && hzb_file_read(fd, p, len, off) < 0) err = EBADF;
     if (!err && !anon && prot != RW && apply(r, first, count, prot)) err = ENOMEM;
@@ -1121,7 +1216,7 @@ int hz_mprotect(void *addr, size_t len, int prot)
     /* sealed code pages stay RX */
     for (size_t i = first, end = first + count; !err && i < end;) {
         size_t j = run_end(&regs[idx], i, end, RX);
-        if (!IS_X(regs[idx].state[i]) && apply(&regs[idx], i, j - i, prot)) err = errno == ENOMEM ? ENOMEM : EACCES; /* lazy region: out of memory */
+        if (!IS_X(regs[idx].state[i]) && commit(&regs[idx], i, j - i, prot)) err = errno == ENOMEM ? ENOMEM : EACCES; /* lazy region: out of memory */
         i = j;
     }
     hzb_mutex_unlock(&lock);

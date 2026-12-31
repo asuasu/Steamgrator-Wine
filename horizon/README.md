@@ -50,8 +50,9 @@ horizon/build.sh audio gst nro
 The result is `horizon/build/wine-horizon/nro/wine.nro` and the DLLs in `horizon/build/wine-horizon/pe-obj`. Stage `sd` puts
 both in an SD card layout. Stage `fexdll` builds FEX's DLLs, `libarm64ecfex.dll` for 64-bit games and `libwow64fex.dll` for
 32-bit ones, in `horizon/build/fex-arm64ec/Bin` and `horizon/build/fex-wow64/Bin`. `wine.nro` does not contain them, so after
-a change in `fex/patches` replace both on the SD card, in `steamgrator/wine/lib/wine/aarch64-windows/`. Not in this repository
-yet: the build of DXVK, which the layout also takes from `horizon/build/`.
+a change in `fex/patches` replace both on the SD card, in `steamgrator/wine/lib/wine/aarch64-windows/`. The layout also takes
+DXVK's DLLs from `horizon/build/`. DXVK and its build are in [steamgrator-dxvk](https://github.com/marcussacana/steamgrator-dxvk),
+branch `horizon`.
 
 ## How it works
 
@@ -114,8 +115,8 @@ FEX runs with `SMCChecks=wxfull`, `GuestNullChecks=1` and `CooperativeSuspend=1`
 4. **No protection against writes to code:** FEX learns about changed code from Wine's own notifications.
 
 Atomic instructions fault on Arm when they cross a 16-byte boundary. With TSO on, ordinary loads and stores do too, and on
-uncached memory, such as the GPU's, at any misaligned address. FEX checks the address first and does those with plain loads and
-stores and barriers.
+uncached memory, such as the GPU's, at any misaligned address. `UnalignedAtomicChecks` and `UnalignedTSOChecks` test the address first. Such
+an atomic is then emulated, such a load or store runs as a plain one with a barrier.
 
 Some programs rewrite their own next instructions. A write by RIP-relative address ends the block before the code it changes,
 so the new code is what runs. A write through a register to code later in the same block is still missed.

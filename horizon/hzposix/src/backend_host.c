@@ -156,15 +156,13 @@ int hzb_readable(const void *p, uintptr_t *until)
     return mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
 }
 
+/* asked for every page, and VirtualQuery walks the whole block each time */
 int hzb_query(const void *p, uint64_t q[4])
 {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery(p, &mbi, sizeof(mbi))) { q[0] = q[1] = q[2] = q[3] = 0; return 0; }
-    q[0] = (uint64_t)(uintptr_t)mbi.BaseAddress;
-    q[1] = mbi.RegionSize;
-    q[2] = mbi.State;
-    q[3] = mbi.Protect;
-    return mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    q[0] = (uint64_t)(uintptr_t)p;
+    q[1] = 4096;
+    q[2] = q[3] = 0;
+    return !IsBadReadPtr(p, 1);
 }
 
 int hzb_decommit(void *p, size_t n)
