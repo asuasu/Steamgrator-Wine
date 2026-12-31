@@ -1479,6 +1479,55 @@ static void seed_system_files( const char *prefix, const char *lib )
     if (copied) fprintf( stderr, "nro: %u system DLLs copied to the prefix\n", copied );
 }
 
+/* wineboot would fill winsxs. When a program's manifest asks for an assembly that isn't there, Wine drops the whole
+ * manifest, and with it the Windows 10 support it declares: the program then sees Windows 8, and Unreal refuses D3D12.
+ * Common-Controls 6 is what nearly every manifest asks for. No files are listed, so comctl32 stays the usual one. */
+static void seed_assemblies( const char *prefix )
+{
+    static const char *const archs[] = { "amd64", "x86" };
+    char path[512], text[512], old[512];
+    unsigned int i, len;
+    struct stat st;
+    size_t n;
+    FILE *f;
+
+    snprintf( path, sizeof(path), "%s/drive_c/windows", prefix );
+    if (stat( path, &st )) return;  /* no windows directory yet, the next start does it */
+    snprintf( path, sizeof(path), "%s/drive_c/windows/winsxs", prefix );
+    mkdir( path, 0777 );
+    snprintf( path, sizeof(path), "%s/drive_c/windows/winsxs/manifests", prefix );
+    mkdir( path, 0777 );
+    for (i = 0; i < sizeof(archs) / sizeof(archs[0]); i++)
+    {
+        len = snprintf( text, sizeof(text),
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+                        "  <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.2600.2982\""
+                        " processorArchitecture=\"%s\" publicKeyToken=\"6595b64144ccf1df\"/>\n"
+                        "</assembly>\n", archs[i] );
+        snprintf( path, sizeof(path), "%s/drive_c/windows/winsxs/manifests/%s_microsoft.windows.common-controls_"
+                  "6595b64144ccf1df_6.0.2600.2982_none_deadbeef.manifest", prefix, archs[i] );
+        if ((f = fopen( path, "rb" )))
+        {
+            n = fread( old, 1, sizeof(old), f );
+            fclose( f );
+            if (n == len && !memcmp( old, text, len )) continue;
+        }
+        if (!(f = fopen( path, "wb" )))
+        {
+            fprintf( stderr, "nro: can't write %s: %s\n", path, strerror( errno ) );
+            continue;
+        }
+        n = fwrite( text, 1, len, f );
+        if (fclose( f ) || n != len)
+        {
+            fprintf( stderr, "nro: can't write %s\n", path );
+            remove( path );
+        }
+        else fprintf( stderr, "nro: Common-Controls 6 (%s) registered in winsxs\n", archs[i] );
+    }
+}
+
 /* Media Foundation transforms, normally registered by each DLL. */
 #define MF_VIDEO "73646976"
 #define MF_AUDIO "73647561"
@@ -2131,6 +2180,7 @@ int main( int argc, char *argv[] )
     create_profile_folders( getenv( "WINEPREFIX" ) );
     seed_registry( getenv( "WINEPREFIX" ) );
     seed_system_files( getenv( "WINEPREFIX" ), "/steamgrator/wine/lib/wine" );
+    seed_assemblies( getenv( "WINEPREFIX" ) );
     seed_steam( getenv( "WINEPREFIX" ) );
     /* the server starts on ntdll's first connection */
     fprintf( stderr, "nro: registered libarm64ecfex.so, libwow64fex.so and the C:/Z: devices\n" );
