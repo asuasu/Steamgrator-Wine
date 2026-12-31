@@ -70,6 +70,7 @@ fatal. x18, where Windows code keeps the TEB, is preserved by the kernel.
 - Windows memory is an arena at `0x200000000`, a low area under 2 GB, and fixed regions made on demand, all below 2^36,
   which FEX needs. Fixed addresses come from kaiHEN.
 - `KUSER_SHARED_DATA` is a fixed region at `0x7ffe0000`, shared with the wineserver by plain pointer.
+  `wineboot` never runs, so ntdll also writes the Windows folder and version there.
 - An `.exe` gets its preferred address. A DLL that can move goes to the arena.
 - The GPU driver's big blocks come from the same memory pool, above the Windows limit.
 - Native ARM64 code only runs from kaiHEN's JIT memory, which has one address to write and another to run.

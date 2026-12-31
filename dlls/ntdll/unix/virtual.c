@@ -5524,6 +5524,10 @@ void virtual_map_user_shared_data(void)
 }
 
 
+#ifdef __horizon__
+static const WCHAR windows_rootW[] = {'C',':','\\','w','i','n','d','o','w','s',0};
+#endif
+
 /******************************************************************
  *		virtual_init_user_shared_data
  *
@@ -5566,6 +5570,15 @@ void virtual_init_user_shared_data(void)
     data->QpcFrequency          = TICKSPERSEC;
     data->QpcBias               = horizon_qpc_bias();
     data->QpcBypassEnabled      = 0x81;
+    /* wineboot's create_user_shared_data(), which never runs here; programs read these directly.
+     * The version is the default one in dlls/ntdll/version.c. */
+    data->NtBuildNumber         = 19045;
+    data->NtProductType         = NtProductWinNt;
+    data->ProductTypeIsValid    = TRUE;
+    data->NtMajorVersion        = 10;
+    data->NtMinorVersion        = 0;
+    data->SuiteMask             = VER_SUITE_SINGLEUSERTS;
+    wcscpy( data->NtSystemRoot, windows_rootW );
 #endif
     data->LargePageMinimum      = 2 * 1024 * 1024;
     data->SystemCall            = 1;
